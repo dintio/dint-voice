@@ -19,6 +19,20 @@ dint-engine = { path = "crates/engine" }
 dint-shortcuts = { path = "crates/shortcuts" }
 dint-insertion = { path = "crates/insertion" }
 dint-dictation = { path = "crates/dictation" }
+dint-shell = { path = "crates/shell" }
+dint-ipc = { path = "crates/ipc" }
+dint-clipboard = { path = "crates/clipboard" }
+dint-secrets = { path = "crates/secrets" }
+dint-net = { path = "crates/net" }
+dint-llm = { path = "crates/llm" }
+dint-notify = { path = "crates/notify" }
+dint-diag = { path = "crates/diag" }
+dint-exec = { path = "crates/exec" }
+dint-probe = { path = "crates/probe" }
+dint-media = { path = "crates/media" }
+dint-modes = { path = "crates/modes" }
+dint-sync = { path = "crates/sync" }
+dint-video = { path = "crates/video" }
 
 anyhow = "1"
 thiserror = "2"
