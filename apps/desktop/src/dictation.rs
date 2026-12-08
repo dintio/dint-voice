@@ -1,0 +1,428 @@
+//! Dictation wiring: settings → [`dint_dictation::Dictator`] + global
+//! shortcut, status events for the UI, history, models and permissions.
+//!
+//! All platform work happens in the built-in plugins (microphone, speech
+//! engine, shortcuts, insertion). This module only connects them and keeps
+//! the UI informed through the [`STATUS_EVENT`] event.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use dint_dictation::{DictationConfig, Dictator, ShortcutController, ShortcutMode, Status};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::commands::{CmdError, CmdResult, DictationDto};
+use crate::state::AppState;
+
+/// Event name the UI listens to.
+pub const STATUS_EVENT: &str = "dictation-status";
+/// Event with model download progress.
+pub const DOWNLOAD_EVENT: &str = "model-download";
+
+pub const MODEL_KEY: &str = "dictation.model";
+pub const LIVE_KEY: &str = "dictation.live";
+pub const LANGUAGES_KEY: &str = "dictation.languages";
+pub const SHORTCUT_KEY: &str = "dictation.shortcut";
+pub const MODE_KEY: &str = "dictation.shortcut_mode";
+
+/// Settings this module owns, with defaults (used by `get_settings`).
+pub fn default_setting(key: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    Some(match key {
+        MODEL_KEY => json!(dint_engine::default_model_id()),
+        LIVE_KEY => json!(true),
+        LANGUAGES_KEY => json!(Vec::<String>::new()),
+        SHORTCUT_KEY => json!(dint_shortcuts::default_binding()),
+        MODE_KEY => json!("hold"),
+        _ => return None,
+    })
+}
+
+pub const SETTINGS: &[&str] = &[MODEL_KEY, LIVE_KEY, LANGUAGES_KEY, SHORTCUT_KEY, MODE_KEY];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationState {
+    #[default]
+    Idle,
+    Recording,
+    Transcribing,
+    Inserted,
+    Failed,
+}
+
+/// Payload of the `dictation-status` event.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationStatus {
+    pub state: DictationState,
+    /// Input level 0.0..=1.0 while recording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<f32>,
+    /// The stored dictation, once inserted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dictation: Option<DictationDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl DictationStatus {
+    fn failed(message: impl Into<String>) -> Self {
+        Self { state: DictationState::Failed, message: Some(message.into()), ..Default::default() }
+    }
+}
+
+/// Last status sent, so a freshly opened window can ask for it.
+#[derive(Default)]
+pub struct StatusCell(pub Mutex<DictationStatus>);
+
+/// Remember and broadcast a status change.
+pub fn emit_status(app: &AppHandle, status: DictationStatus) {
+    if let Some(cell) = app.try_state::<StatusCell>() {
+        *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
+    }
+    if let Err(e) = app.emit(STATUS_EVENT, status) {
+        tracing::warn!(%e, "emitting dictation status failed");
+    }
+}
+
+/// Dictator + shortcut listener, held in Tauri managed state.
+pub struct Runtime {
+    pub dictator: Arc<Dictator>,
+    shortcut: Mutex<Option<ShortcutController>>,
+    /// Shortcut problem shown in Settings (e.g. missing permission).
+    shortcut_error: Mutex<Option<String>>,
+    download_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Debug, Clone)]
+struct Prefs {
+    config: DictationConfig,
+    binding: String,
+    mode: ShortcutMode,
+}
+
+fn prefs(state: &AppState) -> Prefs {
+    let store = state.store();
+    let get = |key: &str| -> serde_json::Value {
+        store
+            .setting::<serde_json::Value>(key)
+            .ok()
+            .flatten()
+            .or_else(|| default_setting(key))
+            .unwrap_or_default()
+    };
+    let config = DictationConfig {
+        engine: Some(format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID)),
+        model: get(MODEL_KEY).as_str().unwrap_or(dint_engine::default_model_id()).to_owned(),
+        languages: serde_json::from_value(get(LANGUAGES_KEY)).unwrap_or_default(),
+        live: get(LIVE_KEY).as_bool().unwrap_or(true),
+        sample_rate: dint_engine::SAMPLE_RATE,
+        audio_device: None,
+    };
+    let binding = get(SHORTCUT_KEY).as_str().unwrap_or(dint_shortcuts::default_binding()).to_owned();
+    let mode =
+        if get(MODE_KEY).as_str() == Some("toggle") { ShortcutMode::Toggle } else { ShortcutMode::Hold };
+    Prefs { config, binding, mode }
+}
+
+/// Map the orchestrator status to the UI shape; store finished dictations.
+fn on_status(app: &AppHandle, status: Status) {
+    let ui = match status {
+        Status::Idle => DictationStatus::default(),
+        Status::Recording { level } => {
+            DictationStatus { state: DictationState::Recording, level: Some(level), ..Default::default() }
+        }
+        Status::Transcribing => DictationStatus { state: DictationState::Transcribing, ..Default::default() },
+        Status::Inserted { dictation } => {
+            if let Err(e) = app.state::<AppState>().store().insert_dictation(&dictation) {
+                tracing::error!(%e, "saving dictation failed");
+            }
+            let _ = app.emit("dictations-changed", ());
+            DictationStatus {
+                state: DictationState::Inserted,
+                dictation: Some(dictation.into()),
+                ..Default::default()
+            }
+        }
+        Status::Failed(message) => DictationStatus::failed(message),
+    };
+    emit_status(app, ui);
+}
+
+impl Runtime {
+    pub fn new(app: &AppHandle) -> Self {
+        let state = app.state::<AppState>();
+        let p = prefs(&state);
+        let handle = app.clone();
+        let dictator = Arc::new(Dictator::new(
+            state.registry.clone(),
+            p.config,
+            Arc::new(move |s| on_status(&handle, s)),
+            Box::new(dint_insertion::focused_target),
+        ));
+        Self {
+            dictator,
+            shortcut: Mutex::new(None),
+            shortcut_error: Mutex::new(None),
+            download_cancel: Mutex::new(None),
+        }
+    }
+
+    /// (Re)apply settings: dictation config and the global shortcut.
+    pub fn apply(&self, app: &AppHandle) {
+        let state = app.state::<AppState>();
+        let p = prefs(&state);
+        self.dictator.set_config(p.config.clone());
+        if let Some(old) = lock(&self.shortcut).take() {
+            old.stop();
+        }
+        let result =
+            ShortcutController::start(state.registry.clone(), &p.binding, p.mode, self.dictator.clone());
+        let error = match result {
+            Ok(c) => {
+                tracing::info!(binding = %p.binding, mode = ?p.mode, "dictation shortcut active");
+                *lock(&self.shortcut) = Some(c);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(binding = %p.binding, %e, "dictation shortcut not available");
+                Some(e.to_string())
+            }
+        };
+        *lock(&self.shortcut_error) = error;
+
+        // Load the model in the background so the first dictation is fast.
+        let model = p.config.model;
+        let models_dir = state.dirs.models();
+        if dint_engine::is_installed(&models_dir, &model) {
+            let registry = state.registry.clone();
+            std::thread::spawn(move || {
+                let engine = registry.read().unwrap_or_else(|e| e.into_inner()).speech_engine(&format!(
+                    "{}/{}",
+                    dint_engine::PLUGIN_ID,
+                    dint_engine::ENGINE_ID
+                ));
+                if let Some(engine) = engine {
+                    let started = std::time::Instant::now();
+                    let silence = dint_plugin::AudioChunk {
+                        sample_rate: dint_engine::SAMPLE_RATE,
+                        samples: vec![0.0; 1600],
+                    };
+                    match engine.transcribe(&model, &silence, &Default::default()) {
+                        Ok(_) => {
+                            tracing::info!(%model, ms = started.elapsed().as_millis() as u64, "speech model ready")
+                        }
+                        Err(e) => tracing::warn!(%model, %e, "preloading speech model failed"),
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.dictator.cancel();
+        if let Some(c) = lock(&self.shortcut).take() {
+            c.stop();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn dictation_status(cell: State<'_, StatusCell>) -> DictationStatus {
+    lock(&cell.0).clone()
+}
+
+/// Start from the UI. Note: insertion refuses to type into Dint Voice
+/// itself, so dictating via the button only makes sense with the window
+/// hidden or for testing; normally the global shortcut is used.
+#[tauri::command]
+pub fn start_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
+    runtime.dictator.start().map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub fn stop_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
+    runtime.dictator.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
+    runtime.dictator.cancel();
+    Ok(())
+}
+
+/// Re-read dictation settings (call after changing `dictation.*`).
+#[tauri::command]
+pub async fn apply_dictation_settings(app: AppHandle) -> CmdResult<DictationSetup> {
+    app.state::<Runtime>().apply(&app);
+    Ok(setup(&app))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDto {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub size_bytes: u64,
+    pub languages: Vec<&'static str>,
+    pub streaming: bool,
+    pub installed: bool,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationSetup {
+    /// Accessibility (macOS): needed for the shortcut and for typing.
+    pub accessibility: bool,
+    pub model_installed: bool,
+    pub model: String,
+    pub shortcut: String,
+    pub shortcut_mode: &'static str,
+    pub shortcut_error: Option<String>,
+    pub live: bool,
+    pub models: Vec<ModelDto>,
+    pub downloading: bool,
+}
+
+fn setup(app: &AppHandle) -> DictationSetup {
+    let state = app.state::<AppState>();
+    let runtime = app.state::<Runtime>();
+    let p = prefs(&state);
+    let dir = state.dirs.models();
+    DictationSetup {
+        accessibility: dint_insertion::accessibility_trusted(false),
+        model_installed: dint_engine::is_installed(&dir, &p.config.model),
+        model: p.config.model,
+        shortcut: p.binding,
+        shortcut_mode: match p.mode {
+            ShortcutMode::Hold => "hold",
+            ShortcutMode::Toggle => "toggle",
+        },
+        shortcut_error: lock(&runtime.shortcut_error).clone(),
+        live: p.config.live,
+        models: dint_engine::catalog()
+            .into_iter()
+            .map(|m| ModelDto {
+                id: m.id,
+                name: m.name,
+                size_bytes: m.size_bytes,
+                languages: m.languages.to_vec(),
+                streaming: m.streaming,
+                installed: dint_engine::is_installed(&dir, m.id),
+                default: m.id == dint_engine::default_model_id(),
+            })
+            .collect(),
+        downloading: lock(&runtime.download_cancel).is_some(),
+    }
+}
+
+#[tauri::command]
+pub async fn dictation_setup(app: AppHandle) -> CmdResult<DictationSetup> {
+    Ok(setup(&app))
+}
+
+/// Show the OS permission prompt (macOS Accessibility).
+#[tauri::command]
+pub async fn request_accessibility() -> CmdResult<bool> {
+    dint_shortcuts::request_permission();
+    Ok(dint_insertion::accessibility_trusted(true))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadProgress {
+    model: String,
+    downloaded: u64,
+    total: Option<u64>,
+    done: bool,
+    error: Option<String>,
+}
+
+/// Download a speech model in the background; progress via `model-download`.
+#[tauri::command]
+pub async fn download_model(app: AppHandle, model: String) -> CmdResult<()> {
+    let runtime = app.state::<Runtime>();
+    let cancel = {
+        let mut slot = lock(&runtime.download_cancel);
+        if slot.is_some() {
+            return Err(CmdError::from("A download is already running"));
+        }
+        let c = Arc::new(AtomicBool::new(false));
+        *slot = Some(c.clone());
+        c
+    };
+    let dir = app.state::<AppState>().dirs.models();
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name("dint-model-download".into())
+        .spawn(move || {
+            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let mut progress = |downloaded: u64, total: Option<u64>| {
+                if last.elapsed().as_millis() >= 200 {
+                    last = std::time::Instant::now();
+                    let p = DownloadProgress {
+                        model: model.clone(),
+                        downloaded,
+                        total,
+                        done: false,
+                        error: None,
+                    };
+                    let _ = handle.emit(DOWNLOAD_EVENT, p);
+                }
+            };
+            let result = dint_engine::download(&dir, &model, &mut progress, &cancel);
+            *lock(&handle.state::<Runtime>().download_cancel) = None;
+            let error = match result {
+                Ok(path) => {
+                    tracing::info!(path = %path.display(), "model downloaded");
+                    handle.state::<Runtime>().apply(&handle);
+                    None
+                }
+                Err(e) if cancel.load(Ordering::SeqCst) => Some(format!("Cancelled ({e})")),
+                Err(e) => Some(e.to_string()),
+            };
+            let p = DownloadProgress { model, downloaded: 0, total: None, done: true, error };
+            let _ = handle.emit(DOWNLOAD_EVENT, p);
+        })
+        .map_err(CmdError::from)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_download(runtime: State<'_, Runtime>) -> CmdResult<()> {
+    if let Some(c) = lock(&runtime.download_cancel).as_ref() {
+        c.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_serializes_in_ui_shape() {
+        let s = DictationStatus { state: DictationState::Recording, level: Some(0.5), ..Default::default() };
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::json!({"state": "recording", "level": 0.5})
+        );
+        let idle = serde_json::to_value(DictationStatus::default()).unwrap();
+        assert_eq!(idle, serde_json::json!({"state": "idle"}));
+    }
+
+    #[test]
+    fn defaults_cover_all_settings() {
+        for k in SETTINGS {
+            assert!(default_setting(k).is_some(), "{k}");
+        }
+    }
+}

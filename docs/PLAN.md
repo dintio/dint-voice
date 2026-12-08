@@ -2,7 +2,7 @@
 
 Open-source dicteer- en meeting-platform: desktop-app (macOS, Windows, Linux), telefoon-app als opnameapparaat, en een optionele eigen server om alles te centraliseren.
 
-Status: fase 1 gestart (december 2026): workspace, domeinmodel, lokale database en het eerste desktopvenster staan. Zie [ARCHITECTURE.md](ARCHITECTURE.md).
+Status: fase 1 bezig (december 2026): workspace, domeinmodel, lokale database, pluginarchitectuur en de eerste dicteer-crates (capture, engine, shortcuts, insertion, dictation) staan. De desktop-app is overgezet van GPUI naar **Tauri 2 + React**, met CI op drie platforms en een release-workflow met auto-update. Zie [ARCHITECTURE.md](ARCHITECTURE.md) en [RELEASING.md](RELEASING.md).
 
 - **Repo:** [github.com/dintio/dint-voice](https://github.com/dintio/dint-voice), publiek, MIT
 - **Releases:** GitHub Releases in dezelfde repo (desktop-installers, server-binaries, Docker-image)
@@ -19,7 +19,7 @@ Status: fase 1 gestart (december 2026): workspace, domeinmodel, lokale database 
 | 3 | LLM | **Elke provider**: API-sleutel, lokaal model, of inloggen met een bestaand abonnement via **CLIProxyAPI** (OAuth). Werkt ook zonder LLM |
 | 4 | Dicteerstijl | **Live typen** in het tekstveld is de standaard. Invoegen na loslaten alleen als terugval |
 | 5 | Agenda | **Geen agenda-koppeling** |
-| 6 | UI-framework | **GPUI** + `gpui-component` (Rust, geen webview). Tauri 2 is de terugvaloptie als `spike-gpui` faalt |
+| 6 | UI-framework | **Tauri 2 + React/TypeScript** (Vite). Rust-crates bevatten alle logica; de webview is alleen de UI. Eerder was GPUI gekozen; overgestapt op Tauri vanwege tray, updater, meldingen en andere officiële plugins |
 | 7 | Platforms | **macOS, Windows en Linux** voor de desktop. Telefoon-app voor **iOS en Android** |
 | 8 | Centralisatie | Optionele, zelf te hosten **Dint Server** voor teams/huishoudens. Zonder server werkt je eigen computer als **hub** |
 | 9 | Bereikbaarheid | Telefoon ↔ computer/server koppelen via **QR-code**, verbinding via **iroh** (P2P, end-to-end versleuteld) met een kleine, zelf te hosten **Dint Relay** |
@@ -59,7 +59,7 @@ Status: fase 1 gestart (december 2026): workspace, domeinmodel, lokale database 
 
 | Onderdeel | Wat | Platforms | Technologie |
 |---|---|---|---|
-| **Dint Voice Desktop** | Dicteren, meetings opnemen, hub voor je telefoon, beheer | macOS 14.2+, Windows 10 (2004)+ / 11, Linux (Wayland + X11) | Rust, GPUI |
+| **Dint Voice Desktop** | Dicteren, meetings opnemen, hub voor je telefoon, beheer | macOS 14.2+, Windows 10 (2004)+ / 11, Linux (Wayland + X11) | Rust, Tauri 2 + React |
 | **Dint Voice Mobile** | Opnemen (telefoon op tafel), memo's, meetings terugkijken, koppelen via QR | iOS 17+, Android 10+ | Expo/React Native + gedeelde Rust-core via UniFFI |
 | **Dint Server** | Centrale opslag en verwerking voor meerdere gebruikers en apparaten | Linux (Docker, single binary); ook macOS/Windows | Rust (axum), SQLite of Postgres, bestanden of S3 |
 | **Dint Relay** | Klein, stateless doorgeefluik zodat apparaten elkaar ook buiten het eigen netwerk vinden | Overal (Docker, single binary) | `iroh-relay` |
@@ -142,7 +142,7 @@ Agenda-koppeling, een bot die zelf aan calls deelneemt, een gehoste Dint-cloud, 
                          └───────────────▲──────────────────────────▲────────────────────┘
                                          │ QUIC (iroh)              │
 ┌─────────── Dint Voice Mobile ──────────┴─┐        ┌───────────────┴──────── Dint Voice Desktop ─────────┐
-│ Expo/RN UI                               │        │ GPUI UI: hoofdvenster, overlays, tray               │
+│ Expo/RN UI                               │        │ Tauri + React UI: hoofdvenster, overlays, tray      │
 │ Opname (AVAudioSession / AudioRecord)    │ ─────► │ dictation · insertion · context/screenshot          │
 │ Rust-core (UniFFI): sync, crypto, queue  │  QR-   │ capture (mic + systeem) · meetings                  │
 │ Optioneel: on-device transcriptie        │ koppel │ engine-worker (transcribe-cpp)                      │
@@ -161,7 +161,7 @@ Agenda-koppeling, een bot die zelf aan calls deelneemt, een gehoste Dint-cloud, 
 ```
 dint-voice/
 ├── apps/
-│   ├── desktop/        GPUI-app (macOS, Windows, Linux)
+│   ├── desktop/        Tauri 2-app (macOS, Windows, Linux), React-UI in desktop/ui/
 │   ├── mobile/         Expo/React Native-app
 │   ├── server/         Dint Server (axum) + web-UI
 │   └── relay/          Dint Relay (iroh-relay, config + Dockerfile)
@@ -175,20 +175,18 @@ dint-voice/
 │   ├── cliproxy/       download, verificatie, starten en OAuth-flow van CLIProxyAPI
 │   ├── sync/           iroh-endpoint, koppelen (QR), versleuteling, hervatbare transfers
 │   ├── store/          SQLite/Postgres, FTS, bestandsopslag
-│   ├── mobile-core/    UniFFI-bindings voor de telefoon (sync + crypto + wachtrij)
-│   └── ui/             GPUI-schermen en componenten (alleen desktop)
+│   └── mobile-core/    UniFFI-bindings voor de telefoon (sync + crypto + wachtrij)
 └── docs/
 ```
-Alleen `crates/ui` hangt af van GPUI. Platform-specifieke code zit achter traits in `capture`, `insertion` en `context`.
+Alleen `apps/desktop` hangt af van Tauri. Platform-specifieke code zit achter traits in `capture`, `insertion` en `context`.
 
 **Belangrijkste afhankelijkheden**
 | Crate / tool | Versie (dec 2026) | Licentie | Doel |
 |---|---|---|---|
-| `gpui` + `gpui-component` | 0.2.2 / 0.13.0 | Apache-2.0 | Desktop-UI (macOS/Windows/Linux) |
+| `tauri` 2 + React | 2.x | MIT/Apache-2.0 | Desktop-UI (macOS/Windows/Linux) |
 | `transcribe-cpp`, `handy-recorder`, `handy-keys` | 0.6.0 / 0.1.2 / 0.3.6 | MIT | Spraak, microfoon, sneltoetsen |
 | `iroh`, `iroh-relay`, `iroh-blobs` | 1.6.0 / 1.6.0 / 0.105 | MIT/Apache-2.0 | P2P-verbindingen, relay, bestandsoverdracht |
-| `tray-icon` | 0.28 | MIT/Apache-2.0 | Tray op alle drie de platforms |
-| `cargo-packager` (+ `-updater`) | 0.11 / 0.2 | MIT/Apache-2.0 | `.dmg`, `.msi`/NSIS, AppImage/`.deb`/`.rpm` + auto-update |
+| Tauri-bundler + `tauri-plugin-updater` | 2.x | MIT/Apache-2.0 | `.dmg`, `.msi`/NSIS, AppImage/`.deb`/`.rpm` + auto-update (minisign), tray via Tauri |
 | `uniffi` | 0.33 | MPL-2.0 | Rust-core in de telefoon-app |
 | CLIProxyAPI | v8.1.x | MIT | OAuth-login bij LLM-abonnementen (sidecar) |
 

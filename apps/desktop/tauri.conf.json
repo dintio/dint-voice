@@ -1,0 +1,59 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dint Voice",
+  "mainBinaryName": "dint-voice",
+  "identifier": "io.dint.voice",
+  "build": {
+    "frontendDist": "ui/dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "pnpm --dir apps/desktop/ui dev",
+    "beforeBuildCommand": "pnpm --dir apps/desktop/ui build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Dint Voice",
+        "width": 980,
+        "height": 660,
+        "minWidth": 720,
+        "minHeight": 480,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "category": "Productivity",
+    "shortDescription": "Live dictation and meeting transcription",
+    "longDescription": "Dint Voice: private, local live dictation and meeting transcription.",
+    "copyright": "© Dint",
+    "license": "MIT",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/dintio/dint-voice/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRCMTU5QUUzNUZCQkU4RDgKUldUWTZMdGY0NW9WUy9ISDZhRnBCUm9vZXI5MjdEOTlHeitwZ0pmbGtsY3AzWG04VllXTytiS1cK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

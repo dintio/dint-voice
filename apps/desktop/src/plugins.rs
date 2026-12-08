@@ -2,7 +2,7 @@
 //! third-party plugins from the plugins folder that the user enabled.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use dint_plugin::builtin::{BasicCommands, Normalize, Vocabulary, VocabularyData};
@@ -12,6 +12,11 @@ use dint_store::{DataDirs, Store};
 
 /// Settings key holding the ids of third-party plugins the user approved.
 pub const ENABLED_KEY: &str = "plugins.enabled";
+/// Settings key holding the ids of built-in plugins the user switched off.
+pub const DISABLED_BUILTIN_KEY: &str = "plugins.disabled_builtin";
+
+/// Reason shown for a third-party plugin the user has not approved yet.
+pub const NOT_ENABLED: &str = "Not enabled";
 
 /// A plugin found on disk that is not loaded, with the reason.
 #[derive(Debug, Clone)]
@@ -24,9 +29,23 @@ pub struct Skipped {
 pub struct Plugins {
     pub registry: Registry,
     /// Shared with the vocabulary plugin; refresh it after dictionary edits.
-    #[allow(dead_code)] // used once the dictionary editor lands
     pub vocabulary: Arc<RwLock<VocabularyData>>,
     pub skipped: Vec<Skipped>,
+}
+
+pub fn builtins(
+    dirs: &DataDirs,
+    vocabulary: &Arc<RwLock<VocabularyData>>,
+) -> Vec<Arc<dyn dint_plugin::Plugin>> {
+    vec![
+        Arc::new(dint_capture::Microphone::default()),
+        Arc::new(dint_engine::TranscribeCpp::new(dirs.models())),
+        Arc::new(dint_shortcuts::GlobalShortcuts::default()),
+        Arc::new(dint_insertion::Insertion::default()),
+        Arc::new(Normalize::default()),
+        Arc::new(Vocabulary::new(vocabulary.clone())),
+        Arc::new(BasicCommands::default()),
+    ]
 }
 
 pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
@@ -36,15 +55,14 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
         snippets: store.snippets().unwrap_or_default(),
     }));
 
-    let builtins: Vec<Arc<dyn dint_plugin::Plugin>> = vec![
-        Arc::new(Normalize::default()),
-        Arc::new(Vocabulary::new(vocabulary.clone())),
-        Arc::new(BasicCommands::default()),
-    ];
-    for p in builtins {
+    for p in builtins(dirs, &vocabulary) {
         if let Err(e) = registry.load(p) {
             tracing::error!(%e, "built-in plugin failed to load");
         }
+    }
+    let disabled: Vec<String> = store.setting(DISABLED_BUILTIN_KEY).ok().flatten().unwrap_or_default();
+    for id in &disabled {
+        registry.set_enabled(id, false);
     }
 
     let enabled: Vec<String> = store.setting(ENABLED_KEY).ok().flatten().unwrap_or_default();
@@ -58,23 +76,32 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
             }
         };
         if !enabled.contains(&manifest.id) {
-            skipped.push(Skipped { path, manifest: Some(manifest), reason: "Not enabled".into() });
+            skipped.push(Skipped { path, manifest: Some(manifest), reason: NOT_ENABLED.into() });
             continue;
         }
-        let result = match manifest.runtime {
-            Runtime::Process { .. } => {
-                // Plugin settings UI and keychain secrets come later; start with defaults.
-                let data_dir = dirs.plugin_data(&manifest.id);
-                ProcessPlugin::new(&path, manifest.clone(), HashMap::new(), data_dir)
-                    .and_then(|p| registry.load(Arc::new(p)))
-            }
-            Runtime::Builtin => Err(dint_plugin::PluginError::Manifest("builtin runtime on disk".into())),
-        };
-        if let Err(e) = result {
+        if let Err(e) = load_third_party(dirs, &mut registry, &path, &manifest) {
             tracing::warn!(plugin = %manifest.id, %e, "plugin failed to load");
             skipped.push(Skipped { path, manifest: Some(manifest), reason: e.to_string() });
         }
     }
 
     Plugins { registry, vocabulary, skipped }
+}
+
+/// Start and register one third-party plugin from `path`.
+pub fn load_third_party(
+    dirs: &DataDirs,
+    registry: &mut Registry,
+    path: &Path,
+    manifest: &PluginManifest,
+) -> dint_plugin::Result<()> {
+    match manifest.runtime {
+        Runtime::Process { .. } => {
+            // Plugin settings UI and keychain secrets come later; start with defaults.
+            let data_dir = dirs.plugin_data(&manifest.id);
+            let plugin = ProcessPlugin::new(path, manifest.clone(), HashMap::new(), data_dir)?;
+            registry.load(Arc::new(plugin))
+        }
+        Runtime::Builtin => Err(dint_plugin::PluginError::Manifest("builtin runtime on disk".into())),
+    }
 }

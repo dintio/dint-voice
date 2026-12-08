@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+# Pull requests: a new push cancels the previous run for that PR.
+# Pushes to main: one group per commit, so they are never cancelled.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,17 +28,47 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      # pnpm version comes from "packageManager" in the root package.json.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: script/install-linux-deps.sh
+
+      # cmake (transcribe-cpp) is preinstalled on the GitHub macOS and Windows images;
+      # print the version so a missing tool fails early and visibly.
+      - name: Toolchain versions
+        run: |
+          cmake --version
+          node --version
+          pnpm --version
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Must run before cargo: tauri::generate_context!() embeds apps/desktop/ui/dist.
+      - name: Build UI
+        run: pnpm --dir apps/desktop/ui build
+
+      - name: Typecheck UI
+        run: pnpm --dir apps/desktop/ui exec tsc --noEmit
+
       - name: Format
         if: runner.os == 'macOS'
         run: cargo fmt --all --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+
       - name: Test
         run: cargo test --workspace --locked

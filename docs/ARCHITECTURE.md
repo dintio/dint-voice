@@ -6,25 +6,36 @@ This document describes how the code is organised. The product plan (Dutch) is i
 
 ```
 dint-voice/
+├── package.json        pnpm workspace root (@tauri-apps/cli): `pnpm tauri dev` / `pnpm tauri build`
 ├── apps/
-│   └── desktop/        GPUI app (binary `dint-voice`): windows, views, wiring
+│   └── desktop/        Tauri 2 app (crate + binary `dint-voice`): windows, tray, commands, wiring
+│       ├── tauri.conf.json   app id, bundling, updater endpoint + public key
+│       ├── src/        Rust side: builds the plugin registry, exposes it via #[tauri::command]
+│       └── ui/         Frontend (pnpm package `dint-voice-ui`): Vite + React + TypeScript, built to ui/dist
 ├── crates/
 │   ├── core/           Domain model: ids, dictations, meetings, segments, live transcript buffer. No I/O.
 │   ├── plugin/         Plugin API (extension points), registry, built-in plugins, process-plugin host
-│   └── store/          SQLite storage: schema, migrations, FTS search, data directories
-├── script/             Developer and CI scripts
+│   ├── store/          SQLite storage: schema, migrations, FTS search, data directories
+│   ├── capture/        Microphone capture (cpal), resampling, WAV writer        (audio-source plugin)
+│   ├── engine/         Speech recognition (transcribe-cpp) + model downloads     (speech-engine plugin)
+│   ├── shortcuts/      Global shortcuts: hold, toggle, bindings, permissions      (shortcut-source plugin)
+│   ├── insertion/      Live typing into the focused field                         (text-inserter plugin)
+│   └── dictation/      Dictation session: shortcut → audio → speech → text → insertion → history
+├── script/             Developer, CI and release scripts
 └── docs/
 ```
 
-Crates that will follow, each added when its first real code lands. Each one is a built-in plugin:
+Each platform crate is a built-in plugin:
 
 | Crate | Responsibility | Platform code |
 |---|---|---|
-| `engine` | Speech recognition worker (transcribe-cpp) in a separate process, model downloads | GPU backend per platform |
-| `capture` | Microphone + system audio, written continuously to disk | `macos/` process tap, `windows/` WASAPI loopback, `linux/` PipeWire |
-| `insertion` | Live typing into the focused field | `macos/` AX, `windows/` UI Automation, `linux/` IBus/AT-SPI |
-| `context` | Focused app, field text, selection, active-window screenshot | per platform |
-| `llm` | Providers, prompt templates, CLIProxyAPI sidecar | none |
+| `capture` | Microphone now; system audio later, written continuously to disk | cpal (CoreAudio / WASAPI / ALSA); later `macos/` process tap, `windows/` WASAPI loopback, `linux/` PipeWire |
+| `engine` | Speech recognition with transcribe-cpp, model catalogue and downloads | C++ build via cmake; Metal on macOS, CPU/Vulkan elsewhere |
+| `shortcuts` | Global shortcuts (hold / toggle / modifier taps) and their OS permissions | per platform |
+| `insertion` | Live typing into the focused field | `macos/` Accessibility (objc2), Windows/Linux via enigo for now; later UI Automation and IBus/AT-SPI |
+| `dictation` | Orchestrates one dictation session over the registry (no platform code) | none |
+
+Planned crates, added when their first real code lands: `context` (focused app, field text, active-window screenshot) and `llm` (providers, prompt templates, CLIProxyAPI sidecar).
 
 ## Plugins first
 
@@ -41,7 +52,7 @@ Details, permissions and the protocol: [PLUGINS.md](PLUGINS.md).
 ## Rules
 
 1. **`core` has no I/O and no platform code.** It must compile for the desktop, the future server and the mobile core.
-2. **GPUI only in `apps/desktop`.** Library crates never depend on GPUI, so the Tauri fallback or a server can reuse them.
+2. **Tauri only in `apps/desktop`.** Library crates never depend on Tauri (or any UI framework), so the server, the CLI and the mobile core can reuse them. The app exposes them to the webview through thin `#[tauri::command]` wrappers; the logic stays in the crates.
 3. **Platform code behind extension points.** Each platform crate implements a `dint-plugin` trait (e.g. `TextInserter`) with `#[cfg(target_os = ...)]` modules and registers as a built-in plugin, plus a fake for tests.
 4. **No secrets in SQLite.** API keys and OAuth tokens go to the OS keychain.
 5. **Tests without hardware.** Store and core are tested in-memory; platform crates get fakes.
@@ -82,11 +93,18 @@ Conventions (see `crates/store/migrations/`):
 
 ## Development
 
+Requirements: Rust (stable, via `rust-toolchain.toml`), Node 22+, pnpm, and cmake + a C/C++ compiler (for transcribe-cpp; Xcode Command Line Tools on macOS, Visual Studio Build Tools on Windows). On Linux, run `script/install-linux-deps.sh` (WebKitGTK, GTK, ALSA, libxdo, cmake, clang).
+
 ```sh
-cargo run -p dint-voice                       # run the app
-cargo test --workspace                        # all tests
+pnpm install                                  # JS deps for the workspace (Tauri CLI + ui/)
+pnpm tauri dev                                # run the app with hot-reloading UI
+pnpm tauri build                              # release bundles in target/release/bundle/
+pnpm --dir apps/desktop/ui build              # build ui/dist only (needed before plain cargo builds)
+cargo test --workspace                        # all Rust tests
 DINT_VOICE_DATA_DIR=/tmp/dv cargo run -p dint-store --example seed   # sample data
-DINT_VOICE_DATA_DIR=/tmp/dv cargo run -p dint-voice                  # app on sample data
+DINT_VOICE_DATA_DIR=/tmp/dv pnpm tauri dev                           # app on sample data
 ```
 
-Linux needs the packages in `script/install-linux-deps.sh`.
+`tauri::generate_context!()` embeds `apps/desktop/ui/dist` at compile time, so `cargo build`, `cargo clippy` and `cargo test` on the workspace need a UI build first (`pnpm tauri dev` / `build` do this themselves).
+
+CI (`.github/workflows/ci.yml`) runs the UI build and typecheck, `cargo fmt` (macOS), `clippy -D warnings` and tests on macOS, Windows and Linux. Releases and auto-update: [RELEASING.md](RELEASING.md).

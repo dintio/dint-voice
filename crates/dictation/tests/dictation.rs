@@ -1,0 +1,592 @@
+//! End-to-end tests of the dictation flow with fake plugins.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dint_core::{InsertMethod, Track};
+use dint_dictation::{DictationConfig, Dictator, Error, ShortcutController, ShortcutMode, Status};
+use dint_plugin::{
+    AudioChunk, AudioDevice, AudioSink, AudioSource, AudioStream, CommandAction, Event, EventKind,
+    EventSubscriber, ModelInfo, Permission as P, Plugin, PluginError, PluginManifest, Registrar, Registry,
+    Result as PResult, ShortcutEvent, ShortcutListener, ShortcutSink, ShortcutSource, SpeechEngine,
+    SpeechStream, Stage, StreamUpdate, TargetApp, TextContext, TextInserter, TextProcessor,
+    TranscribeOptions, TranscribedSegment, VoiceCommand,
+};
+
+// ---------- fakes ----------
+
+/// Feeds 10 ms chunks of a 0.5 amplitude signal from its own thread.
+#[derive(Default)]
+struct FakeMic {
+    open: Arc<AtomicBool>,
+    opened: AtomicUsize,
+    fail: bool,
+}
+
+struct MicStream {
+    running: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioStream for MicStream {
+    fn stop(mut self: Box<Self>) -> PResult<()> {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.open.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl AudioSource for FakeMic {
+    fn name(&self) -> &str {
+        "fake mic"
+    }
+    fn track(&self) -> Track {
+        Track::Microphone
+    }
+    fn devices(&self) -> PResult<Vec<AudioDevice>> {
+        Ok(vec![])
+    }
+    fn open(&self, _: Option<&str>, rate: u32, mut sink: AudioSink) -> PResult<Box<dyn AudioStream>> {
+        if self.fail {
+            return Err(PluginError::Failed("device busy".into()));
+        }
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.open.store(true, Ordering::SeqCst);
+        let running = Arc::new(AtomicBool::new(true));
+        let r = running.clone();
+        let chunk = vec![0.5f32; rate as usize / 100];
+        let thread = thread::spawn(move || {
+            while r.load(Ordering::SeqCst) {
+                sink(&chunk);
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Ok(Box::new(MicStream { running, open: self.open.clone(), thread: Some(thread) }))
+    }
+}
+
+/// `transcribe` returns `text` (or fails); `stream` commits one word of
+/// `live_words` per 1600 samples pushed, the rest on finish.
+#[derive(Default)]
+struct FakeEngine {
+    text: String,
+    fail: bool,
+    live_words: Option<Vec<String>>,
+    fail_stream_push: bool,
+    pushed_on: Arc<Mutex<Vec<String>>>,
+    transcribed: AtomicUsize,
+}
+
+struct FakeStream {
+    words: Vec<String>,
+    samples: usize,
+    fail: bool,
+    pushed_on: Arc<Mutex<Vec<String>>>,
+}
+
+impl SpeechStream for FakeStream {
+    fn push(&mut self, samples: &[f32]) -> PResult<StreamUpdate> {
+        self.pushed_on.lock().unwrap().push(thread::current().name().unwrap_or("").to_owned());
+        if self.fail {
+            return Err(PluginError::Failed("stream broke".into()));
+        }
+        self.samples += samples.len();
+        let mut committed = String::new();
+        while self.samples >= 1600 && !self.words.is_empty() {
+            self.samples -= 1600;
+            committed.push(' ');
+            committed.push_str(&self.words.remove(0));
+        }
+        Ok(StreamUpdate { committed, tentative: String::new() })
+    }
+    fn finish(self: Box<Self>) -> PResult<StreamUpdate> {
+        Ok(StreamUpdate { committed: self.words.join(" "), tentative: String::new() })
+    }
+}
+
+impl SpeechEngine for FakeEngine {
+    fn name(&self) -> &str {
+        "fake engine"
+    }
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![]
+    }
+    fn transcribe(
+        &self,
+        model: &str,
+        audio: &AudioChunk,
+        _: &TranscribeOptions,
+    ) -> PResult<Vec<TranscribedSegment>> {
+        assert_eq!(model, "m1");
+        assert!(!audio.samples.is_empty());
+        self.transcribed.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(PluginError::Failed("model not downloaded".into()));
+        }
+        Ok(vec![TranscribedSegment { start_ms: 0, end_ms: 1000, text: self.text.clone(), speaker: None }])
+    }
+    fn stream(&self, _: &str, _: &TranscribeOptions) -> PResult<Option<Box<dyn SpeechStream>>> {
+        Ok(self.live_words.clone().map(|words| {
+            Box::new(FakeStream {
+                words,
+                samples: 0,
+                fail: self.fail_stream_push,
+                pushed_on: self.pushed_on.clone(),
+            }) as Box<dyn SpeechStream>
+        }))
+    }
+}
+
+/// Records inserted pieces, or fails.
+struct FakeInserter {
+    method: InsertMethod,
+    fail: bool,
+    calls: AtomicUsize,
+    inserted: Mutex<Vec<String>>,
+}
+
+impl FakeInserter {
+    fn new(method: InsertMethod, fail: bool) -> Arc<Self> {
+        Arc::new(Self { method, fail, calls: AtomicUsize::new(0), inserted: Mutex::new(vec![]) })
+    }
+    fn text(&self) -> String {
+        self.inserted.lock().unwrap().concat()
+    }
+}
+
+impl TextInserter for FakeInserter {
+    fn method(&self) -> InsertMethod {
+        self.method
+    }
+    fn available(&self, _: &TargetApp) -> bool {
+        true
+    }
+    fn insert(&self, _: &TargetApp, text: &str) -> PResult<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(PluginError::Failed("no focused field".into()));
+        }
+        self.inserted.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+}
+
+/// Normalize: capitalize the first letter when nothing came before.
+struct Capitalize;
+impl TextProcessor for Capitalize {
+    fn stage(&self) -> Stage {
+        Stage::Normalize
+    }
+    fn process(&self, t: &str, ctx: &TextContext) -> PResult<String> {
+        if ctx.text_before.as_deref().is_some_and(|b| !b.is_empty()) {
+            return Ok(t.to_owned());
+        }
+        let mut c = t.chars();
+        Ok(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default())
+    }
+}
+
+/// Style: appends "!" (must not run in live mode).
+struct Exclaim;
+impl TextProcessor for Exclaim {
+    fn stage(&self) -> Stage {
+        Stage::Style
+    }
+    fn process(&self, t: &str, _: &TextContext) -> PResult<String> {
+        Ok(format!("{t}!"))
+    }
+}
+
+struct NewLine;
+impl VoiceCommand for NewLine {
+    fn matches(&self, text: &str, _: &TextContext) -> PResult<Option<CommandAction>> {
+        Ok((text.trim() == "nieuwe regel").then(|| CommandAction::InsertText { text: "\n".into() }))
+    }
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<Event>>);
+impl EventSubscriber for Events {
+    fn events(&self) -> &[EventKind] {
+        &[EventKind::DictationStarted, EventKind::DictationFinished]
+    }
+    fn on_event(&self, e: &Event) -> PResult<()> {
+        self.0.lock().unwrap().push(e.clone());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeShortcuts {
+    sink: Arc<Mutex<Option<ShortcutSink>>>,
+}
+struct FakeListener(Arc<Mutex<Option<ShortcutSink>>>);
+impl ShortcutListener for FakeListener {
+    fn stop(self: Box<Self>) -> PResult<()> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+}
+impl ShortcutSource for FakeShortcuts {
+    fn name(&self) -> &str {
+        "fake shortcuts"
+    }
+    fn validate(&self, binding: &str) -> PResult<()> {
+        if binding == "bad" { Err(PluginError::Failed("unknown key".into())) } else { Ok(()) }
+    }
+    fn listen(&self, _: &str, sink: ShortcutSink) -> PResult<Box<dyn ShortcutListener>> {
+        *self.sink.lock().unwrap() = Some(sink);
+        Ok(Box::new(FakeListener(self.sink.clone())))
+    }
+}
+impl FakeShortcuts {
+    fn fire(&self, e: ShortcutEvent) {
+        (self.sink.lock().unwrap().as_mut().expect("listening"))(e);
+    }
+}
+
+type RegisterFn = dyn Fn(&mut Registrar<'_>) -> PResult<()> + Send + Sync;
+struct TestPlugin(PluginManifest, Box<RegisterFn>);
+impl Plugin for TestPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.0
+    }
+    fn register(&self, r: &mut Registrar<'_>) -> PResult<()> {
+        (self.1)(r)
+    }
+}
+
+// ---------- harness ----------
+
+struct Harness {
+    mic: Arc<FakeMic>,
+    engine: Arc<FakeEngine>,
+    events: Arc<Events>,
+    shortcuts: Arc<FakeShortcuts>,
+    registry: Arc<RwLock<Registry>>,
+    statuses: Arc<(Mutex<Vec<Status>>, Condvar)>,
+    dictator: Arc<Dictator>,
+}
+
+fn harness(engine: FakeEngine, mic: FakeMic, inserters: Vec<Arc<FakeInserter>>, live: bool) -> Harness {
+    let mic = Arc::new(mic);
+    let engine = Arc::new(engine);
+    let events = Arc::new(Events::default());
+    let shortcuts = Arc::new(FakeShortcuts::default());
+    let (m, e, ev, sc) = (mic.clone(), engine.clone(), events.clone(), shortcuts.clone());
+    let perms = [P::Microphone, P::InsertText, P::Shortcuts, P::ReadTranscripts];
+    let plugin = TestPlugin(
+        PluginManifest::builtin("t.fake", "fake", &perms),
+        Box::new(move |r| {
+            r.audio_source("mic", m.clone())?;
+            r.speech_engine("engine", e.clone())?;
+            for (i, ins) in inserters.iter().enumerate() {
+                r.text_inserter(&format!("ins{i}"), i as i32, ins.clone())?;
+            }
+            r.text_processor("cap", 0, Arc::new(Capitalize))?;
+            r.text_processor("exclaim", 0, Arc::new(Exclaim))?;
+            r.voice_command("newline", 0, Arc::new(NewLine))?;
+            r.event_subscriber("events", ev.clone())?;
+            r.shortcut_source("keys", sc.clone())
+        }),
+    );
+    let mut reg = Registry::new();
+    reg.load(Arc::new(plugin)).unwrap();
+    let registry = Arc::new(RwLock::new(reg));
+
+    let statuses: Arc<(Mutex<Vec<Status>>, Condvar)> = Arc::default();
+    let s = statuses.clone();
+    let config =
+        DictationConfig { model: "m1".into(), languages: vec!["nl".into()], live, ..Default::default() };
+    let dictator = Arc::new(Dictator::new(
+        registry.clone(),
+        config,
+        Arc::new(move |st| {
+            s.0.lock().unwrap().push(st);
+            s.1.notify_all();
+        }),
+        Box::new(|| Some(TargetApp { id: "com.example.notes".into(), ..Default::default() })),
+    ));
+    Harness { mic, engine, events, shortcuts, registry, statuses, dictator }
+}
+
+impl Harness {
+    /// Wait until a terminal status (Idle / Inserted / Failed) arrives.
+    fn wait_done(&self) -> Status {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (lock, cv) = &*self.statuses;
+        let mut list = lock.lock().unwrap();
+        loop {
+            if let Some(s) =
+                list.iter().find(|s| matches!(s, Status::Idle | Status::Inserted { .. } | Status::Failed(_)))
+            {
+                return s.clone();
+            }
+            let left = deadline.checked_duration_since(Instant::now()).expect("timed out waiting for status");
+            list = cv.wait_timeout(list, left).unwrap().0;
+        }
+    }
+
+    fn statuses(&self) -> Vec<Status> {
+        self.statuses.0.lock().unwrap().clone()
+    }
+
+    fn record(&self, ms: u64) {
+        self.dictator.start().unwrap();
+        assert!(self.dictator.is_recording());
+        thread::sleep(Duration::from_millis(ms));
+        self.dictator.stop();
+    }
+
+    fn finished_events(&self) -> usize {
+        self.events.0.lock().unwrap().iter().filter(|e| matches!(e, Event::DictationFinished { .. })).count()
+    }
+}
+
+fn engine(text: &str) -> FakeEngine {
+    FakeEngine { text: text.into(), ..Default::default() }
+}
+
+// ---------- tests ----------
+
+#[test]
+fn non_live_happy_path() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("hallo wereld"), FakeMic::default(), vec![ins.clone()], false);
+    h.record(120);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+
+    assert_eq!(ins.text(), "Hallo wereld!", "full pipeline ran");
+    assert_eq!(dictation.raw_text, "hallo wereld");
+    assert_eq!(dictation.final_text, "Hallo wereld!");
+    assert_eq!(dictation.insert_method, Some(InsertMethod::Accessibility));
+    assert_eq!(dictation.target_app.as_deref(), Some("com.example.notes"));
+    assert_eq!(dictation.language.as_deref(), Some("nl"));
+    assert_eq!(dictation.model.as_deref(), Some("m1"));
+    assert!(dictation.duration_ms >= 50, "duration {}", dictation.duration_ms);
+    assert!(!h.mic.open.load(Ordering::SeqCst), "audio closed");
+    assert!(!h.dictator.is_busy());
+
+    let st = h.statuses();
+    assert!(matches!(st[0], Status::Recording { .. }));
+    assert!(st.contains(&Status::Transcribing));
+    let levels = st.iter().filter(|s| matches!(s, Status::Recording { level } if *level > 0.4)).count();
+    assert!((1..=5).contains(&levels), "level updates throttled, got {levels}");
+
+    let events = h.events.0.lock().unwrap();
+    assert!(
+        matches!(&events[0], Event::DictationStarted { target_app: Some(a) } if a == "com.example.notes")
+    );
+    assert!(
+        matches!(&events[1], Event::DictationFinished { dictation: d } if d.final_text == "Hallo wereld!")
+    );
+}
+
+#[test]
+fn live_streaming_inserts_while_speaking() {
+    let ins = FakeInserter::new(InsertMethod::Keystrokes, false);
+    let words = ["hallo", "daar", "wereld", "einde"].map(String::from).to_vec();
+    let eng = FakeEngine { live_words: Some(words), ..engine("unused") };
+    let h = harness(eng, FakeMic::default(), vec![ins.clone()], true);
+
+    h.dictator.start().unwrap();
+    // Wait until a few words were inserted while still recording.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ins.inserted.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "no live insertion");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.dictator.is_recording());
+    h.dictator.stop();
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+
+    let pieces = ins.inserted.lock().unwrap().clone();
+    assert_eq!(pieces[0], "Hallo", "first piece normalized, no leading space");
+    assert!(pieces[1..].iter().all(|p| p.starts_with(' ')), "spacing between pieces: {pieces:?}");
+    assert_eq!(ins.text(), "Hallo daar wereld einde", "only Normalize ran live");
+    assert_eq!(dictation.raw_text, "hallo daar wereld einde");
+    assert_eq!(dictation.final_text, "Hallo daar wereld einde");
+    assert_eq!(dictation.insert_method, Some(InsertMethod::Keystrokes));
+    assert_eq!(h.engine.transcribed.load(Ordering::SeqCst), 0, "no batch pass");
+    let threads = h.engine.pushed_on.lock().unwrap();
+    assert!(threads.iter().all(|t| t == "dint-dictation-live"), "fed on the worker thread");
+    assert!(!h.mic.open.load(Ordering::SeqCst));
+}
+
+#[test]
+fn live_falls_back_to_batch_when_stream_fails() {
+    let ins = FakeInserter::new(InsertMethod::Keystrokes, false);
+    let eng =
+        FakeEngine { live_words: Some(vec!["x".into()]), fail_stream_push: true, ..engine("gewoon tekst") };
+    let h = harness(eng, FakeMic::default(), vec![ins.clone()], true);
+    h.record(60);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(dictation.final_text, "Gewoon tekst!");
+    assert_eq!(h.engine.transcribed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn live_without_streaming_engine_transcribes_after_release() {
+    let ins = FakeInserter::new(InsertMethod::Paste, false);
+    let h = harness(engine("na loslaten"), FakeMic::default(), vec![ins.clone()], true);
+    h.record(60);
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert_eq!(ins.text(), "Na loslaten!");
+}
+
+#[test]
+fn inserter_fallback_remembers_working_method() {
+    let broken = FakeInserter::new(InsertMethod::Accessibility, true);
+    let works = FakeInserter::new(InsertMethod::Paste, false);
+    let words = ["een", "twee", "drie"].map(String::from).to_vec();
+    let eng = FakeEngine { live_words: Some(words), ..engine("") };
+    let h = harness(eng, FakeMic::default(), vec![broken.clone(), works.clone()], true);
+    h.record(150);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(works.text(), "Een twee drie");
+    assert_eq!(dictation.insert_method, Some(InsertMethod::Paste));
+    assert_eq!(broken.calls.load(Ordering::SeqCst), 1, "failing inserter tried once, then skipped");
+
+    // Next dictation for the same app starts with the remembered inserter.
+    h.statuses.0.lock().unwrap().clear();
+    h.engine.pushed_on.lock().unwrap().clear();
+    h.record(150);
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert_eq!(broken.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn all_inserters_fail_reports_and_keeps_history() {
+    let broken = FakeInserter::new(InsertMethod::Accessibility, true);
+    let h = harness(engine("tekst"), FakeMic::default(), vec![broken], false);
+    h.record(50);
+    let Status::Failed(msg) = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert!(msg.contains("Could not insert"), "{msg}");
+    assert_eq!(h.finished_events(), 1, "still saved to history");
+}
+
+#[test]
+fn empty_transcript_goes_idle() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("   "), FakeMic::default(), vec![ins.clone()], false);
+    h.record(50);
+    assert_eq!(h.wait_done(), Status::Idle);
+    assert_eq!(ins.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.finished_events(), 0);
+}
+
+#[test]
+fn engine_failure_reports_human_message() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let eng = FakeEngine { fail: true, ..engine("x") };
+    let h = harness(eng, FakeMic::default(), vec![ins.clone()], false);
+    h.record(50);
+    let Status::Failed(msg) = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert!(msg.contains("model not downloaded"), "{msg}");
+    assert_eq!(ins.calls.load(Ordering::SeqCst), 0);
+    assert!(!h.mic.open.load(Ordering::SeqCst));
+    // Ready for the next one.
+    h.dictator.start().unwrap();
+    h.dictator.cancel();
+}
+
+#[test]
+fn insert_text_command_inserts_command_text() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("nieuwe regel"), FakeMic::default(), vec![ins.clone()], false);
+    h.record(50);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(ins.text(), "\n", "pipeline skipped for commands");
+    assert_eq!(dictation.raw_text, "nieuwe regel");
+    assert_eq!(dictation.final_text, "\n");
+}
+
+#[test]
+fn start_errors() {
+    let mic = FakeMic { fail: true, ..Default::default() };
+    let h = harness(engine("x"), mic, vec![], false);
+    assert!(matches!(h.dictator.start(), Err(Error::Audio(_))));
+    assert!(matches!(h.statuses().last(), Some(Status::Failed(m)) if m.contains("device busy")));
+    assert!(!h.dictator.is_recording() && !h.dictator.is_busy());
+
+    let h = harness(engine("x"), FakeMic::default(), vec![], false);
+    h.dictator.set_config(DictationConfig { engine: Some("nope/engine".into()), ..h.dictator.config() });
+    assert_eq!(h.dictator.start(), Err(Error::NoSpeechEngine(Some("nope/engine".into()))));
+    assert_eq!(h.mic.opened.load(Ordering::SeqCst), 0);
+
+    h.dictator.set_config(DictationConfig { engine: Some("t.fake/engine".into()), ..h.dictator.config() });
+    h.statuses.0.lock().unwrap().clear();
+    h.dictator.start().unwrap();
+    assert_eq!(h.dictator.start(), Err(Error::Busy));
+    h.dictator.cancel();
+    assert_eq!(h.wait_done(), Status::Idle);
+    assert!(!h.mic.open.load(Ordering::SeqCst));
+
+    h.registry.write().unwrap().set_enabled("t.fake", false);
+    assert_eq!(h.dictator.start(), Err(Error::NoSpeechEngine(Some("t.fake/engine".into()))));
+}
+
+#[test]
+fn controller_hold_records_while_held() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("vastgehouden"), FakeMic::default(), vec![ins.clone()], false);
+    let c =
+        ShortcutController::start(h.registry.clone(), "fn", ShortcutMode::Hold, h.dictator.clone()).unwrap();
+    h.shortcuts.fire(ShortcutEvent::Pressed);
+    assert!(h.dictator.is_recording());
+    h.shortcuts.fire(ShortcutEvent::Pressed); // key repeat: ignored
+    assert!(h.dictator.is_recording());
+    thread::sleep(Duration::from_millis(200));
+    h.shortcuts.fire(ShortcutEvent::Released);
+    assert!(!h.dictator.is_recording());
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert_eq!(ins.text(), "Vastgehouden!");
+    c.stop();
+    assert!(h.shortcuts.sink.lock().unwrap().is_none(), "listener stopped");
+}
+
+#[test]
+fn controller_short_tap_cancels() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("per ongeluk"), FakeMic::default(), vec![ins.clone()], false);
+    let _c =
+        ShortcutController::start(h.registry.clone(), "fn", ShortcutMode::Hold, h.dictator.clone()).unwrap();
+    h.shortcuts.fire(ShortcutEvent::Pressed);
+    h.shortcuts.fire(ShortcutEvent::Released);
+    assert_eq!(h.wait_done(), Status::Idle);
+    assert_eq!(h.engine.transcribed.load(Ordering::SeqCst), 0);
+    assert_eq!(ins.calls.load(Ordering::SeqCst), 0);
+    assert!(!h.mic.open.load(Ordering::SeqCst));
+}
+
+#[test]
+fn controller_toggle() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("aan uit"), FakeMic::default(), vec![ins.clone()], false);
+    let _c =
+        ShortcutController::start(h.registry.clone(), "ctrl+space", ShortcutMode::Toggle, h.dictator.clone())
+            .unwrap();
+    h.shortcuts.fire(ShortcutEvent::Pressed);
+    h.shortcuts.fire(ShortcutEvent::Released);
+    assert!(h.dictator.is_recording(), "release does not stop in toggle mode");
+    thread::sleep(Duration::from_millis(50));
+    h.shortcuts.fire(ShortcutEvent::Pressed);
+    assert!(!h.dictator.is_recording());
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert_eq!(ins.text(), "Aan uit!");
+}
+
+#[test]
+fn controller_rejects_bad_binding() {
+    let h = harness(engine("x"), FakeMic::default(), vec![], false);
+    let err = ShortcutController::start(h.registry.clone(), "bad", ShortcutMode::Hold, h.dictator.clone())
+        .err()
+        .expect("rejected");
+    assert!(err.to_string().contains("unknown key"), "{err}");
+}

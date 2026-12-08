@@ -3,3 +3,6 @@
 *.db
 *.db-wal
 *.db-shm
+node_modules/
+dist/
+apps/desktop/gen/

@@ -12,18 +12,22 @@ Free, open-source dictation and meeting transcription for **macOS, Windows and L
 - **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
 - **Local first**: speech recognition runs on your own devices; audio never goes to us
 
-Stack: Rust, [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) + [gpui-component](https://github.com/longbridge/gpui-kit) (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.
+Stack: Rust, [Tauri 2](https://tauri.app) + React/TypeScript (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.
 
 **Status:** early development, nothing to install yet. Plan: [docs/PLAN.md](docs/PLAN.md) (Dutch). Code layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Build from source
 
-Requires Rust (stable). On Linux, first run `script/install-linux-deps.sh`.
+Requires Rust (stable), Node 22+ with [pnpm](https://pnpm.io), and cmake + a C/C++ compiler (Xcode Command Line Tools on macOS, Visual Studio Build Tools on Windows). On Linux (Debian/Ubuntu), first run `script/install-linux-deps.sh`.
 
 ```sh
-cargo run -p dint-voice
-cargo test --workspace
+pnpm install          # JS dependencies (Tauri CLI + desktop UI)
+pnpm tauri dev        # run the desktop app
+pnpm tauri build      # installers in target/release/bundle/
+cargo test --workspace   # Rust tests (run `pnpm --dir apps/desktop/ui build` once first)
 ```
+
+More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#development). Releases and auto-update: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 

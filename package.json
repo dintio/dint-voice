@@ -1,0 +1,16 @@
+{
+  "name": "dint-voice-workspace",
+  "private": true,
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "ui:dev": "pnpm --dir apps/desktop/ui dev",
+    "ui:build": "pnpm --dir apps/desktop/ui build",
+    "ui:typecheck": "pnpm --dir apps/desktop/ui exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

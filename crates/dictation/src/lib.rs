@@ -1,1 +1,191 @@
-//! Dictation session orchestration. STUB: to be implemented.
+//! Dictation session orchestration: shortcut → audio → speech → text
+//! pipeline → insertion → history event.
+//!
+//! GPUI-free and platform-free: every platform piece (microphone, speech
+//! engine, inserters, global shortcuts) is reached through the plugin
+//! [`Registry`](dint_plugin::Registry), so the whole flow can be tested with
+//! fake plugins.
+//!
+//! * [`Dictator`] runs one dictation at a time. With `live` enabled and a
+//!   streaming engine, committed text is inserted while the user speaks
+//!   (A2); otherwise the full recording is transcribed and inserted after
+//!   release (A3).
+//! * [`ShortcutController`] maps a global shortcut (hold or toggle, A1) to
+//!   [`Dictator::start`] / [`Dictator::stop`].
+
+mod dictator;
+mod insert;
+mod live;
+mod shortcut;
+
+use std::fmt;
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
+
+pub use dictator::{Dictator, StatusCallback, TargetFn};
+pub use shortcut::{MIN_HOLD, ShortcutController, ShortcutMode};
+
+/// Settings for a dictation. Changes apply to the next session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DictationConfig {
+    /// Registry id of the speech engine (`plugin/id`); `None` = first registered.
+    pub engine: Option<String>,
+    /// Model id passed to the engine.
+    pub model: String,
+    /// Languages to expect; empty means auto-detect.
+    pub languages: Vec<String>,
+    /// Insert committed text while speaking (needs a streaming engine).
+    pub live: bool,
+    /// Sample rate requested from the audio source.
+    pub sample_rate: u32,
+    /// Audio device id; `None` = system default.
+    pub audio_device: Option<String>,
+}
+
+impl Default for DictationConfig {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            model: String::new(),
+            languages: Vec::new(),
+            live: true,
+            sample_rate: 16_000,
+            audio_device: None,
+        }
+    }
+}
+
+/// Progress of the current dictation, reported through the status callback.
+///
+/// Serializes with an internal `state` tag for the web UI, e.g.
+/// `{"state":"recording","level":0.2}`, `{"state":"inserted","dictation":{..}}`,
+/// `{"state":"failed","message":".."}`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Idle,
+    /// Recording; `level` is the RMS of the latest audio (0.0..=1.0), throttled.
+    Recording {
+        level: f32,
+    },
+    /// Recording stopped; final transcription / insertion running.
+    Transcribing,
+    /// Text was inserted (live or after release).
+    Inserted {
+        dictation: dint_core::Dictation,
+    },
+    /// Something went wrong; a human readable message.
+    Failed(String),
+}
+
+impl serde::Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "state", rename_all = "snake_case")]
+        enum Wire<'a> {
+            Idle,
+            Recording { level: f32 },
+            Transcribing,
+            Inserted { dictation: &'a dint_core::Dictation },
+            Failed { message: &'a str },
+        }
+        match self {
+            Self::Idle => Wire::Idle,
+            Self::Recording { level } => Wire::Recording { level: *level },
+            Self::Transcribing => Wire::Transcribing,
+            Self::Inserted { dictation } => Wire::Inserted { dictation },
+            Self::Failed(message) => Wire::Failed { message },
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Why a dictation could not start.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A dictation is already recording or still finishing.
+    Busy,
+    /// No (enabled) speech engine, or the configured one is missing.
+    NoSpeechEngine(Option<String>),
+    /// No (enabled) audio source.
+    NoAudioSource,
+    /// The audio source failed to open.
+    Audio(String),
+    /// The global shortcut could not be registered (human readable).
+    Shortcut(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("A dictation is already running"),
+            Self::NoSpeechEngine(Some(id)) => write!(f, "Speech engine \"{id}\" is not available"),
+            Self::NoSpeechEngine(None) => f.write_str("No speech engine is installed"),
+            Self::NoAudioSource => f.write_str("No microphone is available"),
+            Self::Audio(e) => write!(f, "Could not open the microphone: {e}"),
+            Self::Shortcut(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Run plugin code so a panic cannot take down the caller.
+pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::error!(what, "plugin panicked");
+            Err(format!("{what} crashed"))
+        }
+    }
+}
+
+/// Lock a mutex, recovering from poisoning (a panicking plugin must not
+/// wedge the dictator).
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Read-lock the registry, recovering from poisoning. Keep the guard short.
+pub(crate) fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `next` with a leading space when it must be separated from `prev`.
+/// Same rules as [`dint_core::Transcript`].
+pub(crate) fn join_words(prev: &str, next: &str) -> String {
+    let next = next.trim_matches(' ');
+    if next.is_empty() {
+        return String::new();
+    }
+    let needs_space = !prev.is_empty()
+        && !prev.ends_with(char::is_whitespace)
+        && !next.starts_with(char::is_whitespace)
+        && !next.starts_with(['.', ',', '!', '?', ':', ';', ')']);
+    if needs_space { format!(" {next}") } else { next.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Status, join_words};
+
+    #[test]
+    fn status_serializes_with_state_tag() {
+        let json = |s: &Status| serde_json::to_string(s).unwrap();
+        assert_eq!(json(&Status::Idle), r#"{"state":"idle"}"#);
+        assert_eq!(json(&Status::Recording { level: 0.5 }), r#"{"state":"recording","level":0.5}"#);
+        assert_eq!(json(&Status::Failed("x".into())), r#"{"state":"failed","message":"x"}"#);
+    }
+
+    #[test]
+    fn joins_with_spaces() {
+        assert_eq!(join_words("", "Hallo"), "Hallo");
+        assert_eq!(join_words("Hallo", "wereld"), " wereld");
+        assert_eq!(join_words("Hallo", "."), ".");
+        assert_eq!(join_words("Hallo ", "wereld"), "wereld");
+        assert_eq!(join_words("Hallo", "\n"), "\n");
+        assert_eq!(join_words("Hallo", "  "), "");
+    }
+}
