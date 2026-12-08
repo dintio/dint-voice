@@ -1416,6 +1416,7 @@ dependencies = [
  "dint-core",
  "dint-plugin",
  "hound",
+ "tempfile",
  "tracing",
 ]
 

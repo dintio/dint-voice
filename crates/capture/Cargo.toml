@@ -16,3 +16,6 @@ dint-core.workspace = true
 dint-plugin.workspace = true
 hound = "3.5"
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
