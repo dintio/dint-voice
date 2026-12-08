@@ -11,6 +11,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+cpal = "0.18"
 dint-core.workspace = true
 dint-plugin.workspace = true
+hound = "3.5"
 tracing.workspace = true

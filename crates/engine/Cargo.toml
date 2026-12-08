@@ -14,3 +14,16 @@ workspace = true
 dint-core.workspace = true
 dint-plugin.workspace = true
 tracing.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+
+# CPU backend everywhere; Metal only on macOS. (Vulkan/CUDA on Windows/Linux
+# need system SDKs and are left for later.)
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+transcribe-cpp = { version = "0.6.0", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
