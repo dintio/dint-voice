@@ -4,6 +4,7 @@
 //! recovery) → GPUI application → main window.
 
 mod app;
+mod plugins;
 mod views;
 
 use anyhow::Context as _;
@@ -23,6 +24,9 @@ fn main() -> anyhow::Result<()> {
     store.recover_interrupted()?;
     tracing::info!(data = %dirs.root().display(), "Dint Voice starting");
 
-    app::run(dirs, store);
+    let plugins = plugins::load(&dirs, &store);
+    plugins.registry.emit(&dint_plugin::Event::AppStarted { version: env!("CARGO_PKG_VERSION").into() });
+
+    app::run(dirs, store, plugins);
     Ok(())
 }

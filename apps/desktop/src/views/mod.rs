@@ -1,6 +1,7 @@
 mod history;
 mod main_window;
 mod meetings;
+mod plugins;
 mod settings;
 
 pub use main_window::MainWindow;

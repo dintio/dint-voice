@@ -9,6 +9,7 @@ Free, open-source dictation and meeting transcription for **macOS, Windows and L
 - **Pair by QR code**: end-to-end encrypted, peer-to-peer ([iroh](https://github.com/n0-computer/iroh)), no open ports, optional self-hosted relay
 - **Dint Server** (optional, self-hosted): central storage, transcription and summaries for a team
 - **Any LLM**: API keys, local models (Ollama, LM Studio), or sign in with an existing subscription via [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental)
+- **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
 - **Local first**: speech recognition runs on your own devices; audio never goes to us
 
 Stack: Rust, [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) + [gpui-component](https://github.com/longbridge/gpui-kit) (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.

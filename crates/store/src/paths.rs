@@ -58,13 +58,23 @@ impl DataDirs {
         self.root.join("logs")
     }
 
+    /// Installed plugins, one subdirectory with a `plugin.toml` each.
+    pub fn plugins(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    /// Private data directory for one plugin.
+    pub fn plugin_data(&self, plugin_id: &str) -> PathBuf {
+        self.root.join("plugin-data").join(plugin_id)
+    }
+
     /// Relative path for a new audio file: `YYYY/MM/<id>-<track>.wav`.
     pub fn new_audio_path(at: time::OffsetDateTime, id: uuid::Uuid, track: &str) -> String {
         format!("{:04}/{:02}/{id}-{track}.wav", at.year(), u8::from(at.month()))
     }
 
     pub fn create_all(&self) -> Result<()> {
-        for dir in [self.root.clone(), self.audio(), self.models(), self.logs()] {
+        for dir in [self.root.clone(), self.audio(), self.models(), self.logs(), self.plugins()] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())

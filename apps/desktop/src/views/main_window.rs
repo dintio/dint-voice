@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::history::HistoryView;
 use super::meetings::MeetingsView;
+use super::plugins::PluginsView;
 use super::settings::SettingsView;
 use crate::app::AppState;
 
@@ -15,6 +16,7 @@ use crate::app::AppState;
 enum Page {
     History,
     Meetings,
+    Plugins,
     Settings,
 }
 
@@ -22,6 +24,7 @@ pub struct MainWindow {
     page: Page,
     history: Entity<HistoryView>,
     meetings: Entity<MeetingsView>,
+    plugins: Entity<PluginsView>,
     settings: Entity<SettingsView>,
 }
 
@@ -31,6 +34,7 @@ impl MainWindow {
             page: Page::History,
             history: cx.new(|cx| HistoryView::new(state.clone(), window, cx)),
             meetings: cx.new(|_| MeetingsView::new(state.clone())),
+            plugins: cx.new(|_| PluginsView::new(state.clone())),
             settings: cx.new(|_| SettingsView::new(state)),
         }
     }
@@ -56,6 +60,7 @@ impl Render for MainWindow {
         let content: AnyView = match self.page {
             Page::History => self.history.clone().into(),
             Page::Meetings => self.meetings.clone().into(),
+            Page::Plugins => self.plugins.clone().into(),
             Page::Settings => self.settings.clone().into(),
         };
 
@@ -76,6 +81,7 @@ impl Render for MainWindow {
                     .child(SidebarGroup::new("Dint Voice").child(SidebarMenu::new().children([
                         self.item("Dictations", IconName::Inbox, Page::History, cx),
                         self.item("Meetings", IconName::Calendar, Page::Meetings, cx),
+                        self.item("Plugins", IconName::LayoutDashboard, Page::Plugins, cx),
                         self.item("Settings", IconName::Settings, Page::Settings, cx),
                     ])))
                     .footer(

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "crates/core", "crates/store"]
+members = ["apps/desktop", "crates/core", "crates/plugin", "crates/store"]
 
 
 [workspace.package]
@@ -13,6 +13,7 @@ rust-version = "1.90"
 [workspace.dependencies]
 dint-core = { path = "crates/core" }
 dint-store = { path = "crates/store" }
+dint-plugin = { path = "crates/plugin" }
 
 anyhow = "1"
 thiserror = "2"
@@ -26,6 +27,8 @@ directories = "6"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 rusqlite_migration = "2.9"
 tempfile = "3"
+toml = "1"
+semver = { version = "1", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

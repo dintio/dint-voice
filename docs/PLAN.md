@@ -25,6 +25,7 @@ Status: fase 1 gestart (december 2026): workspace, domeinmodel, lokale database 
 | 9 | Bereikbaarheid | Telefoon ↔ computer/server koppelen via **QR-code**, verbinding via **iroh** (P2P, end-to-end versleuteld) met een kleine, zelf te hosten **Dint Relay** |
 | 10 | Schermcontext | **Screenshot + toegankelijkheidsinformatie** van het actieve venster om gedicteerde tekst automatisch te corrigeren (opt-in) |
 | 11 | Lokale database | **SQLite** (ingebouwd, WAL, FTS5-zoeken, UUIDv7-sleutels voor latere sync); audio als bestanden; geheimen in de sleutelhanger. Details in [ARCHITECTURE.md](ARCHITECTURE.md) |
+| 12 | Uitbreidbaarheid | **Alles via plugins.** Elke functie is een extensiepunt; ingebouwde functies zijn zelf plugins. Externe plugins in elke taal (JSON-RPC via stdio), later WASM met sandbox. Details in [PLUGINS.md](PLUGINS.md) |
 
 ---
 
