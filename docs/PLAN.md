@@ -430,3 +430,44 @@ Met twee ontwikkelaars kunnen fase 6 (Windows/Linux) en 7–8 (telefoon/server) 
    6. `spike-screenfix`: screenshot + visiemodel-correctie
    7. `spike-benchmark`: Nederlandse modellen
 4. Resultaten in `docs/spikes/` vastleggen → definitieve keuzes → fase 1.
+
+---
+
+## 14. Uitwerking: Tauri-plugins, vensters, spraak, video en betrouwbaarheid
+
+De uitwerking staat in [`docs/plan/`](plan/). Elk document koppelt een functie aan een **framework-neutrale host-service** (Rust-crate met trait) die de Tauri-app (`apps/desktop`) via commands, events en channels aanbiedt.
+
+| Document | Inhoud | Prioriteit |
+|---|---|---|
+| [01-tauri-shell](plan/01-tauri-shell.md) | Global Shortcut, System Tray, Autostart, Single Instance, Positioner, Window State, Process | Essentieel / Middel |
+| [02-tauri-data](plan/02-tauri-data.md) | Clipboard, Store, SQL, Stronghold → sleutelhanger, File System, Dialog, Opener | Essentieel / Hoog / Middel |
+| [03-tauri-network](plan/03-tauri-network.md) | Updater, HTTP Client, WebSocket, Upload, Deep Linking | Essentieel / Hoog / Middel |
+| [04-tauri-ops](plan/04-tauri-ops.md) | Notifications, Logging, Shell, OS Information, CLI | Hoog / Middel |
+| [05-windows](plan/05-windows.md) | Vier vensters: opname-overlay, hoofdvenster, instellingen, snelmenu; focusregels | Essentieel |
+| [06-voice](plan/06-voice.md) | Audiotechniek (cpal, rodio, rubato, VAD, RNNoise, Opus), voice-first functies, spraakmodi, AI-providers (LiteLLM, CLIProxyAPI, STT los van LLM) | Hoog |
+| [07-video-reliability](plan/07-video-reliability.md) | Scherm-/webcamopname (nieuwe fase 9b), betrouwbaarheid van opnames, opname-statusmachine | Hoog |
+| [08-framework-roadmap](plan/08-framework-roadmap.md) | Onderbouwing Tauri, IPC-regels, gecombineerde roadmap en bijgewerkte duur | – |
+
+**Gebruik van de officiële Tauri-plugins (samenvatting)**
+| Tauri-functie | Keuze in Dint Voice |
+|---|---|
+| Global Shortcut | **Eigen** `dint-shortcuts` (handy-keys): push-to-talk met losse modifier/loslaten kan de plugin niet |
+| System Tray | Tauri `TrayIconBuilder` (ingebouwd), menumodel in `dint-shell` |
+| Autostart | `tauri-plugin-autostart`, standaard uit |
+| Clipboard | **Eigen** `dint-clipboard` (snapshot + herstel, A3) |
+| Updater | `tauri-plugin-updater` (minisign, GitHub Releases), nooit tijdens opname |
+| Single Instance | `tauri-plugin-single-instance` + `dint-ipc` voor de CLI |
+| Positioner | **Eigen** plaatsing (`dint-shell::placement`, caret/cursor/multi-monitor) |
+| Store / SQL | **Bestaand** `dint-store` (SQLite); webview krijgt geen `sql:`/`store:` |
+| Notifications | `tauri-plugin-notification` achter `dint-notify`-beleid (geen transcripttekst) |
+| Stronghold | **Niet** (deprecated): OS-sleutelhanger via `dint-secrets` |
+| File System | **Eigen** `dint-store::media` (retentie, schijfruimte, `.part`-herstel) |
+| HTTP / WebSocket | **Eigen** `dint-net` in Rust; de webview praat nooit direct met providers |
+| Logging | **Eigen** `dint-diag` (rollende logs, redactie, diagnosebundel) |
+| Window State | `tauri-plugin-window-state` (hoofd- en instellingenvenster) |
+| Deep Linking | `tauri-plugin-deep-link` + strikte parser `dint-links` |
+| Dialog / Opener | `tauri-plugin-dialog` / `tauri-plugin-opener` via Rust-commands met allowlist |
+| Shell / Process | **Eigen** `dint-exec` (allowlist + checksum); `tauri-plugin-process` voor herstart |
+| Upload | **Eigen** `dint-sync` (eigen server/S3/WebDAV, hervatbaar); geen Dint-cloud |
+| OS Information | `dint-probe` (os, Wayland/X11, GPU, RAM → modeladvies) |
+| CLI | `dint-voice` subcommando's via `dint-ipc` naar de lopende instantie |
