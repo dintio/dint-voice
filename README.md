@@ -1,14 +1,17 @@
 # Dint Voice
 
-Free, open-source dictation and meeting transcription for macOS.
+Free, open-source dictation and meeting transcription for **macOS, Windows and Linux**, with a phone app and an optional self-hosted server.
 
 - **Live dictation** in any text field: words appear while you speak (Dutch, English and 20+ other languages)
+- **Screen-aware auto-correction** (opt-in): looks at the active window to fix names and terms in what you dictated
 - **Meeting recording**: microphone + system audio from any call (Zoom, Teams, Meet, ...), no bot joins
-- **Transcripts, speakers, summaries and action items**
-- **Any LLM**: OpenAI-compatible endpoints (OpenAI, OpenRouter, Groq, Ollama, LM Studio), Anthropic, Apple Intelligence, or none
-- **Local first**: speech recognition runs on your Mac (Metal); audio never leaves your machine
+- **Phone on the table**: record in-person meetings with the mobile app; recordings sync to your own computer or server
+- **Pair by QR code**: end-to-end encrypted, peer-to-peer ([iroh](https://github.com/n0-computer/iroh)), no open ports, optional self-hosted relay
+- **Dint Server** (optional, self-hosted): central storage, transcription and summaries for a team
+- **Any LLM**: API keys, local models (Ollama, LM Studio), or sign in with an existing subscription via [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental)
+- **Local first**: speech recognition runs on your own devices; audio never goes to us
 
-Stack: Rust, [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) + [gpui-component](https://github.com/longbridge/gpui-kit) (native, no webview), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp).
+Stack: Rust, [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) + [gpui-component](https://github.com/longbridge/gpui-kit) (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.
 
 **Status:** planning, nothing to install yet. See the plan in [docs/PLAN.md](docs/PLAN.md) (Dutch).
 
