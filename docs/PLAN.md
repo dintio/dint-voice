@@ -4,7 +4,7 @@ Status: concept, 8 december 2026. Nog niets gebouwd.
 
 - **Naam:** Dint Voice
 - **Repo:** [github.com/dintio/dint-voice](https://github.com/dintio/dint-voice), **publiek en open source (MIT)**. Iedereen mag het gebruiken, aanpassen en bijdragen.
-- **Releases/updates:** GitHub Releases in dezelfde repo (gesigneerde `.dmg` + update-metadata voor `tauri-plugin-updater`)
+- **Releases/updates:** GitHub Releases in dezelfde repo (gesigneerde `.dmg` + Sparkle-appcast voor auto-updates)
 - **Bundle-ID:** `io.dint.voice`
 
 Doel: een gratis, open-source Mac-app die **dicteren** (zoals Handy / Wispr Flow) en **meetings opnemen** (zoals Wispr Notetaker / Granola) combineert. Spraakherkenning lokaal, met **elke LLM** naar keuze voor opschonen, samenvatten en vragen stellen.
@@ -17,6 +17,7 @@ Doel: een gratis, open-source Mac-app die **dicteren** (zoals Handy / Wispr Flow
 | 3 | LLM | **Elke provider.** Geen vaste standaard; de gebruiker kiest (OpenAI-compatibel, Anthropic, lokaal, Apple). Werkt ook zonder LLM |
 | 4 | Dicteerstijl | **Live typen** in het tekstveld is de standaard. Plakken na loslaten blijft alleen als terugval |
 | 5 | Agenda | **Geen agenda-koppeling.** Meetings start je handmatig of via call-detectie |
+| 6 | UI-framework | **GPUI** (Zed) + `gpui-component`, volledig Rust, geen webview. Tauri 2 + React is de terugvaloptie als `spike-gpui` in fase 0 faalt |
 
 ---
 
@@ -114,44 +115,62 @@ Gebaseerd op hun website en helpcenter (december 2026):
 | C8 | Webhooks na elke meeting (JSON met transcript, samenvatting, actiepunten), zodat iedereen zelf koppelt (n8n, Zapier, Windmill, ClickUp, CRM) | 6 |
 
 ### Bewust niet in de eerste versie
-Mobiel, Windows/Linux, **agenda-koppeling**, accounts en teamfuncties (gedeelde woordenboeken, SSO), cloud-sync, een bot die zelf aan calls deelneemt. Windows/Linux is later mogelijk omdat Tauri en `transcribe-cpp` cross-platform zijn; bijdragen uit de community zijn welkom.
+Mobiel, Windows/Linux, **agenda-koppeling**, accounts en teamfuncties (gedeelde woordenboeken, SSO), cloud-sync, een bot die zelf aan calls deelneemt. Windows/Linux is later mogelijk omdat GPUI en `transcribe-cpp` cross-platform zijn; bijdragen uit de community zijn welkom.
 
 ---
 
 ## 3. Architectuur
 
 ```
-┌────────────────────────── Tauri-app (één proces) ──────────────────────────┐
-│ React UI (webview)                                                          │
-│  Home · Dicteren · Meetings · Meeting-detail · Zoeken/Ask · Instellingen    │
-│  Overlay-vensters: opname-indicator, ghost-tekst bij cursor, meeting-HUD    │
-└───────────────▲─────────────────────────────────────────────────────────────┘
-                │ tauri commands + events (tauri-specta, getypeerd)
-┌───────────────┴──────────────── Rust-core ──────────────────────────────────┐
-│ hotkeys (handy-keys) ─► dictation-controller ─► insertion (AX / typen / plak)│
-│                              │                                              │
-│ audio-capture ──────────────►│◄────────────── meeting-controller            │
-│  • mic (handy-recorder / Voice Processing IO met echo-onderdrukking)        │
-│  • system (Core Audio process tap, per app of alles)                        │
-│  • ringbuffer → schijf (Opus/FLAC, per spoor)                               │
-│                              ▼                                              │
-│ engine-supervisor ── IPC ──► [worker-proces] transcribe-cpp + Metal         │
-│                                ASR (streaming + batch), VAD, diarisatie, LID │
-│ text-pipeline: regels → woordenboek → snippets → (LLM) → stijl              │
-│ llm-client (providers, templates, structured output, map-reduce)            │
-│ context (Accessibility: app, URL, veldtekst, selectie, cursorpositie)       │
-│ storage: SQLite (rusqlite + FTS5 + sqlite-vec) + audiobestanden             │
-│ integrations: call-detectie, MCP-server, Markdown-export, webhooks           │
-└──────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────── Dint Voice (één Rust-binary) ───────────────────────────┐
+│ UI: GPUI + gpui-component (Metal)                                                   │
+│  Hoofdvenster: Home · Dicteren · Meetings · Meeting-detail · Zoeken/Ask · Instellingen│
+│  Overlays: WindowKind::PopUp (NSPanel, non-activating, focus=false)                 │
+│            → opname-indicator, ghost-tekst bij cursor, meeting-HUD                   │
+│  Menubalk: NSStatusItem via `tray-icon`/objc2; ActivationPolicy::Accessory (geen Dock)│
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│ hotkeys (handy-keys) ─► dictation-controller ─► insertion (AX / typen / plak)        │
+│                              │                                                       │
+│ audio-capture ──────────────►│◄────────────── meeting-controller                     │
+│  • mic (handy-recorder / Voice Processing IO met echo-onderdrukking)                 │
+│  • system (Core Audio process tap, per app of alles)                                 │
+│  • ringbuffer → schijf (Opus/FLAC, per spoor)                                        │
+│                              ▼                                                       │
+│ engine-supervisor ── IPC ──► [worker-proces] transcribe-cpp + Metal                  │
+│                                ASR (streaming + batch), VAD, diarisatie, LID          │
+│ text-pipeline: regels → woordenboek → snippets → (LLM) → stijl                       │
+│ llm-client (providers, templates, structured output, map-reduce)                     │
+│ context (Accessibility: app, URL, veldtekst, selectie, cursorpositie)                │
+│ storage: SQLite (rusqlite + FTS5 + sqlite-vec) + audiobestanden                      │
+│ integrations: call-detectie, MCP-server, Markdown-export, webhooks                   │
+└──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+UI en core communiceren direct via GPUI-`Entity`'s en kanalen: geen IPC-brug of getypeerde JS-bindings nodig.
+
 **Stack**
-- Tauri 2, Rust (tokio), React 19 + TypeScript + Vite + Tailwind + shadcn/Radix, Zustand of TanStack Query.
-- macOS-API's via `objc2-*` (Core Audio, AVFoundation, ApplicationServices/AX, Security/Keychain, ScreenCaptureKit als fallback).
-- Cargo-workspace met losse crates (`capture`, `engine`, `dictation`, `insertion`, `meetings`, `llm`, `store`, `integrations`), zodat stukken los te testen en later herbruikbaar zijn.
-- Updates via `tauri-plugin-updater` vanaf GitHub Releases van deze repo. Gesigneerd en genotariseerd met een Apple Developer ID, zodat Gatekeeper niet blokkeert.
-- Ook installeerbaar via Homebrew (`brew install --cask dint-voice`) zodra er een stabiele release is.
-- Open source-basis: `LICENSE` (MIT), `CONTRIBUTING.md`, issue-templates, CI (lint, tests, build) op elke PR, en vermelding van de MIT-crates van Handy in `THIRD_PARTY_NOTICES.md`.
+- **UI:** [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (Apache-2.0, 0.2.x, vóór 1.0) + [GPUI Kit / `gpui-component`](https://github.com/longbridge/gpui-kit) (Apache-2.0, 0.13, 75+ componenten: formulieren, tabellen, virtuele lijsten, Markdown, grafieken, thema's, AccessKit). Versies exact vastpinnen; upgraden is een bewuste taak.
+- **Core:** Rust (tokio), `objc2-*` voor macOS-API's (Core Audio, AVFoundation, ApplicationServices/AX, Security/Keychain, AppKit voor NSStatusItem, ScreenCaptureKit als fallback).
+- Cargo-workspace met losse crates (`ui`, `capture`, `engine`, `dictation`, `insertion`, `meetings`, `llm`, `store`, `integrations`). Alleen `ui` hangt af van GPUI, zodat een overstap naar Tauri de rest niet raakt.
+- **Updates:** GPUI heeft geen updater. Optie A: [Sparkle](https://sparkle-project.org) via objc2 (standaard op macOS, appcast op GitHub Releases). Optie B: eigen updater die GitHub Releases leest en de app vervangt. Voorkeur: Sparkle.
+- **Distributie:** gesigneerd en genotariseerd met een Apple Developer ID; later ook Homebrew (`brew install --cask dint-voice`).
+- Open-source-basis: `LICENSE` (MIT), `CONTRIBUTING.md`, issue-templates, CI (lint, tests, build) op elke PR, en `THIRD_PARTY_NOTICES.md` voor de crates van Handy (MIT) en GPUI/gpui-component (Apache-2.0).
+
+### Waarom GPUI (en wat het kost)
+Gecontroleerd in de broncode van GPUI en GPUI Kit (8 december 2026):
+
+| Behoefte | GPUI | Status |
+|---|---|---|
+| Overlay die je tekstveld niet de focus afneemt | `WindowKind::PopUp` maakt een `NSPanel` met `NonactivatingPanel` op `NSPopUpWindowLevel`; `WindowOptions { focus: false }` | **Ingebouwd** |
+| Menubalk-app zonder Dock-icoon | `App::set_activation_policy(ActivationPolicy::Accessory)` | **Ingebouwd** |
+| Grote transcripten vloeiend tonen | Virtuele lijsten + Markdown in `gpui-component` | **Ingebouwd** |
+| Toegankelijkheid (VoiceOver) | AccessKit in GPUI Kit | **Ingebouwd** |
+| Tray-icoon (NSStatusItem) | Niet in GPUI of GPUI Kit | **Zelf**: `tray-icon`-crate of objc2, ~1–2 dagen |
+| Klik-door overlay (`ignoresMouseEvents`) | Niet in de API | **Zelf**: objc2 op het native venster, klein |
+| Auto-update | Niet aanwezig | **Zelf**: Sparkle via objc2, ~2–3 dagen |
+| Stabiliteit | Vóór 1.0, breaking changes | **Risico**: versies pinnen, upgrades plannen |
+
+Winst t.o.v. Tauri: één taal, geen webview (lager geheugen naast de spraakmodellen), geen IPC-laag, native Metal-rendering. Kosten: tray en updater zelf bouwen, minder documentatie, kleinere groep potentiële bijdragers.
 
 ### Kernbeslissingen
 1. **Systeemgeluid:** Core Audio **process taps** (`AudioHardwareCreateProcessTap`, macOS 14.2+; dat wordt de minimale macOS-versie). Je kunt per app tappen, er is geen virtuele driver zoals BlackHole nodig, en het vraagt alleen de toestemming "Screen & System Audio Recording". Fallback: ScreenCaptureKit audio.
@@ -177,8 +196,8 @@ Schatting voor één ontwikkelaar met AI-hulp, voltijds. Elke fase eindigt met i
 
 | Fase | Inhoud | Duur | Resultaat |
 |---|---|---|---|
-| **0. Spikes** | (1) Systeemgeluid via process tap naar wav, per app. (2) AX-invoegen getest in ~15 apps (Slack, Chrome/Gmail, Google Docs, Notes, Mail, VS Code/Cursor, Terminal/Ghostty, WhatsApp, Teams, ClickUp). (3) NL-benchmark: Nemotron vs Parakeet Ultra vs Canary op je eigen opnames, met foutpercentage en snelheid. | 1 week | Go/no-go per kernaanname |
-| **1. Basis + live dicteren** | Workspace, CI, signing, open-source-bestanden. Engine-worker, modelbeheer (downloaden/kiezen), sneltoetsen (A1), **live invoegen (A2)** met terugval (A3), historie (A12), tray, instellingen, onboarding voor toestemmingen | 4 weken | Live dicteren in elk tekstveld, eerste publieke alpha |
+| **0. Spikes** | (1) Systeemgeluid via process tap naar wav, per app. (2) AX-invoegen getest in ~15 apps (Slack, Chrome/Gmail, Google Docs, Notes, Mail, VS Code/Cursor, Terminal/Ghostty, WhatsApp, Teams, ClickUp). (3) NL-benchmark: Nemotron vs Parakeet Ultra vs Canary op eigen opnames, met foutpercentage en snelheid. (4) **`spike-gpui`**: PopUp-overlay bij de cursor terwijl je in een ander veld typt (focus blijft), NSStatusItem-menu naast de GPUI-runloop, transcriptvenster met 3 uur tekst, geheugen en CPU gemeten | 1,5 week | Go/no-go per kernaanname, en definitieve keuze GPUI of Tauri |
+| **1. Basis + live dicteren** | Workspace, CI, signing, open-source-bestanden, tray (NSStatusItem) en Sparkle-updater. Engine-worker, modelbeheer (downloaden/kiezen), sneltoetsen (A1), **live invoegen (A2)** met terugval (A3), historie (A12), tray, instellingen, onboarding voor toestemmingen | 4 weken | Live dicteren in elk tekstveld, eerste publieke alpha |
 | **2. Opschonen + LLM** | Ghost-tekst (A4), opschoonregels (A5), LLM-providers en templates (C1/C2), optionele eindcorrectie | 2 weken | Nettere tekst, elke LLM te koppelen |
 | **3. Wispr-niveau dicteren** | Context awareness (A6), stijlen (A7), woordenboek dat leert (A8), snippets (A9), command mode (A10), gesproken commando's (A11) | 3 weken | Gelijkwaardig aan Wispr Flow, maar lokaal |
 | **4. Meeting-opname** | Mic + systeem (B1/B2), live transcript (B3), definitieve transcriptie (B4), toestemming (B10), crash-bestendig (B11), memo's (B12), meeting-UI | 3 weken | Calls opnemen en transcriberen |
@@ -202,6 +221,8 @@ Schatting voor één ontwikkelaar met AI-hulp, voltijds. Elke fase eindigt met i
 | Geheugen bij twee modellen + LLM lokaal | Traag op Macs met 8–16 GB | Modellen ontladen na inactiviteit, kwantisatie (Q8/Q4), kleinere modellen als optie, minimale systeemeisen documenteren |
 | Privacy/AVG bij het opnemen van anderen | Juridisch risico voor gebruikers | Toestemmingsherinnering, lokale opslag, bewaartermijnen, verwijderfunctie. Duidelijke uitleg in de README dat gebruikers zelf verantwoordelijk zijn voor toestemming |
 | Signing en notarisatie voor een publieke app | Gatekeeper blokkeert ongesigneerde downloads | Apple Developer-account (±€99/jaar) op naam van Dint; signing in CI met geheime certificaten |
+| GPUI vóór 1.0: API verandert, weinig documentatie | Upgrades kosten tijd; bijdragers haken af | Versies pinnen, GPUI alleen in de `ui`-crate, `spike-gpui` als go/no-go, Tauri als terugval |
+| Tray en updater ontbreken in GPUI | Extra werk | `tray-icon`/objc2 en Sparkle; in fase 1 inplannen |
 | Onderhoud van een publiek project (issues, PR's) | Tijd | Hergebruik van de MIT-crates van Handy, kleine geteste crates, duidelijke `CONTRIBUTING.md`, issue-templates |
 
 ---
@@ -218,10 +239,11 @@ Besluiten 1–5 staan bovenaan. Nog open:
 
 ## 7. Eerste concrete stappen
 
-1. Rust installeren (`rustup`) en Tauri-vereisten controleren (Xcode staat er al, pnpm ook).
-2. In `dintio/dint-voice`: Tauri 2 + React + shadcn-sjabloon, Cargo-workspace, CI, `CONTRIBUTING.md` en issue-templates opzetten.
+1. Rust installeren (`rustup`, stable). Xcode staat er al; Metal-toolchain controleren.
+2. In `dintio/dint-voice`: Cargo-workspace met GPUI + `gpui-component` (gepinde versies), CI, `CONTRIBUTING.md` en issue-templates opzetten.
 3. De drie spikes uit fase 0 bouwen:
    - `spike-systemaudio`: process tap op Teams/Chrome → `.wav`
    - `spike-insert`: AX-invoegen + fallbacks, met testmatrix in een tabel
    - `spike-benchmark`: Nemotron vs Parakeet Ultra vs Canary op 10–20 eigen NL/EN-opnames
+   - `spike-gpui`: overlay zonder focusverlies, menubalk-icoon, groot transcriptvenster
 4. Resultaten bespreken → fase 1 starten.
