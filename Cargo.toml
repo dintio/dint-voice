@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/desktop", "crates/core", "crates/plugin", "crates/store"]
+members = ["apps/desktop", "crates/*"]
 
 
 [workspace.package]
@@ -14,6 +14,11 @@ rust-version = "1.90"
 dint-core = { path = "crates/core" }
 dint-store = { path = "crates/store" }
 dint-plugin = { path = "crates/plugin" }
+dint-capture = { path = "crates/capture" }
+dint-engine = { path = "crates/engine" }
+dint-shortcuts = { path = "crates/shortcuts" }
+dint-insertion = { path = "crates/insertion" }
+dint-dictation = { path = "crates/dictation" }
 
 anyhow = "1"
 thiserror = "2"

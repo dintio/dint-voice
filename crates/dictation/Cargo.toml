@@ -1,0 +1,16 @@
+[package]
+name = "dint-dictation"
+description = "Dictation session: shortcut -> audio -> speech -> text pipeline -> insertion -> history."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-core.workspace = true
+dint-plugin.workspace = true
+tracing.workspace = true

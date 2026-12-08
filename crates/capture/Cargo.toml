@@ -1,0 +1,16 @@
+[package]
+name = "dint-capture"
+description = "Microphone capture for Dint Voice (built-in audio-source plugin)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-core.workspace = true
+dint-plugin.workspace = true
+tracing.workspace = true

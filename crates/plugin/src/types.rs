@@ -186,3 +186,10 @@ pub struct MeetingExport {
     pub segments: Vec<dint_core::Segment>,
     pub summary: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutEvent {
+    Pressed,
+    Released,
+}

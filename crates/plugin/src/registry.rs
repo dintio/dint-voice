@@ -55,6 +55,7 @@ pub struct Registry {
     engines: Vec<Entry<dyn SpeechEngine>>,
     sources: Vec<Entry<dyn AudioSource>>,
     inserters: Vec<Entry<dyn TextInserter>>,
+    shortcuts: Vec<Entry<dyn ShortcutSource>>,
     context: Vec<Entry<dyn ContextProvider>>,
     processors: Vec<Entry<dyn TextProcessor>>,
     llms: Vec<Entry<dyn LlmProvider>>,
@@ -124,6 +125,13 @@ impl Registrar<'_> {
         self.require("text-inserter", Permission::InsertText)?;
         let e = self.entry("text-inserter", id, priority, inserter)?;
         self.registry.inserters.push(e);
+        Ok(())
+    }
+
+    pub fn shortcut_source(&mut self, id: &str, source: Arc<dyn ShortcutSource>) -> Result<()> {
+        self.require("shortcut-source", Permission::Shortcuts)?;
+        let e = self.entry("shortcut-source", id, 0, source)?;
+        self.registry.shortcuts.push(e);
         Ok(())
     }
 
@@ -220,6 +228,7 @@ impl Registry {
         self.engines.extend(s.engines);
         self.sources.extend(s.sources);
         self.inserters.extend(s.inserters);
+        self.shortcuts.extend(s.shortcuts);
         self.context.extend(s.context);
         self.processors.extend(s.processors);
         self.llms.extend(s.llms);
@@ -242,6 +251,7 @@ impl Registry {
         self.engines.retain(|e| keep(&e.plugin));
         self.sources.retain(|e| keep(&e.plugin));
         self.inserters.retain(|e| keep(&e.plugin));
+        self.shortcuts.retain(|e| keep(&e.plugin));
         self.context.retain(|e| keep(&e.plugin));
         self.processors.retain(|e| keep(&e.plugin));
         self.llms.retain(|e| keep(&e.plugin));
@@ -344,6 +354,7 @@ impl Registry {
             "speech-engine" => ids(self, &self.engines),
             "audio-source" => ids(self, &self.sources),
             "text-inserter" => ids(self, &self.inserters),
+            "shortcut-source" => ids(self, &self.shortcuts),
             "context-provider" => ids(self, &self.context),
             "text-processor" => ids(self, &self.processors),
             "llm-provider" => ids(self, &self.llms),
@@ -364,6 +375,14 @@ impl Registry {
 
     pub fn audio_sources(&self) -> Vec<(String, Arc<dyn AudioSource>)> {
         self.active(&self.sources).map(|e| (e.id.clone(), e.item.clone())).collect()
+    }
+
+    pub fn shortcut_source(&self) -> Option<Arc<dyn ShortcutSource>> {
+        self.active(&self.shortcuts).next().map(|e| e.item.clone())
+    }
+
+    pub fn first_speech_engine(&self) -> Option<(String, Arc<dyn SpeechEngine>)> {
+        self.active(&self.engines).next().map(|e| (e.id.clone(), e.item.clone()))
     }
 
     pub fn context_provider(&self) -> Option<Arc<dyn ContextProvider>> {

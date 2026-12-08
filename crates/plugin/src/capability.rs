@@ -44,6 +44,23 @@ pub trait AudioStream: Send {
     fn stop(self: Box<Self>) -> Result<()>;
 }
 
+/// Global keyboard shortcut (push-to-talk, toggle). The host owns the
+/// binding (stored in settings); the source only reports press/release.
+pub trait ShortcutSource: Send + Sync {
+    fn name(&self) -> &str;
+    /// Check that `binding` (portable notation, e.g. "fn", "ctrl+alt+space",
+    /// "right_option") can be listened to.
+    fn validate(&self, binding: &str) -> Result<()>;
+    /// Start listening. `sink` is called from a background thread.
+    fn listen(&self, binding: &str, sink: ShortcutSink) -> Result<Box<dyn ShortcutListener>>;
+}
+
+pub type ShortcutSink = Box<dyn FnMut(ShortcutEvent) + Send>;
+
+pub trait ShortcutListener: Send {
+    fn stop(self: Box<Self>) -> Result<()>;
+}
+
 /// Puts text into the focused field. The host tries inserters in priority
 /// order and remembers per app which one worked.
 pub trait TextInserter: Send + Sync {

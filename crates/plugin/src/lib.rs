@@ -10,6 +10,7 @@
 //! | Speech recognition | [`SpeechEngine`] | yes | later (WASM/sidecar) |
 //! | Audio input | [`AudioSource`] | yes | no |
 //! | Text insertion | [`TextInserter`] | yes | no |
+//! | Global shortcuts | [`ShortcutSource`] | yes | no |
 //! | Screen / app context | [`ContextProvider`] | yes | no |
 //! | Text pipeline (cleanup, dictionary, style, correction) | [`TextProcessor`] | yes | **yes** |
 //! | LLM provider | [`LlmProvider`] | yes | **yes** |

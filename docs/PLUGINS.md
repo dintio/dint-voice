@@ -52,6 +52,7 @@ A plugin declares permissions in its manifest. The app shows them before the use
 | `read-screen` | Field text, active-window screenshot | `context-provider` |
 | `microphone` / `system-audio` | Audio capture | `audio-source` |
 | `insert-text` | Typing into other apps | `text-inserter` |
+| `shortcuts` | Listening to global keyboard shortcuts | `shortcut-source` |
 | `network` | Network access | `llm-provider` |
 | `write-files` | Writing outside its own data folder | exporters that write files |
 

@@ -1282,12 +1282,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "dint-capture"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-plugin",
+ "tracing",
+]
+
+[[package]]
 name = "dint-core"
 version = "0.1.0"
 dependencies = [
  "serde",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "dint-dictation"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-plugin",
+ "tracing",
+]
+
+[[package]]
+name = "dint-engine"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-plugin",
+ "tracing",
+]
+
+[[package]]
+name = "dint-insertion"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-plugin",
+ "tracing",
 ]
 
 [[package]]
@@ -1302,6 +1338,15 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml 1.2.3+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
+name = "dint-shortcuts"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-plugin",
  "tracing",
 ]
 

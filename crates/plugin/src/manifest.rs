@@ -118,6 +118,8 @@ pub enum Permission {
     SystemAudio,
     /// Type or paste into other applications.
     InsertText,
+    /// Listen to global keyboard shortcuts.
+    Shortcuts,
     /// Talk to the network (LLM APIs, webhooks).
     Network,
     /// Write files outside the plugin's own directory (e.g. Markdown export).
@@ -132,6 +134,7 @@ impl Permission {
             Self::Microphone => "microphone",
             Self::SystemAudio => "system-audio",
             Self::InsertText => "insert-text",
+            Self::Shortcuts => "shortcuts",
             Self::Network => "network",
             Self::WriteFiles => "write-files",
         }
