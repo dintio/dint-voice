@@ -3,11 +3,20 @@
 Status: concept, 8 december 2026. Nog niets gebouwd.
 
 - **Naam:** Dint Voice
-- **Repo:** [github.com/dintio/dint-voice](https://github.com/dintio/dint-voice) (privé)
-- **Releases/updates:** later een publieke repo `dintio/dint-voice-releases` (alleen installers + update-metadata)
+- **Repo:** [github.com/dintio/dint-voice](https://github.com/dintio/dint-voice), **publiek en open source (MIT)**. Iedereen mag het gebruiken, aanpassen en bijdragen.
+- **Releases/updates:** GitHub Releases in dezelfde repo (gesigneerde `.dmg` + update-metadata voor `tauri-plugin-updater`)
 - **Bundle-ID:** `io.dint.voice`
 
-Doel: een Mac-app die **dicteren** (zoals Handy / Wispr Flow) en **meetings opnemen** (zoals Wispr Notetaker / Granola) combineert. Lokaal waar het kan, met een LLM naar keuze voor opschonen, samenvatten en vragen stellen.
+Doel: een gratis, open-source Mac-app die **dicteren** (zoals Handy / Wispr Flow) en **meetings opnemen** (zoals Wispr Notetaker / Granola) combineert. Spraakherkenning lokaal, met **elke LLM** naar keuze voor opschonen, samenvatten en vragen stellen.
+
+### Besluiten (8 december 2026)
+| # | Onderwerp | Besluit |
+|---|---|---|
+| 1 | Naam | **Dint Voice** |
+| 2 | Doelgroep / repo | **Publiek, voor iedereen.** Open source (MIT), geen account, geen eigen backend nodig |
+| 3 | LLM | **Elke provider.** Geen vaste standaard; de gebruiker kiest (OpenAI-compatibel, Anthropic, lokaal, Apple). Werkt ook zonder LLM |
+| 4 | Dicteerstijl | **Live typen** in het tekstveld is de standaard. Plakken na loslaten blijft alleen als terugval |
+| 5 | Agenda | **Geen agenda-koppeling.** Meetings start je handmatig of via call-detectie |
 
 ---
 
@@ -50,11 +59,12 @@ Gebaseerd op hun website en helpcenter (december 2026):
 - Dicteren werkt met **opnemen → loslaten → opgepoetste tekst plakken**, niet woord-voor-woord live in het veld. Het voelt snel doordat de cloud binnen een seconde reageert.
 - Kosten: Pro ~€15 per persoon per maand.
 
-### Waarin onze app anders wordt
-1. **Lokaal eerst:** spraakherkenning op je Mac (Metal); audio verlaat de Mac niet, tenzij je zelf een cloud-LLM kiest.
-2. **Echt live typen in het tekstveld** als optie, naast de Wispr-aanpak (loslaten → opgepoetst plakken).
-3. **Eigen LLM naar keuze**, inclusief lokaal (Ollama/LM Studio) of via een eigen gateway (bijv. de Sevi-agentgateway).
-4. **Koppelingen:** actiepunten naar ClickUp, meetings naar Nextcloud of Twenty CRM, en een MCP-server zodat agents (pi, Claude) je meetings kunnen doorzoeken. Koppelingen zijn optioneel en los van de kern, zodat Dint Voice ook buiten Sevi bruikbaar is.
+### Waarin Dint Voice anders wordt
+1. **Open source en gratis:** MIT, geen account, geen abonnement, geen eigen server.
+2. **Lokaal eerst:** spraakherkenning op je Mac (Metal); audio verlaat de Mac nooit. Alleen tekst gaat naar een LLM, en alleen als je er een instelt.
+3. **Standaard live typen in het tekstveld**, woord voor woord terwijl je praat. Wispr plakt pas na het loslaten.
+4. **Elke LLM:** OpenAI-compatibel (OpenAI, OpenRouter, Groq, Ollama, LM Studio, eigen gateways), Anthropic, Apple Foundation Models. Zonder LLM werkt alles behalve samenvatten en command mode.
+5. **Open koppelingen:** een MCP-server zodat AI-agents je meetings kunnen doorzoeken, Markdown-export naar een map, en webhooks. Geen vaste koppelingen met specifieke diensten in de kern.
 
 ---
 
@@ -64,8 +74,8 @@ Gebaseerd op hun website en helpcenter (december 2026):
 | # | Functie | Fase |
 |---|---|---|
 | A1 | Sneltoets: vasthouden, toggle, dubbel fn, muisknop, vergrendelde hands-free modus | 1 |
-| A2 | Na loslaten plakken (Parakeet Ultra, NL/EN) zonder je klembord te overschrijven | 1 |
-| A3 | **Live invoegen** in het tekstveld (streaming-model, alleen committed tekst) | 2 |
+| A2 | **Live invoegen** in het tekstveld (standaard): streaming-model, alleen committed tekst | 1 |
+| A3 | Terugval: na loslaten invoegen (Parakeet/Canary) voor apps waar live niet werkt, zonder het klembord te overschrijven | 1 |
 | A4 | Twijfeltekst als kleine "ghost"-tekst bij de cursor | 2 |
 | A5 | Opschonen: stopwoorden, leestekens, lijsten, backtrack (regels + optioneel LLM) | 2 |
 | A6 | Context awareness: app/website en tekst rond de cursor via Accessibility | 3 |
@@ -83,11 +93,10 @@ Gebaseerd op hun website en helpcenter (december 2026):
 | B2 | Kies bron: alle audio of één app (Teams, Zoom, Chrome voor Meet) | 4 |
 | B3 | Live transcript tijdens de meeting (streaming-model) | 4 |
 | B4 | Na afloop: nauwkeurige transcriptie (Parakeet Ultra) die het live transcript vervangt | 4 |
-| B5 | Sprekers: microfoonspoor = "Ik", systeemspoor gediariseerd → Spreker 1..n, namen toewijsbaar | 5 |
+| B5 | Sprekers: microfoonspoor = "Ik", systeemspoor gediariseerd → Spreker 1..n, namen handmatig toewijsbaar en onthouden | 5 |
 | B6 | Notitieblok tijdens de meeting; eigen notities worden meegenomen in de samenvatting | 5 |
 | B7 | **Samenvatting via LLM:** besluiten, actiepunten per persoon, open vragen, in NL of EN, met eigen templates | 5 |
-| B8 | Detectie van calls (microfoon in gebruik door Zoom/Teams/browser) → melding "Opnemen?" | 6 |
-| B9 | Agenda-koppeling (Google/Outlook/Apple Calendar via EventKit): titel en deelnemers | 6 |
+| B8 | Detectie van calls (microfoon in gebruik door Zoom/Teams/browser) → melding "Opnemen?", optioneel automatisch starten. Titel = app + tijd, zelf aan te passen | 6 |
 | B10 | Toestemmingsherinnering + optionele standaardtekst om in de chat te plakken | 4 |
 | B11 | Offline en crash-bestendig: audio continu naar schijf, herstel na een crash | 4 |
 | B12 | Ook gesprekken in persoon en spraakmemo's (alleen microfoon) | 4 |
@@ -95,17 +104,17 @@ Gebaseerd op hun website en helpcenter (december 2026):
 ### C. Kennis en LLM
 | # | Functie | Fase |
 |---|---|---|
-| C1 | LLM-providers: OpenAI-compatibel (incl. Ollama/LM Studio/OpenRouter/agentgateway), Anthropic, Apple Foundation Models | 2 |
+| C1 | LLM-providers: elke OpenAI-compatibele endpoint (OpenAI, OpenRouter, Groq, Ollama, LM Studio, eigen gateway), Anthropic, Apple Foundation Models. API-sleutels in de macOS Keychain. Per taak een ander model kiesbaar (opschonen vs. samenvatten) | 2 |
 | C2 | Prompt-templates (opschonen, samenvatten, e-mail van maken, actiepunten) | 2 |
 | C3 | Lange transcripten: opdelen in stukken → samenvatten → samenvoegen (map-reduce) | 5 |
 | C4 | Zoeken in alle dictaten en meetings (SQLite FTS5) | 5 |
 | C5 | "Vraag het je meetings" (embeddings + RAG, lokaal met sqlite-vec) | 6 |
 | C6 | **MCP-server** in de app: `search_meetings`, `get_transcript`, `list_action_items` | 6 |
-| C7 | Export: Markdown, naar een map (Obsidian/Nextcloud), kopiëren als e-mail | 5 |
-| C8 | Integraties: ClickUp-taken uit actiepunten, Twenty CRM-notitie bij een contact | 6 |
+| C7 | Export: Markdown, automatisch naar een map (Obsidian, iCloud, Nextcloud, Dropbox), kopiëren als e-mail | 5 |
+| C8 | Webhooks na elke meeting (JSON met transcript, samenvatting, actiepunten), zodat iedereen zelf koppelt (n8n, Zapier, Windmill, ClickUp, CRM) | 6 |
 
 ### Bewust niet in de eerste versie
-Mobiel, Windows/Linux, teamfuncties (gedeelde woordenboeken, SSO), cloud-sync, een bot die zelf aan calls deelneemt.
+Mobiel, Windows/Linux, **agenda-koppeling**, accounts en teamfuncties (gedeelde woordenboeken, SSO), cloud-sync, een bot die zelf aan calls deelneemt. Windows/Linux is later mogelijk omdat Tauri en `transcribe-cpp` cross-platform zijn; bijdragen uit de community zijn welkom.
 
 ---
 
@@ -132,29 +141,33 @@ Mobiel, Windows/Linux, teamfuncties (gedeelde woordenboeken, SSO), cloud-sync, e
 │ llm-client (providers, templates, structured output, map-reduce)            │
 │ context (Accessibility: app, URL, veldtekst, selectie, cursorpositie)       │
 │ storage: SQLite (rusqlite + FTS5 + sqlite-vec) + audiobestanden             │
-│ integrations: kalender (EventKit/Google/MS Graph), call-detectie, MCP, ClickUp│
+│ integrations: call-detectie, MCP-server, Markdown-export, webhooks           │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Stack**
-- Tauri 2, Rust (tokio), React 19 + TypeScript + Vite + Tailwind + shadcn/Radix (bekende stack uit Sevi-Admin), Zustand of TanStack Query.
-- macOS-API's via `objc2-*` (Core Audio, AVFoundation, ApplicationServices/AX, EventKit, ScreenCaptureKit als fallback).
+- Tauri 2, Rust (tokio), React 19 + TypeScript + Vite + Tailwind + shadcn/Radix, Zustand of TanStack Query.
+- macOS-API's via `objc2-*` (Core Audio, AVFoundation, ApplicationServices/AX, Security/Keychain, ScreenCaptureKit als fallback).
 - Cargo-workspace met losse crates (`capture`, `engine`, `dictation`, `insertion`, `meetings`, `llm`, `store`, `integrations`), zodat stukken los te testen en later herbruikbaar zijn.
-- Updates via `tauri-plugin-updater`, gesigneerd en genotariseerd met Developer ID (zelfde aanpak als Sevi-Admin, via `dintio/dint-voice-releases`).
+- Updates via `tauri-plugin-updater` vanaf GitHub Releases van deze repo. Gesigneerd en genotariseerd met een Apple Developer ID, zodat Gatekeeper niet blokkeert.
+- Ook installeerbaar via Homebrew (`brew install --cask dint-voice`) zodra er een stabiele release is.
+- Open source-basis: `LICENSE` (MIT), `CONTRIBUTING.md`, issue-templates, CI (lint, tests, build) op elke PR, en vermelding van de MIT-crates van Handy in `THIRD_PARTY_NOTICES.md`.
 
 ### Kernbeslissingen
-1. **Systeemgeluid:** Core Audio **process taps** (`AudioHardwareCreateProcessTap`, macOS 14.2+; jij draait 26.7). Je kunt per app tappen, er is geen virtuele driver zoals BlackHole nodig, en het vraagt alleen de toestemming "Screen & System Audio Recording". Fallback: ScreenCaptureKit audio.
+1. **Systeemgeluid:** Core Audio **process taps** (`AudioHardwareCreateProcessTap`, macOS 14.2+; dat wordt de minimale macOS-versie). Je kunt per app tappen, er is geen virtuele driver zoals BlackHole nodig, en het vraagt alleen de toestemming "Screen & System Audio Recording". Fallback: ScreenCaptureKit audio.
 2. **Twee sporen apart opslaan** (mic en systeem). Dat geeft gratis een betrouwbare "Ik vs. de anderen"-scheiding en betere diarisatie.
 3. **Echo:** met speakers in plaats van AirPods hoort de microfoon de anderen ook. Oplossing: Apple's Voice Processing IO (ingebouwde echo-onderdrukking), anders WebRTC AEC, plus ontdubbelen op basis van timing.
 4. **Twee modellen tegelijk:** een streaming-model (Nemotron) voor live tekst, en Parakeet Ultra of Canary voor de definitieve, nauwkeurige versie. De worker houdt beide geladen als er genoeg geheugen is.
-5. **Live invoegen in het tekstveld** (A3), in volgorde van voorkeur:
+5. **Live invoegen in het tekstveld** (A2, de standaard), in volgorde van voorkeur:
    - a. **Accessibility** (`AXUIElement`, `kAXSelectedTextAttribute` zetten): voegt in op de cursor zonder klembord, ook met Unicode. Werkt in native apps en de meeste browsers.
    - b. **Unicode-toetsaanslagen** (`CGEventKeyboardSetUnicodeString`) voor apps waar AX niet werkt (Electron, terminals).
    - c. **Plakken** als laatste redmiddel (klembord herstellen).
-   - Per app wordt onthouden welke methode werkt (testmatrix in fase 2).
+   - d. Werkt geen enkele methode live (bijv. Google Docs-canvas), dan valt die app automatisch terug op invoegen na loslaten (A3).
+   - Per app wordt onthouden welke methode werkt (testmatrix in fase 0, uitbreidbaar door de community).
    - Alleen **committed** tekst wordt getypt; tentative tekst staat als ghost-tekst bij de cursor (cursorpositie via `kAXBoundsForRangeParameterizedAttribute`).
    - Optionele **eindcorrectie:** na het stoppen wordt het ingevoegde stuk via AX geselecteerd en vervangen door de Parakeet- en LLM-versie. Dat gebeurt alleen als het veld sindsdien niet veranderd is; anders blijft de live tekst staan.
-6. **Privacy:** audio en transcripten blijven lokaal (SQLite + bestanden in `~/Library/Application Support/...`), met instelbare bewaartermijnen. Alleen tekst gaat naar een LLM, en alleen als je dat instelt. Per meeting een "nooit naar de cloud"-optie.
+6. **Privacy:** audio en transcripten blijven lokaal (SQLite + bestanden in `~/Library/Application Support/io.dint.voice/`), met instelbare bewaartermijnen. Alleen tekst gaat naar een LLM, en alleen als je dat instelt. Per meeting een "nooit naar de cloud"-optie. Geen telemetrie, of alleen opt-in en anoniem.
+7. **LLM-laag:** één interface (`complete`, `stream`, `structured`) met adapters per provider. Prompts zijn bewerkbare templates. Uitvoer voor samenvattingen is gestructureerde JSON (besluiten, actiepunten, open vragen), zodat het ook werkt met kleinere lokale modellen.
 
 ---
 
@@ -165,15 +178,15 @@ Schatting voor één ontwikkelaar met AI-hulp, voltijds. Elke fase eindigt met i
 | Fase | Inhoud | Duur | Resultaat |
 |---|---|---|---|
 | **0. Spikes** | (1) Systeemgeluid via process tap naar wav, per app. (2) AX-invoegen getest in ~15 apps (Slack, Chrome/Gmail, Google Docs, Notes, Mail, VS Code/Cursor, Terminal/Ghostty, WhatsApp, Teams, ClickUp). (3) NL-benchmark: Nemotron vs Parakeet Ultra vs Canary op je eigen opnames, met foutpercentage en snelheid. | 1 week | Go/no-go per kernaanname |
-| **1. Basis + dicteren** | Repo, workspace, CI, signing. Engine-worker, modelbeheer (downloaden/kiezen), sneltoetsen (A1), plakken na loslaten (A2), historie (A12), tray, instellingen, onboarding voor toestemmingen | 3 weken | Vervangt Handy voor dagelijks gebruik |
-| **2. Live + opschonen + LLM** | Live invoegen (A3/A4) met fallbacks, opschoonregels (A5), LLM-providers en templates (C1/C2), optionele eindcorrectie | 2–3 weken | Tekst verschijnt live in het veld |
+| **1. Basis + live dicteren** | Workspace, CI, signing, open-source-bestanden. Engine-worker, modelbeheer (downloaden/kiezen), sneltoetsen (A1), **live invoegen (A2)** met terugval (A3), historie (A12), tray, instellingen, onboarding voor toestemmingen | 4 weken | Live dicteren in elk tekstveld, eerste publieke alpha |
+| **2. Opschonen + LLM** | Ghost-tekst (A4), opschoonregels (A5), LLM-providers en templates (C1/C2), optionele eindcorrectie | 2 weken | Nettere tekst, elke LLM te koppelen |
 | **3. Wispr-niveau dicteren** | Context awareness (A6), stijlen (A7), woordenboek dat leert (A8), snippets (A9), command mode (A10), gesproken commando's (A11) | 3 weken | Gelijkwaardig aan Wispr Flow, maar lokaal |
 | **4. Meeting-opname** | Mic + systeem (B1/B2), live transcript (B3), definitieve transcriptie (B4), toestemming (B10), crash-bestendig (B11), memo's (B12), meeting-UI | 3 weken | Calls opnemen en transcriberen |
 | **5. Meeting-intelligentie** | Sprekers (B5), notitieblok (B6), samenvattingen en actiepunten (B7, C3), zoeken (C4), export (C7) | 3 weken | Na elke call een samenvatting met actiepunten |
-| **6. Automatisering + kennis** | Call-detectie (B8), agenda (B9), Ask (C5), MCP-server (C6), ClickUp/Twenty (C8) | 3 weken | Gaat automatisch, en je agents kunnen je meetings doorzoeken |
-| **7. Afronden** | Prestaties, batterij, geheugen, foutafhandeling, updates, documentatie, beta voor collega's | 2 weken | v1.0 |
+| **6. Automatisering + kennis** | Call-detectie (B8), Ask (C5), MCP-server (C6), webhooks (C8) | 2–3 weken | Start bij calls, en AI-agents kunnen je meetings doorzoeken |
+| **7. Afronden** | Prestaties, batterij, geheugen, foutafhandeling, updates, documentatie, website/README, Homebrew-cask, publieke beta | 2 weken | v1.0 |
 
-**Totaal: ±4–5 maanden.** Na fase 1 (±1 maand) gebruik je hem al dagelijks; na fase 4 (±2,5 maand) neemt hij je calls op.
+**Totaal: ±4–5 maanden.** Na fase 1 (±1 maand) is er een publieke alpha met live dicteren; na fase 4 (±2,5 maand) neemt hij calls op.
 
 ---
 
@@ -182,31 +195,31 @@ Schatting voor één ontwikkelaar met AI-hulp, voltijds. Elke fase eindigt met i
 | Risico | Impact | Maatregel |
 |---|---|---|
 | Nederlands via streaming is zwakker (Nemotron NL ≈ C) | Live tekst bevat fouten | Eindcorrectie met Parakeet Ultra/Canary (NL B/B+) + LLM. Benchmark in fase 0. Live alleen voor EN als NL tegenvalt |
-| Live invoegen werkt niet overal (Google Docs-canvas, Electron, terminals, autocomplete-velden) | Rommelige tekst | Methode per app, blocklist, terugvallen op plakken na loslaten. Testmatrix in fase 0 |
+| Live invoegen werkt niet overal (Google Docs-canvas, Electron, terminals, autocomplete-velden) | Rommelige tekst; extra belangrijk omdat live de standaard is | Methode per app, blocklist, automatisch terugvallen op invoegen na loslaten. Testmatrix in fase 0, door gebruikers aan te vullen |
 | Echo bij speakers | Dubbele tekst in meetings | Voice Processing IO / AEC + ontdubbelen. Koptelefoon aanraden |
-| Diarisatie bij >4 sprekers of door elkaar praten | Verkeerde sprekers | Model tot 4 sprekers + handmatig corrigeren + namen uit de agenda |
+| Diarisatie bij >4 sprekers of door elkaar praten | Verkeerde sprekers | Model tot 4 sprekers + handmatig corrigeren; stemmen van bekende sprekers onthouden (geen agenda om namen uit te halen) |
 | macOS-toestemmingen (Accessibility, Microfoon, Systeemaudio) | Onboarding-frictie | Begeleide onboarding met statuscontrole, zoals Handy en Wispr |
-| Geheugen bij twee modellen + LLM lokaal | Traag op 16 GB | Modellen ontladen na inactiviteit, kwantisatie (Q8/Q4), LLM bij voorkeur extern |
-| Privacy/AVG bij het opnemen van anderen | Juridisch risico | Toestemmingsherinnering, lokale opslag, bewaartermijnen, verwijderfunctie. **Juridisch laten toetsen voor zakelijk gebruik** |
-| Onderhoud van eigen app | Tijd | Hergebruik van de MIT-crates van Handy in plaats van eigen engine. Kleine, geteste crates |
+| Geheugen bij twee modellen + LLM lokaal | Traag op Macs met 8–16 GB | Modellen ontladen na inactiviteit, kwantisatie (Q8/Q4), kleinere modellen als optie, minimale systeemeisen documenteren |
+| Privacy/AVG bij het opnemen van anderen | Juridisch risico voor gebruikers | Toestemmingsherinnering, lokale opslag, bewaartermijnen, verwijderfunctie. Duidelijke uitleg in de README dat gebruikers zelf verantwoordelijk zijn voor toestemming |
+| Signing en notarisatie voor een publieke app | Gatekeeper blokkeert ongesigneerde downloads | Apple Developer-account (±€99/jaar) op naam van Dint; signing in CI met geheime certificaten |
+| Onderhoud van een publiek project (issues, PR's) | Tijd | Hergebruik van de MIT-crates van Handy, kleine geteste crates, duidelijke `CONTRIBUTING.md`, issue-templates |
 
 ---
 
 ## 6. Open beslissingen
 
-1. ~~Naam en repo~~ Besloten: **Dint Voice**, `dintio/dint-voice`.
-2. **Alleen voor jou, of ook voor anderen (Sevi-team, of later als product)?** Dat bepaalt of teamfuncties en een beheerconsole later nodig zijn.
-3. **Welke LLM standaard?** Extern (Anthropic/OpenAI via de agentgateway) of lokaal (Ollama)? Voor samenvattingen van meetings in het NL raad ik een sterk extern model aan, met een lokale optie voor gevoelige gesprekken.
-4. **Live typen vs. opgepoetst plakken als standaard?** Voorstel: beide aanbieden, en kiezen per sneltoets.
-5. **Agenda:** Apple Calendar via EventKit (simpel, alles wat al in macOS staat) of direct Google/Outlook?
-6. **Code van Handy:** alleen de crates (`transcribe-cpp`, `handy-recorder`, `handy-keys`) gebruiken, of ook delen van de app-code overnemen (MIT, met naamsvermelding)?
+Besluiten 1–5 staan bovenaan. Nog open:
+
+1. **Code van Handy:** alleen de crates (`transcribe-cpp`, `handy-recorder`, `handy-keys`) gebruiken, of ook delen van de app-code overnemen (MIT, met naamsvermelding)? Voorstel: alleen de crates, de app zelf schoon opbouwen.
+2. **Apple Developer-account:** op naam van Dint, nodig voor signing en notarisatie van publieke releases.
+3. **Standaardmodel bij installatie:** voorstel Nemotron Streaming (live, meertalig) + Parakeet Ultra (nauwkeurige eindversie), met een kleiner model voor Macs met weinig geheugen.
 
 ---
 
 ## 7. Eerste concrete stappen
 
 1. Rust installeren (`rustup`) en Tauri-vereisten controleren (Xcode staat er al, pnpm ook).
-2. In `dintio/dint-voice`: Tauri 2 + React + shadcn-sjabloon, Cargo-workspace en CI opzetten.
+2. In `dintio/dint-voice`: Tauri 2 + React + shadcn-sjabloon, Cargo-workspace, CI, `CONTRIBUTING.md` en issue-templates opzetten.
 3. De drie spikes uit fase 0 bouwen:
    - `spike-systemaudio`: process tap op Teams/Chrome → `.wav`
    - `spike-insert`: AX-invoegen + fallbacks, met testmatrix in een tabel
