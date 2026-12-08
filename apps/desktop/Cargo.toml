@@ -1,0 +1,21 @@
+[package]
+name = "dint-voice"
+description = "Dint Voice desktop app: live dictation and meeting transcription."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+default-run = "dint-voice"
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-core.workspace = true
+dint-store.workspace = true
+anyhow.workspace = true
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+gpui-kit = "0.13"

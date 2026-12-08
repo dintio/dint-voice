@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["apps/desktop", "crates/core", "crates/store"]
+
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/dintio/dint-voice"
+rust-version = "1.90"
+
+[workspace.dependencies]
+dint-core = { path = "crates/core" }
+dint-store = { path = "crates/store" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros", "local-offset"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+rusqlite_migration = "2.9"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2

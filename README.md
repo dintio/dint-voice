@@ -13,7 +13,16 @@ Free, open-source dictation and meeting transcription for **macOS, Windows and L
 
 Stack: Rust, [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) + [gpui-component](https://github.com/longbridge/gpui-kit) (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.
 
-**Status:** planning, nothing to install yet. See the plan in [docs/PLAN.md](docs/PLAN.md) (Dutch).
+**Status:** early development, nothing to install yet. Plan: [docs/PLAN.md](docs/PLAN.md) (Dutch). Code layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Build from source
+
+Requires Rust (stable). On Linux, first run `script/install-linux-deps.sh`.
+
+```sh
+cargo run -p dint-voice
+cargo test --workspace
+```
 
 ## License
 

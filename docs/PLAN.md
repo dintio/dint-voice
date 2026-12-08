@@ -2,7 +2,7 @@
 
 Open-source dicteer- en meeting-platform: desktop-app (macOS, Windows, Linux), telefoon-app als opnameapparaat, en een optionele eigen server om alles te centraliseren.
 
-Status: concept, 8 december 2026. Nog niets gebouwd.
+Status: fase 1 gestart (december 2026): workspace, domeinmodel, lokale database en het eerste desktopvenster staan. Zie [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - **Repo:** [github.com/dintio/dint-voice](https://github.com/dintio/dint-voice), publiek, MIT
 - **Releases:** GitHub Releases in dezelfde repo (desktop-installers, server-binaries, Docker-image)
@@ -24,6 +24,7 @@ Status: concept, 8 december 2026. Nog niets gebouwd.
 | 8 | Centralisatie | Optionele, zelf te hosten **Dint Server** voor teams/huishoudens. Zonder server werkt je eigen computer als **hub** |
 | 9 | Bereikbaarheid | Telefoon ↔ computer/server koppelen via **QR-code**, verbinding via **iroh** (P2P, end-to-end versleuteld) met een kleine, zelf te hosten **Dint Relay** |
 | 10 | Schermcontext | **Screenshot + toegankelijkheidsinformatie** van het actieve venster om gedicteerde tekst automatisch te corrigeren (opt-in) |
+| 11 | Lokale database | **SQLite** (ingebouwd, WAL, FTS5-zoeken, UUIDv7-sleutels voor latere sync); audio als bestanden; geheimen in de sleutelhanger. Details in [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ---
 
