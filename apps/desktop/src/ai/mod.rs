@@ -638,7 +638,9 @@ pub async fn import_modes_text(
 pub async fn import_modes(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<ImportResult>> {
     use tauri_plugin_dialog::DialogExt;
     let dialog = app.dialog().file().add_filter("Voice modes", &["toml"]);
-    let Some(path) = crate::commands::dialog_path(|done| dialog.pick_file(done)).await else { return Ok(None) };
+    let Some(path) = crate::commands::dialog_path(|done| dialog.pick_file(done)).await else {
+        return Ok(None);
+    };
     let text = std::fs::read_to_string(&path)?;
     let r = import_text(&state, &text)?;
     changed(&app);
@@ -674,11 +676,8 @@ pub async fn export_modes(
     let mut path = None;
     if save {
         use tauri_plugin_dialog::DialogExt;
-        let dialog = app
-            .dialog()
-            .file()
-            .add_filter("Voice modes", &["toml"])
-            .set_file_name("dint-voice-modes.toml");
+        let dialog =
+            app.dialog().file().add_filter("Voice modes", &["toml"]).set_file_name("dint-voice-modes.toml");
         if let Some(p) = crate::commands::dialog_path(|done| dialog.save_file(done)).await {
             std::fs::write(&p, &toml)?;
             path = Some(p.display().to_string());

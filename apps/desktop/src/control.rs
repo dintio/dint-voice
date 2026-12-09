@@ -316,7 +316,10 @@ impl AppControl {
                 .message("A link asks Dint Voice to stop the current recording. Stop now?")
                 .title("Stop recording?")
                 .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::OkCancelCustom("Stop recording".into(), "Keep recording".into()))
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Stop recording".into(),
+                    "Keep recording".into(),
+                ))
                 .blocking_show();
             this.confirming.store(false, Ordering::SeqCst);
             if yes && let Err(e) = this.stop() {

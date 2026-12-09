@@ -127,7 +127,8 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
         invoke.resolver.reject(format!("command {name} is not available in this window"));
         return true;
     }
-    let owner: Option<H> = HANDLERS.iter().find(|(names, _)| names().contains(&name.as_str())).map(|(_, h)| *h);
+    let owner: Option<H> =
+        HANDLERS.iter().find(|(names, _)| names().contains(&name.as_str())).map(|(_, h)| *h);
     match owner {
         Some(h) => h(invoke),
         None => {
@@ -142,7 +143,10 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
 const LIMITED_WINDOWS: &[(&str, &[&str])] = &[
     ("overlay", &["shell_settings", "overlay_view", "overlay_action", "dictation_status"]),
     ("region", &["region_done"]),
-    ("quick", &["shell_settings", "show_quick", "hide_quick", "quick_state", "quick_action", "dictation_status"]),
+    (
+        "quick",
+        &["shell_settings", "show_quick", "hide_quick", "quick_state", "quick_action", "dictation_status"],
+    ),
 ];
 
 fn window_may_call(label: &str, command: &str) -> bool {
