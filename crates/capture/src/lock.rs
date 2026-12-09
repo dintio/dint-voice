@@ -1,6 +1,9 @@
 //! One active recording per data directory: an exclusive `fs4` lock on
 //! `<datamap>/run/recording.lock`. The OS drops the lock when the process
 //! dies, so a crash never leaves a stale lock behind.
+//!
+//! The holder is also written to `<lock>.holder`: on Windows the lock is
+//! mandatory, so other handles cannot read the locked file itself.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -42,9 +45,7 @@ impl RecordingLock {
         match FileExt::try_lock(&file) {
             Ok(()) => {}
             Err(fs4::TryLockError::WouldBlock) => {
-                let mut s = String::new();
-                let _ = file.read_to_string(&mut s);
-                let current: Option<LockHolder> = serde_json::from_str(&s).ok();
+                let current = read_holder(&path, &mut file);
                 return Err(CaptureError::AlreadyRecording {
                     holder: current.map(|h| format!("recording {} in pid {}", h.recording_id, h.pid)),
                 });
@@ -53,8 +54,13 @@ impl RecordingLock {
         }
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&serde_json::to_vec(&holder)?)?;
+        let json = serde_json::to_vec(&holder)?;
+        file.write_all(&json)?;
         file.sync_data()?;
+        // Atomic replace, so readers never see a half-written holder.
+        let tmp = with_suffix(&path, ".holder.tmp");
+        std::fs::write(&tmp, &json)?;
+        std::fs::rename(&tmp, holder_path(&path))?;
         Ok(Self { file, path, holder })
     }
 
@@ -66,7 +72,10 @@ impl RecordingLock {
                 let _ = FileExt::unlock(&file);
                 None
             }
-            Err(_) => serde_json::from_slice(&std::fs::read(path).ok()?).ok(),
+            Err(_) => {
+                let mut file = file;
+                read_holder(path, &mut file)
+            }
         }
     }
 
@@ -81,8 +90,31 @@ impl RecordingLock {
     pub fn release(self) {}
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn holder_path(lock: &Path) -> PathBuf {
+    with_suffix(lock, ".holder")
+}
+
+/// Holder of a lock that is held by someone else: the sidecar, else the lock
+/// file itself (readable on Unix, where locks are advisory).
+fn read_holder(lock: &Path, file: &mut File) -> Option<LockHolder> {
+    if let Some(h) = std::fs::read(holder_path(lock)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Some(h);
+    }
+    let mut s = String::new();
+    file.read_to_string(&mut s).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
 impl Drop for RecordingLock {
     fn drop(&mut self) {
+        // Remove the sidecar while still holding the lock.
+        let _ = std::fs::remove_file(holder_path(&self.path));
         let _ = self.file.set_len(0);
         let _ = FileExt::unlock(&self.file);
     }
