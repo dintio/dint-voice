@@ -31,7 +31,23 @@ Every dictation and transcript runs through the `text-processor`s, stage by stag
 normalize → vocabulary → style → correction → finalize
 ```
 
-If a processor fails, times out or panics, it is skipped and its input passes on unchanged. The user always gets text. Voice modes (`dint-modes`) choose which processors run for a mode.
+If a processor fails, times out or panics, it is skipped and its input passes on unchanged. The user always gets text.
+
+Dictations run the pipeline through the **text job** (`dint_ai::TextJob`):
+
+```
+normalize → vocabulary → style ─► LLM cleanup (voice mode prompt) ─► correction → finalize
+          registry read lock          no lock held                    registry read lock
+```
+
+- **Voice mode processors.** A voice mode's `processors` list selects processors. Entries match a plugin id (`io.dint.normalize`) or a full processor id (`io.dint.vocabulary/snippets`).
+  - With a non-empty list, a built-in processor runs only when listed with `enabled: true`.
+  - Third-party processors run unless listed with `enabled: false`.
+  - With no list, every enabled processor runs.
+  - Per-processor `params` are **not** passed to processors yet (deferred).
+- **Voice mode id.** The mode id is passed to processors in `TextContext.voice_mode` (omitted when unset, so older process plugins are unaffected).
+- **Live dictation** types text as it is spoken, so it runs only the `normalize` stage, without the LLM.
+- **Meeting transcripts** do not go through the text job or voice modes.
 
 ### Events
 
@@ -77,13 +93,13 @@ Registered by `apps/desktop/src/plugins.rs` at startup (built-ins first, then en
 | `io.dint.normalize` | `dint-plugin` | `text-processor` (normalize: whitespace, fillers, spoken punctuation) | `read-transcripts` |
 | `io.dint.vocabulary` | `dint-plugin` | `text-processor` (vocabulary: dictionary terms and snippets) | `read-transcripts` |
 | `io.dint.commands` | `dint-plugin` | `voice-command` `basic` ("verstuur", "send it", "press enter" → Enter) | `read-transcripts` |
-| `io.dint.llm-cleanup` | `apps/desktop` (`ai/processor.rs`) | `text-processor` `cleanup`, stage `correction`: rewrites with the active voice mode's AI prompt | `read-transcripts`, `network` |
+| `io.dint.llm-cleanup` | `dint-ai` (`CleanupPlugin`) | No extension point: it is the **on/off switch** for the automatic AI cleanup. The cleanup itself runs in the text job (outside the registry lock, with the `llm.cleanup.budget_ms` budget and the length guard), only for voice modes with an AI prompt, and is skipped while this plugin is disabled. User-requested rewrites ("Improve with AI", mode test) ignore the switch. Making the cleanup a real `text-processor` (or an `llm`-stage extension point) is deferred | `read-transcripts`, `network` |
 | `io.dint.stt.<provider>` | `dint-llm` (`OpenAiStt`) | `speech-engine` `cloud` (OpenAI, Groq or a custom `/v1/audio/transcriptions` server). Loaded only when cloud STT is configured, and reloaded when AI settings change | `network` |
 
 Other implementations that exist in the code but are **not** registered in the plugin registry:
 
 - `io.dint.markdown-export` (`dint_plugin::builtin::MarkdownExport`, `exporter`): available in the crate, not loaded by the desktop app. Meeting export (md/txt/srt/vtt/json) is done by `apps/desktop/src/meetings/export.rs`; registered exporters are additionally called after a meeting is ready.
-- LLM providers in `dint-llm` (`io.dint.llm.<preset>` for OpenAI-compatible presets `openai`, `openrouter`, `groq`, `ollama`, `lmstudio`, `litellm`, `custom`; `io.dint.llm.anthropic`; `io.dint.llm.cliproxy`) implement `Plugin` + `LlmProvider`, but the desktop app builds them directly from the AI settings per task (`cleanup`, `autocorrect`, `summary`) instead of registering them.
+- LLM providers in `dint-llm` (`io.dint.llm.<preset>` for OpenAI-compatible presets `openai`, `openrouter`, `groq`, `ollama`, `lmstudio`, `litellm`, `custom`; `io.dint.llm.anthropic`; `io.dint.llm.cliproxy`) implement `Plugin` + `LlmProvider`, but the desktop app does not register them: it builds them through the provider resolver (`dint_ai::Resolver`, see ARCHITECTURE.md) from the AI settings per task (`cleanup`, `autocorrect`, `summary`) and voice mode. LLM providers from process plugins are registered but not used by the AI cleanup yet (deferred).
 - Video: `io.dint.screen-macos` (ScreenCaptureKit), `io.dint.screen-synthetic` and `io.dint.ffmpeg-encoder` are ids of `dint-video`'s own `VideoSource` / `Encoder` traits, not `dint-plugin` extension points (see Planned).
 
 ## Installing a plugin
