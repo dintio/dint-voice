@@ -113,8 +113,8 @@ fn current_menu(app: &AppHandle) -> TrayMenu {
     if let Some(app_state) = app.try_state::<AppState>() {
         let store = app_state.store();
         ctx.has_last_dictation = store.recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
-        ctx.dictate_shortcut = store.setting::<String>(crate::dictation::SHORTCUT_KEY).ok().flatten();
-        ctx.selected_microphone = store.setting::<String>(crate::meetings::MIC_DEVICE_KEY).ok().flatten();
+        ctx.dictate_shortcut = Some(store.get_or_default(&dint_store::keys::DICTATION_SHORTCUT));
+        ctx.selected_microphone = store.get_or_default(&dint_store::keys::RECORDING_MIC_DEVICE);
         drop(store);
         ctx.microphones = microphones(&app_state);
     }
@@ -282,11 +282,7 @@ fn execute(app: &AppHandle, route: Route) -> Result<(), String> {
         Route::SelectMicrophone(device) => {
             let state = app.state::<AppState>();
             let store = state.store();
-            match device {
-                Some(id) => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &id),
-                None => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &serde_json::Value::Null),
-            }
-            .map_err(|e| e.to_string())
+            store.set(&dint_store::keys::RECORDING_MIC_DEVICE, &device).map_err(|e| e.to_string())
         }
         Route::CopyLastDictation => {
             // A3: the only place the tray writes the clipboard, after an explicit click.

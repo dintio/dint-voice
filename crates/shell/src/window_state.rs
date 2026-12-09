@@ -204,7 +204,7 @@ pub fn settings_key(label: &str) -> String {
 }
 
 /// Persistence for [`WindowState`]s. The app implements this on top of
-/// `dint-store` (`Store::setting`/`set_setting` with [`settings_key`]).
+/// `dint-store` (`Store::get`/`set` with `dint_store::keys::window(label)`, whose key is [`settings_key`]).
 pub trait WindowStateStore: Send + Sync {
     /// Loads the state of window `label`, if saved.
     fn load(&self, label: &str) -> crate::Result<Option<WindowState>>;

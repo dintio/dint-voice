@@ -52,7 +52,8 @@ impl SyncItem {
         matches!(self, Self::MeetingAudio | Self::DictationAudio | Self::Video)
     }
 
-    fn key(self) -> Option<&'static SettingKey<bool>> {
+    /// The `sync.items.<item>` setting (`None` for video, which follows meeting audio).
+    pub fn key(self) -> Option<&'static SettingKey<bool>> {
         Some(match self {
             Self::Vocabulary => &keys::SYNC_ITEMS_VOCABULARY,
             Self::Modes => &keys::SYNC_ITEMS_MODES,

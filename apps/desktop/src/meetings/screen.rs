@@ -13,7 +13,9 @@ use dint_core::{
     Id, MonotonicClock, RecordingClock, RecordingState as CoreState, StopReason as CoreStop,
     TrackKind as CoreTrack,
 };
-use dint_store::{Recording, RecordingKind, RecordingState, StopReason, Store, VideoContainer, VideoFile};
+use dint_store::{
+    Recording, RecordingKind, RecordingState, StopReason, Store, VideoContainer, VideoFile, keys,
+};
 use dint_video::{
     CaptureOptions, Codec, EncodeJob, Fps, Region, TargetKind, VideoSource, VideoStream, VideoTarget,
     VideoTrackWriter,
@@ -287,18 +289,19 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
         .into_iter()
         .find(|t| t.id == target_id)
         .ok_or("That screen or window is no longer available")?;
-    let fps = setting::<u32>(&state, "video.fps").unwrap_or(30).clamp(5, 60);
-    let max = max_size(&setting::<String>(&state, "video.max_resolution").unwrap_or_else(|| "1080p".into()));
+    let fps = setting(&state, &keys::VIDEO_FPS).clamp(5, 60);
+    let max = max_size(&setting(&state, &keys::VIDEO_MAX_RESOLUTION));
     let (w, h) = output_size(&target, region, max)?;
-    let codec = match setting::<String>(&state, "video.codec").as_deref() {
-        Some("hevc") => Codec::Hevc,
+    let codec = match setting(&state, &keys::VIDEO_CODEC).as_str() {
+        "hevc" => Codec::Hevc,
         _ => Codec::H264,
     };
     let mut job = EncodeJob::new(w, h, Fps::new(fps)).codec(codec);
-    if let Some(kbps) = setting::<u32>(&state, "video.bitrate_kbps").filter(|k| *k > 0) {
+    if let Some(kbps) = setting(&state, &keys::VIDEO_BITRATE_KBPS).filter(|k| *k > 0) {
         job = job.bitrate_kbps(kbps);
     }
-    if let Some(enc) = setting::<String>(&state, "video.encoder").filter(|e| !e.is_empty() && e != "auto") {
+    let enc = setting(&state, &keys::VIDEO_ENCODER);
+    if !enc.is_empty() && enc != "auto" {
         job = job.encoder(enc);
     }
     let encoder = dint_video::FfmpegEncoder::from_path().map_err(|_| FFMPEG_HINT.to_owned())?;
@@ -325,10 +328,10 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
     let (min_free, keep, lost, device) = {
         let s = state.store();
         (
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_VIDEO).unwrap_or(500),
-            s.get(&dint_store::keys::RECORDING_PAUSE_KEEP_SOURCES_S).unwrap_or(300),
-            s.get(&dint_store::keys::RECORDING_ALL_SOURCES_LOST_S).unwrap_or(30),
-            s.setting::<Option<String>>(super::MIC_DEVICE_KEY).ok().flatten().flatten(),
+            s.get_or_default(&keys::RECORDING_MIN_FREE_MB_VIDEO),
+            s.get_or_default(&keys::RECORDING_PAUSE_KEEP_SOURCES_S),
+            s.get_or_default(&keys::RECORDING_ALL_SOURCES_LOST_S),
+            s.get_or_default(&keys::RECORDING_MIC_DEVICE),
         )
     };
     let mut cfg = super::session_config(&rid, dir, super::lock_path(&state), min_free, keep, lost);
@@ -345,7 +348,7 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
         .map_err(|e| e.to_string())?;
     let opts = CaptureOptions {
         fps: Fps::new(fps),
-        show_cursor: setting::<bool>(&state, "video.show_cursor").unwrap_or(true),
+        show_cursor: setting(&state, &keys::VIDEO_SHOW_CURSOR),
         region,
         max_size: Some((w, h)),
         queue_depth: 5,

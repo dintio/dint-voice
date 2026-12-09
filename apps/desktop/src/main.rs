@@ -21,6 +21,7 @@
 //! | `media` | playback (`dint-media://`), waveform, export, retention | 02/07 |
 //! | `meetings` | meeting + screen recording, transcription, summaries | 07 |
 //! | `sync` | upload queue / folder sync | 03 |
+//! | `settings_sync` | re-applies settings after any change (UI, sync, control) | 02 |
 
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -38,6 +39,7 @@ mod meetings;
 mod onboarding;
 mod ops;
 mod plugins;
+mod settings_sync;
 mod state;
 mod sync;
 mod tray;
@@ -94,6 +96,7 @@ fn main() -> anyhow::Result<()> {
             sync::setup(handle)?;
             lifecycle::setup(handle)?;
             control::setup(handle, control_server)?;
+            settings_sync::setup(handle)?;
             Ok(())
         })
         .on_window_event(windows::on_window_event)

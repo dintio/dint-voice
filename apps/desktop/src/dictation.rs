@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dint_dictation::{DictationConfig, Dictator, ShortcutController, ShortcutMode, Status};
+use dint_store::keys;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -32,26 +33,26 @@ pub const STATUS_EVENT: &str = "dictation-status";
 /// Event with model download progress.
 pub const DOWNLOAD_EVENT: &str = "model-download";
 
-pub const MODEL_KEY: &str = "dictation.model";
-pub const LIVE_KEY: &str = "dictation.live";
-pub const LANGUAGES_KEY: &str = "dictation.languages";
-pub const SHORTCUT_KEY: &str = "dictation.shortcut";
-pub const MODE_KEY: &str = "dictation.shortcut_mode";
-
-/// Settings this module owns, with defaults (used by `get_settings`).
-pub fn default_setting(key: &str) -> Option<serde_json::Value> {
-    use serde_json::json;
-    Some(match key {
-        MODEL_KEY => json!(dint_engine::default_model_id()),
-        LIVE_KEY => json!(true),
-        LANGUAGES_KEY => json!(Vec::<String>::new()),
-        SHORTCUT_KEY => json!(dint_shortcuts::default_binding()),
-        MODE_KEY => json!("hold"),
-        _ => return None,
-    })
+/// Whether a change to `key` needs [`Runtime::apply`] (settings dispatcher).
+pub fn affects_runtime(key: &str) -> bool {
+    let watched: [&dyn dint_store::AnySettingKey; 6] = [
+        &keys::DICTATION_MODEL,
+        &keys::DICTATION_LIVE,
+        &keys::DICTATION_LANGUAGES,
+        &keys::DICTATION_SHORTCUT,
+        &keys::DICTATION_SHORTCUT_MODE,
+        &keys::RECORDING_MIC_DEVICE,
+    ];
+    watched.iter().any(|k| k.key() == key)
 }
 
-pub const SETTINGS: &[&str] = &[MODEL_KEY, LIVE_KEY, LANGUAGES_KEY, SHORTCUT_KEY, MODE_KEY];
+/// Effective local speech model: `dictation.model`, else the engine default.
+pub fn model_id(store: &dint_store::Store) -> String {
+    store
+        .get_or_default(&keys::DICTATION_MODEL)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| dint_engine::default_model_id().to_owned())
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +109,9 @@ pub struct Runtime {
     /// Shortcut problem shown in Settings (e.g. missing permission).
     shortcut_error: Mutex<Option<String>>,
     download: Mutex<Option<ActiveDownload>>,
+    /// Serializes [`Runtime::apply`] (settings dispatcher and the
+    /// `apply_dictation_settings` command can run at the same time).
+    applying: Mutex<()>,
 }
 
 /// The running model download (one at a time).
@@ -129,30 +133,20 @@ struct Prefs {
 
 fn prefs(state: &AppState) -> Prefs {
     let store = state.store();
-    let get = |key: &str| -> serde_json::Value {
-        store
-            .setting::<serde_json::Value>(key)
-            .ok()
-            .flatten()
-            .or_else(|| default_setting(key))
-            .unwrap_or_default()
-    };
     let config = DictationConfig {
         engine: Some(format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID)),
-        model: get(MODEL_KEY).as_str().unwrap_or(dint_engine::default_model_id()).to_owned(),
-        languages: serde_json::from_value(get(LANGUAGES_KEY)).unwrap_or_default(),
-        live: get(LIVE_KEY).as_bool().unwrap_or(true),
+        model: model_id(&store),
+        languages: store.get_or_default(&keys::DICTATION_LANGUAGES),
+        live: store.get_or_default(&keys::DICTATION_LIVE),
         sample_rate: dint_engine::SAMPLE_RATE,
-        audio_device: store
-            .setting::<Option<String>>(crate::meetings::MIC_DEVICE_KEY)
-            .ok()
-            .flatten()
-            .flatten(),
+        audio_device: store.get_or_default(&keys::RECORDING_MIC_DEVICE),
         insert: true,
     };
-    let binding = get(SHORTCUT_KEY).as_str().unwrap_or(dint_shortcuts::default_binding()).to_owned();
-    let mode =
-        if get(MODE_KEY).as_str() == Some("toggle") { ShortcutMode::Toggle } else { ShortcutMode::Hold };
+    let binding = store.get_or_default(&keys::DICTATION_SHORTCUT);
+    let mode = match store.get_or_default(&keys::DICTATION_SHORTCUT_MODE) {
+        keys::ShortcutMode::Hold => ShortcutMode::Hold,
+        keys::ShortcutMode::Toggle => ShortcutMode::Toggle,
+    };
     Prefs { config, binding, mode }
 }
 
@@ -198,6 +192,7 @@ impl Runtime {
             shortcut: Mutex::new(None),
             shortcut_error: Mutex::new(None),
             download: Mutex::new(None),
+            applying: Mutex::new(()),
         }
     }
 
@@ -213,6 +208,7 @@ impl Runtime {
 
     /// (Re)apply settings: dictation config and the global shortcut.
     pub fn apply(&self, app: &AppHandle) {
+        let _applying = lock(&self.applying);
         let state = app.state::<AppState>();
         let p = prefs(&state);
         self.dictator.set_config(p.config.clone());
@@ -430,7 +426,7 @@ pub async fn download_model(app: AppHandle, model: String, select: Option<bool>)
                     let state = handle.state::<AppState>();
                     if select && stored_model(&state) == model_before {
                         let store = state.store();
-                        if let Err(e) = store.set_setting(MODEL_KEY, &serde_json::json!(model)) {
+                        if let Err(e) = store.set(&keys::DICTATION_MODEL, &Some(model.clone())) {
                             tracing::warn!(%e, "selecting the downloaded model failed");
                         }
                     }
@@ -449,9 +445,9 @@ pub async fn download_model(app: AppHandle, model: String, select: Option<bool>)
     Ok(())
 }
 
-/// Raw stored `dictation.model` (None = default).
-fn stored_model(state: &AppState) -> Option<serde_json::Value> {
-    state.store().setting::<serde_json::Value>(MODEL_KEY).ok().flatten()
+/// Stored `dictation.model` (None = default).
+fn stored_model(state: &AppState) -> Option<String> {
+    state.store().get_or_default(&keys::DICTATION_MODEL)
 }
 
 #[tauri::command]
@@ -478,9 +474,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_cover_all_settings() {
-        for k in SETTINGS {
-            assert!(default_setting(k).is_some(), "{k}");
-        }
+    fn defaults_come_from_the_registry() {
+        let store = dint_store::Store::open_in_memory().unwrap();
+        assert_eq!(model_id(&store), dint_engine::default_model_id());
+        assert_eq!(store.get(&keys::DICTATION_SHORTCUT).unwrap(), dint_shortcuts::default_binding());
+        store.set(&keys::DICTATION_MODEL, &Some("x".to_owned())).unwrap();
+        assert_eq!(model_id(&store), "x");
+        assert!(affects_runtime("dictation.shortcut_mode"));
+        assert!(affects_runtime("recording.mic_device"));
+        assert!(!affects_runtime("ui.theme"));
     }
 }

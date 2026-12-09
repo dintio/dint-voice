@@ -89,6 +89,7 @@ The Tauri layer is a thin adapter. Each module owns one area and declares its co
 | `media` | `dint-media://` playback, waveform, storage, retention | `waveform`, `storage_info`, `run_retention_now` | – |
 | `meetings` (+ `meetings/export`, `screen`, `transcribe`) | Meeting + screen recording, import, transcription, summaries, export (md/txt/srt/vtt/json) | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
 | `sync` | Upload queue / folder sync | `get_sync_settings`, `set_sync_settings`, `pick_sync_folder`, `set_sync_token`, `sync_status`, `sync_now`, `test_connection` | `sync-status` |
+| `settings_sync` | Settings-changed dispatcher: re-applies dictation, tray, theme, overlay, notifications and AI after any settings write (UI, `set_setting`, control API, sync merge) | – | `theme-changed`, `ai-changed` |
 | `plugins` | Builds the registry at startup (no commands) | – | – |
 | `state` | `AppState`: data dirs, store, registry, shared AI config | – | – |
 
@@ -139,6 +140,8 @@ Shutdown (`lifecycle.rs`):
 - **Deep links** (`dint://`, registered via `tauri-plugin-deep-link`, also accepted as forwarded argv) are parsed strictly by `dint_ipc::links`: `dint://pair?…`, `dint://open/meeting/<uuid>`, `dint://open/dictation/<uuid>`, `dint://record/start?mode=dictation|meeting` (asks for confirmation), `dint://record/stop`, `dint://oauth/callback?state=…&code=…`. Anything else is rejected; secrets in links are redacted in logs.
 
 ## Secrets
+
+Settings are typed: every key is a `SettingKey<T>` in `dint_store::keys` (default + scope `User`/`Device`; only `User` keys sync). Code reads with `Store::get` (default when unset) and writes with `Store::set`; the generic `get_settings`/`set_setting` commands go through the same registry (unknown keys, wrong types, secrets and keys owned by a dedicated command are refused).
 
 API keys, OAuth tokens and device keys live in `dint-secrets`, never in SQLite, settings, logs, exports or the webview. SQLite/settings store at most a reference.
 

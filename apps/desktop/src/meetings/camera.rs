@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dint_capture::{RecordingSession, SharedSession, Ticker, spawn_ticker};
 use dint_core::{Id, MonotonicClock, RecordingClock as _, StopReason as CoreStop, TrackKind as CoreTrack};
-use dint_store::{Recording, RecordingKind, RecordingState, StopReason, VideoContainer, VideoFile};
+use dint_store::{Recording, RecordingKind, RecordingState, StopReason, VideoContainer, VideoFile, keys};
 use dint_video::camera::{self, CameraBackend, CameraCapture, CameraDevice, CameraMonitor};
 use dint_video::{CameraRecorder, CameraTrackWriter, Codec, Encoder as _, FfmpegEncoder};
 use serde::Serialize;
@@ -108,7 +108,8 @@ pub fn devices() -> Result<Vec<CameraDevice>, String> {
 /// Encoder for the camera track: setting `video.encoder`, else the best H.264
 /// encoder ffmpeg offers (hardware first).
 fn choose_encoder(state: &AppState, program: &std::path::Path) -> String {
-    if let Some(e) = setting::<String>(state, "video.encoder").filter(|e| !e.is_empty() && e != "auto") {
+    let e = setting(state, &keys::VIDEO_ENCODER);
+    if !e.is_empty() && e != "auto" {
         return e;
     }
     FfmpegEncoder::new(program)
@@ -138,7 +139,9 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
     let program = ffmpeg()?;
     let (w, h) = size.and_then(camera::parse_size).unwrap_or((1280, 720));
     let fps = fps.unwrap_or(30).clamp(5, 60);
-    let kbps = setting::<u32>(&state, "video.camera_bitrate_kbps").filter(|k| *k > 0).unwrap_or(2500);
+    let kbps = Some(setting(&state, &keys::VIDEO_CAMERA_BITRATE_KBPS))
+        .filter(|k| *k > 0)
+        .unwrap_or_else(|| keys::VIDEO_CAMERA_BITRATE_KBPS.default_value());
 
     let now = dint_core::now();
     let rec = Recording::new(RecordingKind::Camera, DEVICE_ID);
@@ -156,10 +159,10 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
     let (min_free, keep, lost, mic) = {
         let s = state.store();
         (
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_VIDEO).unwrap_or(500),
-            s.get(&dint_store::keys::RECORDING_PAUSE_KEEP_SOURCES_S).unwrap_or(300),
-            s.get(&dint_store::keys::RECORDING_ALL_SOURCES_LOST_S).unwrap_or(30),
-            s.setting::<Option<String>>(super::super::MIC_DEVICE_KEY).ok().flatten().flatten(),
+            s.get_or_default(&keys::RECORDING_MIN_FREE_MB_VIDEO),
+            s.get_or_default(&keys::RECORDING_PAUSE_KEEP_SOURCES_S),
+            s.get_or_default(&keys::RECORDING_ALL_SOURCES_LOST_S),
+            s.get_or_default(&keys::RECORDING_MIC_DEVICE),
         )
     };
     let clock = Arc::new(MonotonicClock::new());

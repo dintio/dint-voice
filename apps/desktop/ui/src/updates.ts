@@ -24,7 +24,7 @@ export function useUpdater(info: AppInfo | null) {
   useEffect(() => {
     api
       .getSettings([AUTO_CHECK_KEY])
-      .then((s) => setAutoCheckState(s[AUTO_CHECK_KEY] !== false))
+      .then((s) => setAutoCheckState(s[AUTO_CHECK_KEY] === true))
       .catch(() => {});
   }, []);
 

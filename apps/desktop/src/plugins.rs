@@ -10,11 +10,6 @@ use dint_plugin::process::ProcessPlugin;
 use dint_plugin::{PluginManifest, Registry, Runtime};
 use dint_store::{DataDirs, Store};
 
-/// Settings key holding the ids of third-party plugins the user approved.
-pub const ENABLED_KEY: &str = "plugins.enabled";
-/// Settings key holding the ids of built-in plugins the user switched off.
-pub const DISABLED_BUILTIN_KEY: &str = "plugins.disabled_builtin";
-
 /// Reason shown for a third-party plugin the user has not approved yet.
 pub const NOT_ENABLED: &str = "Not enabled";
 
@@ -65,12 +60,12 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
             tracing::error!(%e, "built-in plugin failed to load");
         }
     }
-    let disabled: Vec<String> = store.setting(DISABLED_BUILTIN_KEY).ok().flatten().unwrap_or_default();
+    let disabled = store.get_or_default(&dint_store::keys::PLUGINS_DISABLED_BUILTIN);
     for id in &disabled {
         registry.set_enabled(id, false);
     }
 
-    let enabled: Vec<String> = store.setting(ENABLED_KEY).ok().flatten().unwrap_or_default();
+    let enabled = store.get_or_default(&dint_store::keys::PLUGINS_ENABLED);
     let mut skipped = Vec::new();
     for (path, manifest) in dint_plugin::discover(&dirs.plugins()) {
         let manifest = match manifest {
