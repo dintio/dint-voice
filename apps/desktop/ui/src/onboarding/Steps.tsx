@@ -454,18 +454,32 @@ export function BackgroundDownload() {
 
   useEffect(() => {
     let live = true;
-    api
-      .dictationSetup()
-      .then((s) => {
-        if (live && s.downloadingModel)
-          setProgress((cur) => cur ?? { model: s.downloadingModel!, downloaded: 0, total: null, done: false, error: null });
-      })
-      .catch(() => {});
-    const off = subscribe<DownloadProgress>("model-download", (p) => {
+    let gotEvent = false;
+    let speech: Set<string> | null = null;
+    const pending: DownloadProgress[] = [];
+    // Only speech models (diarization downloads share the event).
+    const onEvent = (p: DownloadProgress) => {
+      if (!speech?.has(p.model)) return;
       if (!p.done) return setProgress(p);
       setProgress(null);
       if (p.error) setFailed(p.error);
+    };
+    const off = subscribe<DownloadProgress>("model-download", (p) => {
+      gotEvent = true;
+      if (speech) onEvent(p);
+      else pending.push(p);
     });
+    api
+      .dictationSetup()
+      .then((s) => {
+        if (!live) return;
+        speech = new Set(s.models.map((m) => m.id));
+        // An event already arrived: it is newer than this snapshot.
+        if (!gotEvent && s.downloadingModel && speech.has(s.downloadingModel))
+          setProgress({ model: s.downloadingModel, downloaded: 0, total: null, done: false, error: null });
+        pending.splice(0).forEach(onEvent);
+      })
+      .catch(() => {});
     return () => {
       live = false;
       off();

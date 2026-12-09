@@ -201,7 +201,6 @@ impl Runtime {
         }
     }
 
-    /// (Re)apply settings: dictation config and the global shortcut.
     /// A model download (speech or diarization; one at a time) is running.
     pub fn is_downloading(&self) -> bool {
         lock(&self.download).is_some()
@@ -212,6 +211,7 @@ impl Runtime {
         lock(&self.download).as_ref().map(|d| d.model.clone())
     }
 
+    /// (Re)apply settings: dictation config and the global shortcut.
     pub fn apply(&self, app: &AppHandle) {
         let state = app.state::<AppState>();
         let p = prefs(&state);
@@ -403,6 +403,8 @@ pub async fn download_model(app: AppHandle, model: String, select: Option<bool>)
         c
     };
     let dir = app.state::<AppState>().dirs.models();
+    // Only select the model if the user did not pick another one meanwhile.
+    let model_before = stored_model(&app.state::<AppState>());
     let handle = app.clone();
     std::thread::Builder::new()
         .name("dint-model-download".into())
@@ -422,31 +424,34 @@ pub async fn download_model(app: AppHandle, model: String, select: Option<bool>)
                 }
             };
             let result = dint_engine::download(&dir, &model, &mut progress, &cancel);
-            *lock(&handle.state::<Runtime>().download) = None;
             let error = match result {
                 Ok(path) => {
                     tracing::info!(path = %path.display(), "model downloaded");
-                    let saved = if select {
-                        let value = serde_json::json!(model);
-                        handle
-                            .state::<AppState>()
-                            .store()
-                            .set_setting(MODEL_KEY, &value)
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Ok(())
-                    };
+                    let state = handle.state::<AppState>();
+                    if select && stored_model(&state) == model_before {
+                        let store = state.store();
+                        if let Err(e) = store.set_setting(MODEL_KEY, &serde_json::json!(model)) {
+                            tracing::warn!(%e, "selecting the downloaded model failed");
+                        }
+                    }
                     handle.state::<Runtime>().apply(&handle);
-                    saved.err().map(|e| format!("Downloaded, but selecting the model failed: {e}"))
+                    None
                 }
                 Err(e) if cancel.load(Ordering::SeqCst) => Some(format!("Cancelled ({e})")),
                 Err(e) => Some(e.to_string()),
             };
+            // Cleared after selecting, so the UI never sees "not downloading, not installed".
+            *lock(&handle.state::<Runtime>().download) = None;
             let p = DownloadProgress { model, downloaded: 0, total: None, done: true, error };
             let _ = handle.emit(DOWNLOAD_EVENT, p);
         })
         .map_err(CmdError::from)?;
     Ok(())
+}
+
+/// Raw stored `dictation.model` (None = default).
+fn stored_model(state: &AppState) -> Option<serde_json::Value> {
+    state.store().setting::<serde_json::Value>(MODEL_KEY).ok().flatten()
 }
 
 #[tauri::command]
