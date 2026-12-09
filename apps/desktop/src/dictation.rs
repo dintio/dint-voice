@@ -149,6 +149,7 @@ fn prefs(state: &AppState) -> Prefs {
             .flatten()
             .flatten(),
         insert: true,
+        voice_mode: None,
     };
     let binding = get(SHORTCUT_KEY).as_str().unwrap_or(dint_shortcuts::default_binding()).to_owned();
     let mode =

@@ -31,6 +31,7 @@ dint-shell.workspace = true
 dint-ipc.workspace = true
 dint-secrets.workspace = true
 dint-net.workspace = true
+dint-ai.workspace = true
 dint-llm.workspace = true
 dint-notify.workspace = true
 dint-diag.workspace = true

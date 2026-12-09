@@ -748,13 +748,8 @@ pub async fn improve_dictation(state: State<'_, AppState>, id: String) -> CmdRes
     let d = dictation_or_err(&state, &id)?;
     let mode = {
         let store = state.store();
-        let item_mode = store
-            .history_page(&dint_store::HistoryFilter { limit: 500, ..Default::default() })?
-            .items
-            .into_iter()
-            .find(|i| i.dictation.id == d.id)
-            .and_then(|i| i.voice_mode);
-        item_mode.and_then(|m| dint_modes::mode_or_default(&store, &m).ok()).filter(|m| m.llm.is_some())
+        let id = store.dictation_voice_mode(d.id)?;
+        id.and_then(|m| dint_modes::mode_or_default(&store, &m).ok()).filter(|m| m.llm.is_some())
     };
     let shared = state.ai.clone();
     let text = d.final_text.clone();
@@ -1399,6 +1394,6 @@ mod tests {
     fn llm_cleanup_plugin_is_builtin() {
         let (_tmp, s) = state();
         let ids: Vec<_> = plugins_dto(&s).loaded.into_iter().map(|p| p.id).collect();
-        assert!(ids.contains(&crate::ai::processor::PLUGIN_ID.to_owned()), "{ids:?}");
+        assert!(ids.contains(&dint_ai::CLEANUP_PLUGIN_ID.to_owned()), "{ids:?}");
     }
 }

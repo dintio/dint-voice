@@ -1,39 +1,21 @@
-//! AI settings (no secrets), provider construction and the resolved,
-//! shared configuration used by the cleanup processor and `ai::complete`.
+//! Settings → AI persistence and the state shared by the AI commands, the
+//! dictation text job and `ai::complete`. Settings types, provider
+//! construction and resolution live in the [`dint_ai`] crate.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use dint_llm::{Anthropic, CliProxy, OpenAiCompatible, OpenAiStt, Preset};
+use dint_ai::{Overrides, Resolved, Resolver, TextEnv};
 use dint_modes::VoiceMode;
-use dint_net::NetConfig;
-use dint_plugin::LlmProvider;
 use dint_plugin::builtin::VocabularyData;
-use dint_secrets::{SecretRef, SecretStore, SecretString};
+use dint_secrets::SecretStore;
 use dint_store::Store;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// LLM providers the UI offers.
-pub const LLM_PROVIDERS: &[&str] = &[
-    "none",
-    "openai",
-    "openrouter",
-    "groq",
-    "ollama",
-    "lmstudio",
-    "litellm",
-    "custom",
-    "anthropic",
-    "cliproxy",
-];
-/// Cloud STT providers.
-pub const STT_PROVIDERS: &[&str] = &["openai", "groq", "custom"];
-/// Tasks with their own provider/model override (C3).
-pub const TASKS: &[&str] = &["cleanup", "autocorrect", "summary"];
-/// Extra secret accounts that are not an LLM provider.
-pub const CLIPROXY_MANAGEMENT: &str = "cliproxy-management";
-pub const CLIPROXY_DEFAULT_BASE: &str = "http://127.0.0.1:8317";
+pub use dint_ai::{
+    AiSettings, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS, TASKS, TaskOverride, secret_ref, write_key,
+};
 
 pub mod keys {
     pub const PROVIDER: &str = "llm.provider";
@@ -54,59 +36,15 @@ pub mod keys {
     }
 }
 
-/// Per-task override; empty provider = the global provider.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TaskOverride {
-    pub provider: String,
-    pub model: String,
+/// Load/save [`AiSettings`] from/to the settings table.
+pub trait AiSettingsStore: Sized {
+    fn load(store: &Store) -> Self;
+    /// Validate and persist. Values that look like API keys are refused.
+    fn save(&self, store: &Store) -> Result<(), String>;
 }
 
-/// Everything in Settings → AI. Never contains secrets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AiSettings {
-    pub provider: String,
-    pub base_url: String,
-    pub model: String,
-    pub tasks: BTreeMap<String, TaskOverride>,
-    /// `local` or `cloud`.
-    pub stt_engine: String,
-    pub stt_cloud: String,
-    pub stt_cloud_model: String,
-    pub stt_base_url: String,
-    /// The user agreed that audio is sent to the cloud STT provider.
-    pub stt_consent: bool,
-    pub local_only: bool,
-    pub cleanup_budget_ms: u32,
-    pub max_length_change: f64,
-    pub cliproxy_enabled: bool,
-    pub cliproxy_base_url: String,
-}
-
-impl Default for AiSettings {
-    fn default() -> Self {
-        Self {
-            provider: "none".into(),
-            base_url: String::new(),
-            model: String::new(),
-            tasks: BTreeMap::new(),
-            stt_engine: "local".into(),
-            stt_cloud: "openai".into(),
-            stt_cloud_model: "whisper-1".into(),
-            stt_base_url: String::new(),
-            stt_consent: false,
-            local_only: false,
-            cleanup_budget_ms: 2500,
-            max_length_change: 0.4,
-            cliproxy_enabled: false,
-            cliproxy_base_url: CLIPROXY_DEFAULT_BASE.into(),
-        }
-    }
-}
-
-impl AiSettings {
-    pub fn load(store: &Store) -> Self {
+impl AiSettingsStore for AiSettings {
+    fn load(store: &Store) -> Self {
         let d = Self::default();
         let get = |k: &str| store.setting::<Value>(k).ok().flatten();
         let s = |k: &str, def: &str| get(k).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or(def.into());
@@ -137,12 +75,11 @@ impl AiSettings {
             cleanup_budget_ms: get(keys::BUDGET).and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(2500),
             max_length_change: get(keys::MAX_CHANGE).and_then(|v| v.as_f64()).unwrap_or(0.4),
             cliproxy_enabled: b(keys::CLIPROXY_ENABLED, false),
-            cliproxy_base_url: s(keys::CLIPROXY_BASE, CLIPROXY_DEFAULT_BASE),
+            cliproxy_base_url: s(keys::CLIPROXY_BASE, &d.cliproxy_base_url),
         }
     }
 
-    /// Validate and persist. Values that look like API keys are refused.
-    pub fn save(&self, store: &Store) -> Result<(), String> {
+    fn save(&self, store: &Store) -> Result<(), String> {
         let check = |what: &str, v: &str| -> Result<(), String> {
             if dint_store::looks_like_secret(v) {
                 return Err(format!("{what} looks like an API key; use the key field instead"));
@@ -197,170 +134,9 @@ impl AiSettings {
         }
         Ok(())
     }
-
-    /// Effective provider/model for a task.
-    pub fn task_choice(&self, task: &str) -> (String, String) {
-        match self.tasks.get(task) {
-            Some(o) if !o.provider.is_empty() => {
-                let model = if o.model.is_empty() && o.provider == self.provider {
-                    self.model.clone()
-                } else {
-                    o.model.clone()
-                };
-                (o.provider.clone(), model)
-            }
-            Some(o) if !o.model.is_empty() => (self.provider.clone(), o.model.clone()),
-            _ => (self.provider.clone(), self.model.clone()),
-        }
-    }
-
-    /// Base URL for a provider kind: the configured one for the global provider.
-    pub fn base_url_for(&self, kind: &str) -> Option<String> {
-        if kind == "cliproxy" {
-            return Some(format!("{}/v1", self.cliproxy_base_url.trim_end_matches('/')));
-        }
-        (kind == self.provider && !self.base_url.trim().is_empty()).then(|| self.base_url.trim().to_owned())
-    }
-
-    pub fn net(&self) -> NetConfig {
-        NetConfig { local_only: self.local_only, ..NetConfig::default() }
-    }
 }
 
-/// `llm.<provider>` / `stt.<provider>`.
-pub fn secret_ref(scope: &str, provider: &str) -> Result<SecretRef, String> {
-    let ok = match scope {
-        "llm" => (LLM_PROVIDERS.contains(&provider) && provider != "none") || provider == CLIPROXY_MANAGEMENT,
-        "stt" => STT_PROVIDERS.contains(&provider),
-        _ => false,
-    };
-    if !ok {
-        return Err(format!("unknown key {scope}.{provider}"));
-    }
-    Ok(SecretRef::app(format!("{scope}.{provider}")))
-}
-
-pub fn read_key(secrets: Option<&dyn SecretStore>, scope: &str, provider: &str) -> Option<String> {
-    let r = secret_ref(scope, provider).ok()?;
-    match secrets?.get(&r) {
-        Ok(v) => v.map(|s| s.expose().to_owned()).filter(|s| !s.is_empty()),
-        Err(e) => {
-            tracing::warn!(%e, account = %r.account, "reading key failed");
-            None
-        }
-    }
-}
-
-pub fn write_key(secrets: &dyn SecretStore, scope: &str, provider: &str, key: &str) -> Result<(), String> {
-    let r = secret_ref(scope, provider)?;
-    let key = key.trim();
-    if key.is_empty() {
-        return Err("The key is empty".into());
-    }
-    secrets.set(&r, &SecretString::new(key.to_owned())).map_err(|e| e.to_string())
-}
-
-pub fn is_loopback(url: &str) -> bool {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = if host.starts_with('[') {
-        host.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.")
-}
-
-/// Whether a provider runs on this machine (allowed in local-only mode).
-pub fn is_local(kind: &str, base_url: Option<&str>) -> bool {
-    match kind {
-        "cliproxy" => true,
-        "anthropic" => base_url.is_some_and(is_loopback),
-        k => match Preset::parse(k) {
-            Some(p) => match base_url {
-                Some(u) => is_loopback(u),
-                None => p.is_local(),
-            },
-            None => false,
-        },
-    }
-}
-
-/// Build an LLM provider from settings + key.
-pub fn build_provider(
-    kind: &str,
-    base_url: Option<&str>,
-    key: Option<String>,
-    net: &NetConfig,
-) -> Result<Arc<dyn LlmProvider>, String> {
-    if net.local_only && !is_local(kind, base_url) {
-        return Err("Local-only mode is on: this provider is not on this computer".into());
-    }
-    match kind {
-        "" | "none" => Err("No AI provider configured".into()),
-        "anthropic" => {
-            let key = key.ok_or("Anthropic: API key missing")?;
-            Ok(Anthropic::new(key, base_url, net).provider())
-        }
-        "cliproxy" => {
-            let base = base_url.map(str::to_owned).unwrap_or_else(|| format!("{CLIPROXY_DEFAULT_BASE}/v1"));
-            Ok(CliProxy::provider_plugin(&base, key.unwrap_or_default(), net)
-                .map_err(|e| e.to_string())?
-                .provider())
-        }
-        k => {
-            let preset = Preset::parse(k).ok_or_else(|| format!("unknown provider {k:?}"))?;
-            if preset == Preset::Custom && base_url.is_none() {
-                return Err("OpenAI-compatible: base URL missing".into());
-            }
-            if preset.needs_key() && key.is_none() {
-                return Err(format!("{}: API key missing", preset.display_name()));
-            }
-            Ok(OpenAiCompatible::new(preset, base_url, key, net).provider())
-        }
-    }
-}
-
-/// Cloud STT plugin, if enabled, consented and allowed.
-pub fn build_stt(s: &AiSettings, secrets: Option<&dyn SecretStore>) -> Result<Option<OpenAiStt>, String> {
-    if s.stt_engine != "cloud" {
-        return Ok(None);
-    }
-    if !s.stt_consent {
-        return Err("Cloud transcription needs your consent".into());
-    }
-    let base = (!s.stt_base_url.trim().is_empty()).then(|| s.stt_base_url.trim().to_owned());
-    if s.local_only && !base.as_deref().is_some_and(is_loopback) {
-        return Err("Local-only mode is on: cloud transcription is off".into());
-    }
-    let key = read_key(secrets, "stt", &s.stt_cloud);
-    let net = s.net();
-    let model = s.stt_cloud_model.trim().to_owned();
-    let models = if model.is_empty() { vec![] } else { vec![model] };
-    let stt = match (s.stt_cloud.as_str(), base) {
-        ("custom", None) => return Err("Custom speech provider: base URL missing".into()),
-        (id, Some(base)) => OpenAiStt::new(id, "Cloud speech-to-text", &base, key, models, &net),
-        ("groq", None) => OpenAiStt::groq(key.ok_or("Groq: API key missing")?, &net),
-        (_, None) => OpenAiStt::openai(key.ok_or("OpenAI: API key missing")?, &net),
-    };
-    Ok(Some(stt))
-}
-
-/// A provider + model resolved for one task.
-#[derive(Clone)]
-pub struct Resolved {
-    pub provider: Arc<dyn LlmProvider>,
-    pub kind: String,
-    pub model: String,
-}
-
-impl std::fmt::Debug for Resolved {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resolved").field("kind", &self.kind).field("model", &self.model).finish()
-    }
-}
-
-/// Settings plus providers built from them (refreshed on every change).
+/// Settings plus the providers resolved from them (refreshed on every change).
 #[derive(Clone, Default)]
 pub struct AiConfig {
     pub settings: AiSettings,
@@ -370,17 +146,13 @@ pub struct AiConfig {
 }
 
 impl AiConfig {
-    pub fn build(settings: AiSettings, secrets: Option<&dyn SecretStore>) -> Self {
-        let net = settings.net();
+    pub fn build(resolver: &Resolver, settings: AiSettings, secrets: Option<&dyn SecretStore>) -> Self {
         let mut tasks = BTreeMap::new();
         let mut errors = BTreeMap::new();
         for t in TASKS {
-            let (kind, model) = settings.task_choice(t);
-            let base = settings.base_url_for(&kind);
-            let key = if kind == "none" { None } else { read_key(secrets, "llm", &kind) };
-            match build_provider(&kind, base.as_deref(), key, &net) {
-                Ok(provider) => {
-                    tasks.insert((*t).to_owned(), Resolved { provider, kind, model });
+            match resolver.resolve(&settings, secrets, t, &Overrides::default()) {
+                Ok(r) => {
+                    tasks.insert((*t).to_owned(), r);
                 }
                 Err(e) => {
                     errors.insert((*t).to_owned(), e);
@@ -397,13 +169,11 @@ impl AiConfig {
     }
 }
 
-/// State shared by the AI processor, the dictation hook and the commands.
+/// State shared by the AI commands, the dictation text job and `ai::complete`.
+/// Holds no per-dictation state: the voice mode travels with the dictation.
 pub struct AiShared {
     pub config: RwLock<AiConfig>,
-    /// Mode of the running dictation (set when it starts).
-    pub active_mode: Mutex<Option<VoiceMode>>,
-    /// Speech engine of the running dictation.
-    pub active_engine: Mutex<Option<String>>,
+    pub resolver: Resolver,
     /// Picked by hand; wins over rules until cleared.
     pub mode_override: Mutex<Option<String>>,
     pub vocabulary: Arc<RwLock<VocabularyData>>,
@@ -414,8 +184,7 @@ impl AiShared {
     pub fn new(vocabulary: Arc<RwLock<VocabularyData>>) -> Self {
         Self {
             config: RwLock::new(AiConfig::default()),
-            active_mode: Mutex::new(None),
-            active_engine: Mutex::new(None),
+            resolver: Resolver::new(),
             mode_override: Mutex::new(None),
             vocabulary,
             secrets: RwLock::new(None),
@@ -436,18 +205,25 @@ impl AiShared {
 
     /// Rebuild providers from the stored settings and keys.
     pub fn refresh(&self, store: &Store) -> AiConfig {
+        self.resolver.clear();
         let secrets = self.secrets();
-        let cfg = AiConfig::build(AiSettings::load(store), secrets.as_deref());
+        let cfg = AiConfig::build(&self.resolver, AiSettings::load(store), secrets.as_deref());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
         cfg
     }
 
-    pub fn active_mode(&self) -> Option<VoiceMode> {
-        self.active_mode.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn set_active_mode(&self, m: Option<VoiceMode>) {
-        *self.active_mode.lock().unwrap_or_else(|e| e.into_inner()) = m;
+    /// Provider + model for `task`, with `overrides` (see [`Resolver::resolve`]).
+    /// Without overrides the task's provider resolved at the last refresh is
+    /// used (no keychain read per call).
+    pub fn resolve(&self, task: &str, overrides: &Overrides) -> Result<Resolved, String> {
+        let cfg = self.config();
+        if *overrides == Overrides::default() {
+            let task = if TASKS.contains(&task) { task } else { "cleanup" };
+            return cfg.task(task).cloned();
+        }
+        let settings = cfg.settings;
+        let secrets = self.secrets();
+        self.resolver.resolve(&settings, secrets.as_deref(), task, overrides)
     }
 
     pub fn mode_override(&self) -> Option<String> {
@@ -461,5 +237,19 @@ impl AiShared {
     pub fn vocabulary_terms(&self) -> Vec<String> {
         let v = self.vocabulary.read().unwrap_or_else(|e| e.into_inner());
         v.dictionary.iter().map(|d| d.term.clone()).take(100).collect()
+    }
+}
+
+impl TextEnv for AiShared {
+    fn resolve(&self, task: &str, mode: Option<&VoiceMode>) -> Result<Resolved, String> {
+        let o = mode.map(Overrides::from_mode).unwrap_or_default();
+        AiShared::resolve(self, task, &o)
+    }
+    fn vocabulary(&self) -> Vec<String> {
+        self.vocabulary_terms()
+    }
+    fn limits(&self) -> (Duration, f64) {
+        let s = self.config().settings;
+        (Duration::from_millis(u64::from(s.cleanup_budget_ms)), s.max_length_change)
     }
 }

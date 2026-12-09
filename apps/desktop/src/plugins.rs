@@ -59,7 +59,7 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
 
     let ai = Arc::new(crate::ai::config::AiShared::new(vocabulary.clone()));
     let mut all = builtins(dirs, &vocabulary);
-    all.push(Arc::new(crate::ai::processor::LlmCleanup::new(ai.clone())));
+    all.push(Arc::new(dint_ai::CleanupPlugin::default()));
     for p in all {
         if let Err(e) = registry.load(p) {
             tracing::error!(%e, "built-in plugin failed to load");

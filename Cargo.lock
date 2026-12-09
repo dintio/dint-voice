@@ -1634,6 +1634,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2",
+ "dint-ai",
  "dint-capture",
  "dint-clipboard",
  "dint-core",
