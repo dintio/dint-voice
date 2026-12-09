@@ -194,6 +194,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 // --- macOS panels -------------------------------------------------------------
 
 /// Which floating surface a [`PanelConfig`] is for.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelKind {
     /// Recording overlay: never key, above full-screen apps and the menu bar.
@@ -205,6 +206,7 @@ pub enum PanelKind {
 
 /// AppKit configuration of a floating panel, as raw values so it can be
 /// unit-tested on every platform.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelConfig {
     /// Bits OR-ed into the window's `styleMask`.
@@ -219,25 +221,33 @@ pub struct PanelConfig {
 }
 
 /// `NSWindowStyleMaskNonactivatingPanel`.
+#[cfg(any(target_os = "macos", test))]
 pub const STYLE_NONACTIVATING_PANEL: u64 = 1 << 7;
 /// `NSWindowCollectionBehaviorCanJoinAllSpaces`.
+#[cfg(any(target_os = "macos", test))]
 pub const BEHAVIOR_CAN_JOIN_ALL_SPACES: u64 = 1 << 0;
 /// `NSWindowCollectionBehaviorStationary`.
+#[cfg(any(target_os = "macos", test))]
 pub const BEHAVIOR_STATIONARY: u64 = 1 << 4;
 /// `NSWindowCollectionBehaviorIgnoresCycle`.
+#[cfg(any(target_os = "macos", test))]
 pub const BEHAVIOR_IGNORES_CYCLE: u64 = 1 << 6;
 /// `NSWindowCollectionBehaviorFullScreenAuxiliary`.
+#[cfg(any(target_os = "macos", test))]
 pub const BEHAVIOR_FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
 /// `NSPopUpMenuWindowLevel`.
+#[cfg(any(target_os = "macos", test))]
 pub const LEVEL_POP_UP_MENU: i64 = 101;
 /// `kCGScreenSaverWindowLevel - 1`: above full-screen apps, below the
 /// screen saver.
+#[cfg(any(target_os = "macos", test))]
 pub const LEVEL_BELOW_SCREEN_SAVER: i64 = 1000 - 1;
 
 /// Panel settings for the overlay and the quick popup.
 ///
 /// The quick popup uses `becomes_key_only_if_needed = false` so a click on
 /// one of its buttons keeps it key (it is made key explicitly when shown).
+#[cfg(any(target_os = "macos", test))]
 pub const fn panel_config(kind: PanelKind) -> PanelConfig {
     let collection_behavior = BEHAVIOR_CAN_JOIN_ALL_SPACES
         | BEHAVIOR_FULL_SCREEN_AUXILIARY
@@ -266,6 +276,7 @@ pub const fn panel_config(kind: PanelKind) -> PanelConfig {
 /// Window level and Spaces behaviour for short-lived floating windows (the
 /// region picker): above full-screen apps on every Space, but still a normal
 /// key-capable window (pure; tested).
+#[cfg(any(target_os = "macos", test))]
 pub const fn floating_window_config() -> (i64, u64) {
     (
         LEVEL_POP_UP_MENU,
