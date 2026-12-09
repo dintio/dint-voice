@@ -630,3 +630,168 @@ fn ticker_drives_a_real_fake_microphone() {
     assert_eq!(done.state, RecordingState::Done);
     assert!(done.tracks[0].path.exists());
 }
+
+/// Advance `ms` in 10 ms steps, pushing audio from the microphone only.
+fn run_mic_only(rig: &Rig, s: &mut RecordingSession, ms: u64, amp: f32) {
+    for _ in 0..ms / 10 {
+        rig.clock.advance_ms(10);
+        rig.mic.push(&[amp; 10]);
+        s.tick().unwrap();
+    }
+}
+
+#[test]
+fn silent_system_source_is_filled_with_silence_not_lost() {
+    let rig = Rig::new();
+    let mut s = rig.session(true);
+    rig.arm(&mut s);
+    rig.run(&mut s, 500, 0.2);
+    // Loopback delivers nothing while the output is silent.
+    run_mic_only(&rig, &mut s, 3000, 0.2);
+    assert_eq!(s.track_status(TrackKind::System), Some(TrackStatus::Active));
+    assert!(rig.sys.is_open(), "the stream is kept open");
+    assert_eq!(rig.sys.opened().len(), 1, "no re-open");
+    let mic_now = s.track_samples(TrackKind::Microphone).unwrap() as i64;
+    let sys_now = s.track_samples(TrackKind::System).unwrap() as i64;
+    assert!((mic_now - sys_now).abs() <= 210, "system keeps up while idle: {mic_now} vs {sys_now}");
+    // Audio comes back and lands at the right time.
+    rig.run(&mut s, 500, 0.2);
+    let mic_now = s.track_samples(TrackKind::Microphone).unwrap() as i64;
+    let sys_now = s.track_samples(TrackKind::System).unwrap() as i64;
+    assert!((mic_now - sys_now).abs() <= 10, "{mic_now} vs {sys_now}");
+    assert!(events(&s, TrackEventKind::GapStart).is_empty());
+    let done = s.stop(StopReason::User).unwrap();
+    let len = |k| wav_len(&done.tracks.iter().find(|t| t.kind == k).unwrap().path) as i64;
+    assert!((len(TrackKind::System) - len(TrackKind::Microphone)).abs() <= 10);
+    assert!((len(TrackKind::System) - 4010).abs() <= 20, "matches the clock: {}", len(TrackKind::System));
+}
+
+#[test]
+fn system_source_errors_still_mark_the_track_lost() {
+    let rig = Rig::new();
+    let mut s = rig.session(true);
+    rig.arm(&mut s);
+    rig.run(&mut s, 200, 0.2);
+    rig.sys.emit(SourceEvent::StreamError { message: "device invalidated".into() });
+    run_mic_only(&rig, &mut s, 100, 0.2);
+    let gaps = events(&s, TrackEventKind::GapStart);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].track, Some(TrackKind::System));
+}
+
+#[test]
+fn idle_policy_is_per_track_and_configurable() {
+    let rig = Rig::new();
+    let sys = TrackSpec::new(TrackKind::System, "sys", Arc::new(rig.sys.clone()));
+    assert!(matches!(sys.idle, IdlePolicy::FillSilence { .. }));
+    let mic = TrackSpec::new(TrackKind::Microphone, "mic", Arc::new(rig.mic.clone()));
+    assert_eq!(mic.idle, IdlePolicy::Watchdog);
+    // A system track with the watchdog behaves like a microphone.
+    let tracks = vec![mic, sys.stall_watchdog()];
+    let mut s = RecordingSession::new(rig.config("rec1"), tracks, Arc::new(rig.clock.clone())).unwrap();
+    rig.arm(&mut s);
+    rig.run(&mut s, 200, 0.2);
+    run_mic_only(&rig, &mut s, 600, 0.2);
+    let gaps = events(&s, TrackEventKind::GapStart);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].detail["reason"], "stalled");
+    let mic = TrackSpec::new(TrackKind::Microphone, "mic", Arc::new(rig.mic.clone()))
+        .fill_silence_when_idle(Duration::from_secs(1));
+    assert_eq!(mic.idle, IdlePolicy::FillSilence { after: Duration::from_secs(1) });
+}
+
+#[test]
+fn arm_timeout_is_observable_and_drops_attached_writers() {
+    struct Flagged(std::path::PathBuf, Arc<std::sync::atomic::AtomicBool>);
+    impl TrackWriter for Flagged {
+        fn kind(&self) -> TrackKind {
+            TrackKind::Camera
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes_written(&self) -> u64 {
+            0
+        }
+        fn media_ns(&self) -> u64 {
+            0
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finalize(self: Box<Self>) -> std::io::Result<FinishedTrack> {
+            unreachable!("never finalized after an aborted arming")
+        }
+    }
+    impl Drop for Flagged {
+        fn drop(&mut self) {
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let rig = Rig::new();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut s = rig.session(false);
+    s.attach_writer(Box::new(Flagged(rig.dir.join("audio/rec1-camera.mp4.part"), dropped.clone())), "cam")
+        .unwrap();
+    s.start().unwrap();
+    assert!(!s.has_ended());
+    rig.mic.hang();
+    let mut err = None;
+    for _ in 0..60 {
+        rig.clock.advance_ms(100);
+        if let Err(e) = s.tick() {
+            err = Some(e);
+            break;
+        }
+    }
+    assert_eq!(err.unwrap().code(), "E_ARM_TIMEOUT");
+    assert_eq!(s.state(), RecordingState::Idle);
+    assert!(s.finished().is_none());
+    assert!(s.has_ended());
+    assert_eq!(s.aborted().unwrap().code, "E_ARM_TIMEOUT");
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "external writer dropped");
+    assert!(
+        s.take_notices().iter().any(|n| matches!(n, SessionNotice::Error { code: "E_ARM_TIMEOUT", .. })),
+        "abort is reported as a notice"
+    );
+    // Further ticks are harmless.
+    s.tick().unwrap();
+}
+
+#[test]
+fn cancel_and_open_failure_are_observable() {
+    let rig = Rig::new();
+    let mut s = rig.session(false);
+    s.start().unwrap();
+    s.cancel().unwrap();
+    assert!(s.has_ended());
+    assert_eq!(s.aborted().unwrap().code, "E_CANCELLED");
+
+    rig.mic.fail_next_opens(1);
+    let mut s = rig.session_with(rig.config("rec2"), false);
+    assert!(s.start().is_err());
+    assert_eq!(s.aborted().unwrap().code, "E_SOURCE");
+
+    let mut s = rig.session_with(rig.config("rec3"), false);
+    rig.arm(&mut s);
+    assert!(!s.has_ended());
+    s.stop(StopReason::User).unwrap();
+    assert!(s.has_ended() && s.aborted().is_none());
+}
+
+#[test]
+fn ticker_exits_after_aborted_arming() {
+    let rig = Rig::new();
+    let mut cfg = rig.config("rec1");
+    cfg.arm_timeout = Duration::ZERO;
+    let mut s = rig.session_with(cfg, false);
+    s.start().unwrap();
+    let shared: SharedSession = Arc::new(std::sync::Mutex::new(s));
+    let ticker = spawn_ticker(shared.clone(), Duration::from_millis(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !shared.lock().unwrap().has_ended() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(shared.lock().unwrap().has_ended());
+    drop(ticker); // joins without hanging
+}

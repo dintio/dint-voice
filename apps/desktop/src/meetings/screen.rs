@@ -35,7 +35,18 @@ pub const PERMISSION_URL: &str =
 const FFMPEG_HINT: &str =
     "ffmpeg is required for screen recording. Install it with `brew install ffmpeg` and try again.";
 
-pub(crate) struct ActiveScreen {
+/// The screen slot in [`Meetings::screen`]. `Starting` reserves it while the
+/// capture opens and the session arms, so the mutex is never held across
+/// slow work (status queries must not wait on a start).
+pub(crate) enum ScreenSlot {
+    Starting,
+    Active(Box<ScreenRecording>),
+}
+
+/// Type of [`Meetings::screen`]'s slot.
+pub(crate) type ActiveScreen = ScreenSlot;
+
+pub(crate) struct ScreenRecording {
     recording: Id<Recording>,
     session: SharedSession,
     writer: Arc<Mutex<Option<VideoTrackWriter>>>,
@@ -44,6 +55,71 @@ pub(crate) struct ActiveScreen {
     stop_status: Arc<AtomicBool>,
     encoder: String,
     job: EncodeJob,
+}
+
+/// True while a screen recording runs or is starting.
+pub(crate) fn is_busy(app: &AppHandle) -> bool {
+    app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some())
+}
+
+fn take_active(meetings: &Meetings) -> Option<ScreenRecording> {
+    let mut slot = lock(&meetings.screen);
+    match slot.take() {
+        Some(ScreenSlot::Active(a)) => Some(*a),
+        other => {
+            *slot = other;
+            None
+        }
+    }
+}
+
+/// Clears a `Starting` reservation when `start` returns early.
+struct Reservation(AppHandle);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let meetings = self.0.state::<Meetings>();
+        let mut slot = lock(&meetings.screen);
+        if matches!(*slot, Some(ScreenSlot::Starting)) {
+            *slot = None;
+        }
+    }
+}
+
+/// How a started session is doing, for the status loops (pure; tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionEnd {
+    Running,
+    /// Finished on its own (disk full, all sources lost): run the stop path.
+    Finished,
+    /// Back to Idle/Failed without finishing (arming failed): nothing to save.
+    Aborted {
+        code: &'static str,
+        message: String,
+    },
+}
+
+pub(crate) fn session_end(s: &RecordingSession) -> SessionEnd {
+    if s.finished().is_some() {
+        return SessionEnd::Finished;
+    }
+    if let Some(a) = s.aborted() {
+        return SessionEnd::Aborted { code: a.code, message: a.message.clone() };
+    }
+    match s.state() {
+        CoreState::Idle | CoreState::Failed => SessionEnd::Aborted {
+            code: "E_STATE",
+            message: format!("the recording session ended unexpectedly ({})", s.state().as_str()),
+        },
+        _ => SessionEnd::Running,
+    }
+}
+
+/// Audio offset for the mux in seconds (pure; tested): how much later the
+/// microphone timeline (`mic_t0_ns`) started than the video
+/// (`video_t0_ns`). Positive delays the audio, negative advances it.
+pub(crate) fn av_offset_s(video_t0_ns: u64, mic_t0_ns: u64) -> f64 {
+    (mic_t0_ns as i128 - video_t0_ns as i128) as f64 / 1e9
 }
 
 fn source(clock: Arc<dyn RecordingClock>) -> Result<Box<dyn VideoSource>, String> {
@@ -194,10 +270,14 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
     if camera::is_recording() {
         return Err("A camera recording is running; stop it first".into());
     }
-    let mut slot = lock(&meetings.screen);
-    if slot.is_some() {
-        return Err("A screen recording is already running".into());
-    }
+    let reservation = {
+        let mut slot = lock(&meetings.screen);
+        if slot.is_some() {
+            return Err("A screen recording is already running".into());
+        }
+        *slot = Some(ScreenSlot::Starting);
+        Reservation(app.clone())
+    };
     let state = app.state::<AppState>();
     let clock: Arc<MonotonicClock> = Arc::new(MonotonicClock::new());
     let src = source(clock.clone())?;
@@ -284,20 +364,35 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
         }
     }
     let session: SharedSession = Arc::new(Mutex::new(session));
-    let ticker = spawn_ticker(session.clone(), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+    let ticker = match spawn_ticker(session.clone(), Duration::from_millis(100)) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = stream.stop();
+            let _ = lock(&session).stop(CoreStop::Error);
+            let _ = state.store().finish_recording(
+                rec.id,
+                RecordingState::Failed,
+                Some(StopReason::Error),
+                0,
+                Some("E_TICKER"),
+            );
+            return Err(e.to_string());
+        }
+    };
     let stop_status = Arc::new(AtomicBool::new(false));
-    spawn_status(app.clone(), rec.id, session.clone(), writer.clone(), stop_status.clone());
     let encoder_name = job.encoder.clone().unwrap_or_else(|| codec.as_str().to_owned());
-    *slot = Some(ActiveScreen {
+    *lock(&meetings.screen) = Some(ScreenSlot::Active(Box::new(ScreenRecording {
         recording: rec.id,
-        session,
-        writer,
+        session: session.clone(),
+        writer: writer.clone(),
         stream: Some(stream),
         ticker: Some(ticker),
-        stop_status,
+        stop_status: stop_status.clone(),
         encoder: encoder_name,
         job,
-    });
+    })));
+    drop(reservation);
+    spawn_status(app.clone(), rec.id, session, writer, stop_status);
     tracing::info!(recording = %rec.id, "screen recording started");
     Ok(rid)
 }
@@ -355,16 +450,59 @@ fn spawn_status(
                     }
                     started = true;
                 }
-                (status_of(id, &s, &writer), s.finished().is_some())
+                (status_of(id, &s, &writer), session_end(&s))
             };
-            let _ = app.emit(STATUS_EVENT, &dto);
-            if ended {
-                let _ = stop_screen(&app, CoreStop::Error);
-                break;
+            match ended {
+                SessionEnd::Running => {
+                    let _ = app.emit(STATUS_EVENT, &dto);
+                }
+                SessionEnd::Finished => {
+                    let _ = app.emit(STATUS_EVENT, &dto);
+                    let _ = stop_screen(&app, CoreStop::Error);
+                    break;
+                }
+                SessionEnd::Aborted { code, message } => {
+                    abort_screen(&app, id, code, &message);
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
     });
+}
+
+/// The session went back to Idle/Failed without finishing (arming failed):
+/// stop the capture, release the slot, mark the recording failed and tell the
+/// UI. Only acts while `id` is still the active recording.
+fn abort_screen(app: &AppHandle, id: Id<Recording>, code: &str, message: &str) {
+    let meetings = app.state::<Meetings>();
+    let active = {
+        let mut slot = lock(&meetings.screen);
+        match slot.take() {
+            Some(ScreenSlot::Active(a)) if a.recording == id => *a,
+            other => {
+                *slot = other;
+                return;
+            }
+        }
+    };
+    let mut active = active;
+    active.stop_status.store(true, Ordering::SeqCst);
+    if let Some(s) = active.stream.take() {
+        let _ = s.stop();
+    }
+    drop(active.ticker.take());
+    // Drops the encoder (ffmpeg) if the session did not already.
+    drop(lock(&active.writer).take());
+    tracing::warn!(recording = %id, code, "screen recording aborted: {message}");
+    let state = app.state::<AppState>();
+    let _ =
+        state.store().finish_recording(id, RecordingState::Failed, Some(StopReason::Error), 0, Some(code));
+    let _ = app.emit(
+        STATUS_EVENT,
+        ScreenStatusDto { state: "idle".into(), error: Some(message.to_owned()), ..Default::default() },
+    );
+    let _ = app.emit("screen-finished", serde_json::json!({ "id": id.to_string(), "error": message }));
 }
 
 #[tauri::command]
@@ -375,7 +513,7 @@ pub async fn screen_stop(app: AppHandle) -> CmdResult<()> {
 /// Stop a running screen or camera recording (shutdown); no-op when idle.
 pub fn stop_if_recording(app: &AppHandle) {
     camera::stop_if_recording(app);
-    if app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some())
+    if app.try_state::<Meetings>().is_some_and(|m| matches!(*lock(&m.screen), Some(ScreenSlot::Active(_))))
         && let Err(e) = stop_screen(app, CoreStop::User)
     {
         tracing::warn!("stopping screen recording at shutdown: {e}");
@@ -384,7 +522,7 @@ pub fn stop_if_recording(app: &AppHandle) {
 
 fn stop_screen(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     let meetings = app.state::<Meetings>();
-    let Some(mut active) = lock(&meetings.screen).take() else {
+    let Some(mut active) = take_active(&meetings) else {
         return Err("No screen recording is running".into());
     };
     active.stop_status.store(true, Ordering::SeqCst);
@@ -433,8 +571,10 @@ fn stop_screen(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     let (app2, rid, job, encoder) =
         (app.clone(), active.recording, active.job.clone(), active.encoder.clone());
     std::thread::spawn(move || {
+        // The video timeline starts at the session t0 (the pacer is started
+        // with it), so microphone and screen share t0: no offset.
         if let Some(mic) = mic
-            && let Err(e) = mux(&screen.path, &mic)
+            && let Err(e) = mux(&screen.path, &mic, 0.0)
         {
             tracing::warn!("muxing microphone into video failed: {e}");
         }
@@ -465,14 +605,20 @@ fn stop_screen(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     Ok(())
 }
 
+/// Offsets below this are treated as zero (no `-itsoffset`).
+const MIN_AV_OFFSET_S: f64 = 0.001;
+
 /// ffmpeg arguments to add the microphone WAV as AAC audio (video copied).
-pub fn mux_args(video: &Path, audio: &Path, out: &Path) -> Vec<OsString> {
-    vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-y".into(),
-        "-i".into(),
-        dint_exec::path_arg(video),
+/// `audio_offset_s` shifts the audio input (`-itsoffset`): positive when the
+/// microphone started after the video, negative when it started before.
+pub fn mux_args(video: &Path, audio: &Path, out: &Path, audio_offset_s: f64) -> Vec<OsString> {
+    let mut a: Vec<OsString> =
+        vec!["-hide_banner".into(), "-nostdin".into(), "-y".into(), "-i".into(), dint_exec::path_arg(video)];
+    if audio_offset_s.is_finite() && audio_offset_s.abs() >= MIN_AV_OFFSET_S {
+        a.push("-itsoffset".into());
+        a.push(format!("{audio_offset_s:.3}").into());
+    }
+    a.extend([
         "-i".into(),
         dint_exec::path_arg(audio),
         "-map".into(),
@@ -488,17 +634,22 @@ pub fn mux_args(video: &Path, audio: &Path, out: &Path) -> Vec<OsString> {
         "-movflags".into(),
         "+faststart".into(),
         dint_exec::path_arg(out),
-    ]
+    ]);
+    a
 }
 
-fn mux(video: &Path, audio: &Path) -> Result<(), String> {
+pub(crate) fn mux(video: &Path, audio: &Path, audio_offset_s: f64) -> Result<(), String> {
     let reg = dint_exec::ToolRegistry::new();
     let tool = dint_exec::approve_from_path("ffmpeg", "ffmpeg", None).map_err(|_| FFMPEG_HINT.to_owned())?;
     let id = tool.id.clone();
     reg.register(tool).map_err(|e| e.to_string())?;
     let tmp = video.with_extension("mux.mp4");
-    let r =
-        super::transcribe::run_ffmpeg(&reg, &id, &mux_args(video, audio, &tmp), Duration::from_secs(3600));
+    let r = super::transcribe::run_ffmpeg(
+        &reg,
+        &id,
+        &mux_args(video, audio, &tmp, audio_offset_s),
+        Duration::from_secs(3600),
+    );
     match r {
         Ok(()) => std::fs::rename(&tmp, video).map_err(|e| e.to_string()),
         Err(e) => {
@@ -511,20 +662,27 @@ fn mux(video: &Path, audio: &Path) -> Result<(), String> {
 #[tauri::command]
 pub async fn screen_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
     let meetings = app.state::<Meetings>();
-    let slot = lock(&meetings.screen);
-    let a = slot.as_ref().ok_or_else(|| CmdError::from("No screen recording is running"))?;
-    let mut s = lock(&a.session);
+    let session = match lock(&meetings.screen).as_ref() {
+        Some(ScreenSlot::Active(a)) => a.session.clone(),
+        _ => return Err(CmdError::from("No screen recording is running")),
+    };
+    let mut s = lock(&session);
     let r = if paused { s.pause() } else { s.resume() };
     r.map_err(CmdError::from)
 }
 
+/// Async so it never runs on the main thread; the slot lock is released
+/// before the session lock is taken.
 #[tauri::command]
-pub fn screen_status(meetings: State<'_, Meetings>) -> ScreenStatusDto {
-    let slot = lock(&meetings.screen);
-    match slot.as_ref() {
-        Some(a) => status_of(a.recording, &lock(&a.session), &a.writer),
-        None => ScreenStatusDto { state: "idle".into(), ..Default::default() },
-    }
+pub async fn screen_status(meetings: State<'_, Meetings>) -> CmdResult<ScreenStatusDto> {
+    let (id, session, writer) = match lock(&meetings.screen).as_ref() {
+        Some(ScreenSlot::Active(a)) => (a.recording, a.session.clone(), a.writer.clone()),
+        Some(ScreenSlot::Starting) => {
+            return Ok(ScreenStatusDto { state: "arming".into(), ..Default::default() });
+        }
+        None => return Ok(ScreenStatusDto { state: "idle".into(), ..Default::default() }),
+    };
+    Ok(status_of(id, &lock(&session), &writer))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -616,7 +774,7 @@ pub async fn transcribe_recording(app: AppHandle, id: String) -> CmdResult<Strin
 #[tauri::command]
 pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()> {
     let meetings = app.state::<Meetings>();
-    if lock(&meetings.screen).as_ref().is_some_and(|a| a.recording.to_string() == id)
+    if matches!(lock(&meetings.screen).as_ref(), Some(ScreenSlot::Active(a)) if a.recording.to_string() == id)
         || camera::active_id().is_some_and(|a| a == id)
     {
         return Err("Stop the recording before deleting it".into());
@@ -644,12 +802,21 @@ pub const REGION_WINDOW: &str = "region";
 type PickAnswer = Option<(RegionArg, (f64, f64))>;
 
 struct PendingPick {
+    /// Generation of this pick (see [`PICK_GENERATION`]).
+    id: u64,
     done: tauri::async_runtime::Sender<PickAnswer>,
     /// Where the window was asked to open (fallback when its real position is unknown).
     origin: (f64, f64),
 }
 
 static PENDING_PICK: Mutex<Option<PendingPick>> = Mutex::new(None);
+
+/// Bumped for every `pick_region`, so the `Destroyed` event of an older
+/// picker window never cancels a newer pick.
+static PICK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Generation of the picker window currently open (set when it is built).
+static PICK_WINDOW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A region chosen in the picker: display points (for `screen_start`) and
 /// the matching pixels.
@@ -687,10 +854,20 @@ pub fn picked_region(
     })
 }
 
-fn finish_pick(answer: PickAnswer) {
-    if let Some(p) = lock(&PENDING_PICK).take() {
-        let _ = p.done.try_send(answer);
+/// Resolve the pending pick; with `only = Some(id)` only if it is that
+/// generation (pure apart from the global; tested).
+fn finish_pick_if(only: Option<u64>, answer: PickAnswer) -> bool {
+    let mut slot = lock(&PENDING_PICK);
+    if slot.as_ref().is_none_or(|p| only.is_some_and(|id| id != p.id)) {
+        return false;
     }
+    let p = slot.take().expect("checked above");
+    let _ = p.done.try_send(answer);
+    true
+}
+
+fn finish_pick(answer: PickAnswer) {
+    finish_pick_if(None, answer);
 }
 
 /// Open the region picker over `display_id` (a `display:<n>` target id) and
@@ -712,7 +889,8 @@ pub async fn pick_region(app: AppHandle, display_id: String) -> Result<Option<Pi
     }
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     let origin = (display.origin_x, display.origin_y);
-    *lock(&PENDING_PICK) = Some(PendingPick { done: tx, origin });
+    let generation = PICK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    *lock(&PENDING_PICK) = Some(PendingPick { id: generation, done: tx, origin });
     // Query before the hash: the UI routes on the first hash segment.
     let url = format!("index.html?display={}#/region", urlencode(&display_id));
     let built = tauri::WebviewWindowBuilder::new(&app, REGION_WINDOW, tauri::WebviewUrl::App(url.into()))
@@ -734,15 +912,17 @@ pub async fn pick_region(app: AppHandle, display_id: String) -> Result<Option<Pi
     let window = match built {
         Ok(w) => w,
         Err(e) => {
-            finish_pick(None);
+            finish_pick_if(Some(generation), None);
             return Err(format!("opening the region picker: {e}"));
         }
     };
-    window.on_window_event(|e| {
+    PICK_WINDOW_GENERATION.store(generation, Ordering::SeqCst);
+    window.on_window_event(move |e| {
         if matches!(e, tauri::WindowEvent::Destroyed) {
-            finish_pick(None);
+            finish_pick_if(Some(generation), None);
         }
     });
+    crate::windows::make_overlay_panel(&window);
     let _ = window.set_focus();
     match rx.recv().await.flatten() {
         Some((rect, window_origin)) => picked_region(&rect, window_origin, &display).map(Some),
@@ -760,7 +940,8 @@ pub fn region_done(app: &AppHandle, rect: Option<RegionArg>) {
         Some(pos.to_logical::<f64>(w.scale_factor().ok()?))
     });
     let origin = actual.map(|p| (p.x, p.y)).or(requested).unwrap_or((0.0, 0.0));
-    finish_pick(rect.map(|r| (r, origin)));
+    // Only the pick whose window is open now (a stale window cannot answer a newer pick).
+    finish_pick_if(Some(PICK_WINDOW_GENERATION.load(Ordering::SeqCst)), rect.map(|r| (r, origin)));
     if let Some(w) = window {
         let _ = w.destroy();
     }
@@ -775,8 +956,27 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
-/// Row for a video track repaired during crash recovery.
+/// Microphone WAV recorded next to a camera video (`<id>-camera.mp4` →
+/// `<id>-microphone.wav`; pure; tested).
+fn camera_mic_path(video: &Path) -> Option<PathBuf> {
+    let name = video.file_name()?.to_str()?;
+    let id = name.strip_suffix("-camera.mp4")?;
+    Some(video.with_file_name(format!("{id}-{}.wav", CoreTrack::Microphone.as_str())))
+}
+
+/// Row for a video track repaired during crash recovery. A recovered camera
+/// video gets its microphone muxed in (the WAV is deleted afterwards, like
+/// after a normal stop).
 pub(crate) fn attach_recovered_video(store: &Store, rid: Id<Recording>, path: &Path, video_root: &Path) {
+    if let Some(mic) = camera_mic_path(path).filter(|m| m.is_file()) {
+        match mux(path, &mic, 0.0) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&mic);
+                tracing::info!(recording = %rid, "muxed microphone into recovered camera video");
+            }
+            Err(e) => tracing::warn!("muxing microphone into recovered camera video failed: {e}"),
+        }
+    }
     if store.video_files(rid).is_ok_and(|v| !v.is_empty()) {
         return;
     }
@@ -826,13 +1026,91 @@ mod tests {
 
     #[test]
     fn mux_copies_video_and_encodes_aac() {
-        let args = mux_args(Path::new("/v/a-screen.mp4"), Path::new("-mic.wav"), Path::new("/v/out.mp4"));
+        let args =
+            mux_args(Path::new("/v/a-screen.mp4"), Path::new("-mic.wav"), Path::new("/v/out.mp4"), 0.0);
         let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         let pos = |x: &str| s.iter().position(|a| a == x).unwrap();
         assert_eq!(s[pos("-c:v") + 1], "copy");
         assert_eq!(s[pos("-c:a") + 1], "aac");
         assert!(s.contains(&"./-mic.wav".to_owned()), "leading dash is neutralised: {s:?}");
         assert_eq!(s.last().unwrap(), "/v/out.mp4");
+        assert!(!s.contains(&"-itsoffset".to_owned()), "no offset when in sync");
+    }
+
+    fn offset_arg(offset: f64) -> Option<(String, usize, usize)> {
+        let args = mux_args(Path::new("/v/a.mp4"), Path::new("/v/m.wav"), Path::new("/v/o.mp4"), offset);
+        let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = s.iter().position(|a| a == "-itsoffset")?;
+        let audio_input = s.iter().position(|a| a == "/v/m.wav").unwrap();
+        Some((s[i + 1].clone(), i, audio_input))
+    }
+
+    #[test]
+    fn mux_offsets_the_audio_input() {
+        // Mic started 350 ms after the video: delay the audio.
+        let d = av_offset_s(1_000_000_000, 1_350_000_000);
+        assert!((d - 0.35).abs() < 1e-9);
+        let (v, i, audio) = offset_arg(d).unwrap();
+        assert_eq!(v, "0.350");
+        assert_eq!(i + 3, audio, "-itsoffset applies to the audio input (-itsoffset v -i audio)");
+        // Mic started 120 ms before the video: advance the audio.
+        let d = av_offset_s(2_120_000_000, 2_000_000_000);
+        assert!((d + 0.12).abs() < 1e-9);
+        assert_eq!(offset_arg(d).unwrap().0, "-0.120");
+        assert!(offset_arg(0.0004).is_none());
+        assert!(offset_arg(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn session_end_detects_aborted_arming() {
+        use dint_capture::testing::ScriptedSource;
+        use dint_capture::{SessionConfig, TrackSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let clock = dint_core::FakeClock::new(1_000_000_000);
+        let mic = ScriptedSource::new(dint_core::Track::Microphone, &[("builtin", true)]);
+        let mut cfg = SessionConfig::new("r1", dir.path().join("a"), dir.path().join("lock"));
+        cfg.sample_rate = 1000;
+        let tracks = vec![TrackSpec::new(CoreTrack::Microphone, "mic", Arc::new(mic.clone()))];
+        let mut s = RecordingSession::new(cfg, tracks, Arc::new(clock.clone())).unwrap();
+        assert!(matches!(session_end(&s), SessionEnd::Aborted { code: "E_STATE", .. }), "idle = ended");
+        s.start().unwrap();
+        assert_eq!(session_end(&s), SessionEnd::Running);
+        mic.hang();
+        clock.advance_ms(10_000);
+        assert!(s.tick().is_err());
+        match session_end(&s) {
+            SessionEnd::Aborted { code, .. } => assert_eq!(code, "E_ARM_TIMEOUT"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_picker_cannot_cancel_a_newer_pick() {
+        let (tx_old, mut rx_old) = tauri::async_runtime::channel(1);
+        *lock(&PENDING_PICK) = Some(PendingPick { id: 1, done: tx_old, origin: (0.0, 0.0) });
+        // Re-pick: the old pick is cancelled, the new one installed.
+        finish_pick(None);
+        assert!(matches!(rx_old.try_recv(), Ok(None)));
+        let (tx, mut rx) = tauri::async_runtime::channel(1);
+        *lock(&PENDING_PICK) = Some(PendingPick { id: 2, done: tx, origin: (0.0, 0.0) });
+        // The old window's Destroyed arrives late: ignored.
+        assert!(!finish_pick_if(Some(1), None));
+        assert!(rx.try_recv().is_err());
+        // The current window answers.
+        let rect = RegionArg { x: 1.0, y: 2.0, width: 30.0, height: 40.0 };
+        assert!(finish_pick_if(Some(2), Some((rect, (5.0, 6.0)))));
+        let (r, o) = rx.try_recv().unwrap().unwrap();
+        assert_eq!((r.x, r.width, o), (1.0, 30.0, (5.0, 6.0)));
+        assert!(lock(&PENDING_PICK).is_none());
+    }
+
+    #[test]
+    fn recovered_camera_mic_name() {
+        assert_eq!(
+            camera_mic_path(Path::new("/v/2026/12/abc-camera.mp4")),
+            Some(PathBuf::from("/v/2026/12/abc-microphone.wav"))
+        );
+        assert_eq!(camera_mic_path(Path::new("/v/abc-screen.mp4")), None);
     }
 
     #[test]

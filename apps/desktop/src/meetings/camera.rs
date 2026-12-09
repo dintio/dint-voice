@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dint_capture::{RecordingSession, SharedSession, Ticker, spawn_ticker};
-use dint_core::{Id, MonotonicClock, StopReason as CoreStop, TrackKind as CoreTrack};
+use dint_core::{Id, MonotonicClock, RecordingClock as _, StopReason as CoreStop, TrackKind as CoreTrack};
 use dint_store::{Recording, RecordingKind, RecordingState, StopReason, VideoContainer, VideoFile};
 use dint_video::camera::{self, CameraBackend, CameraCapture, CameraDevice, CameraMonitor};
 use dint_video::{CameraRecorder, CameraTrackWriter, Codec, Encoder as _, FfmpegEncoder};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
-use super::super::{DEVICE_ID, Meetings, lock, meter, relative_to, setting, video_dir, year_month};
+use super::super::{DEVICE_ID, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::state::AppState;
 
 /// Event with a [`CameraStatusDto`] (about 5×/s while recording).
@@ -36,19 +36,56 @@ struct ActiveCamera {
     ticker: Option<Ticker>,
     stop_status: Arc<AtomicBool>,
     capture: CameraCapture,
+    /// Recording clock when ffmpeg had written its first bytes (video t0).
+    video_t0_ns: u64,
+}
+
+/// The camera slot. `Starting` reserves it while ffmpeg spawns and the
+/// session arms, without holding the mutex across that slow work, so status
+/// queries never wait on a start.
+enum Slot {
+    Starting,
+    Active(Box<ActiveCamera>),
 }
 
 /// The running camera recording (one per app).
-static ACTIVE: Mutex<Option<ActiveCamera>> = Mutex::new(None);
+static ACTIVE: Mutex<Option<Slot>> = Mutex::new(None);
 
-/// True while a camera recording runs.
+/// Clears a `Starting` reservation when `start` returns early.
+struct Reservation;
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut slot = lock(&ACTIVE);
+        if matches!(*slot, Some(Slot::Starting)) {
+            *slot = None;
+        }
+    }
+}
+
+/// Take the running recording out of the slot (leaves a `Starting` marker alone).
+fn take_active() -> Option<ActiveCamera> {
+    let mut slot = lock(&ACTIVE);
+    match slot.take() {
+        Some(Slot::Active(a)) => Some(*a),
+        other => {
+            *slot = other;
+            None
+        }
+    }
+}
+
+/// True while a camera recording runs or is starting.
 pub fn is_recording() -> bool {
     lock(&ACTIVE).is_some()
 }
 
 /// Recording id of the running camera recording, if any.
 pub fn active_id() -> Option<String> {
-    lock(&ACTIVE).as_ref().map(|a| a.recording.to_string())
+    match lock(&ACTIVE).as_ref() {
+        Some(Slot::Active(a)) => Some(a.recording.to_string()),
+        _ => None,
+    }
 }
 
 fn ffmpeg() -> Result<PathBuf, String> {
@@ -86,13 +123,17 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
     if super::super::is_recording(app) {
         return Err("A meeting is recording; stop it first".into());
     }
-    if app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some()) {
+    if super::is_busy(app) {
         return Err("A screen recording is running; stop it first".into());
     }
-    let mut slot = lock(&ACTIVE);
-    if slot.is_some() {
-        return Err("A camera recording is already running".into());
-    }
+    let reservation = {
+        let mut slot = lock(&ACTIVE);
+        if slot.is_some() {
+            return Err("A camera recording is already running".into());
+        }
+        *slot = Some(Slot::Starting);
+        Reservation
+    };
     let state = app.state::<AppState>();
     let program = ffmpeg()?;
     let (w, h) = size.and_then(camera::parse_size).unwrap_or((1280, 720));
@@ -138,6 +179,7 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
         let _ = std::fs::remove_file(&part);
         return Err(video_err(e));
     }
+    let video_t0_ns = clock.now_ns();
     let monitor = recorder.monitor();
     session
         .attach_writer(
@@ -156,17 +198,32 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
         return Err(format!("saving recording: {e}"));
     }
     let session: SharedSession = Arc::new(Mutex::new(session));
-    let ticker = spawn_ticker(session.clone(), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+    let ticker = match spawn_ticker(session.clone(), Duration::from_millis(100)) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = lock(&session).stop(CoreStop::Error);
+            let _ = state.store().finish_recording(
+                rec.id,
+                RecordingState::Failed,
+                Some(StopReason::Error),
+                0,
+                Some("E_TICKER"),
+            );
+            return Err(e.to_string());
+        }
+    };
     let stop_status = Arc::new(AtomicBool::new(false));
-    spawn_status(app.clone(), rec.id, session.clone(), monitor.clone(), stop_status.clone());
-    *slot = Some(ActiveCamera {
+    *lock(&ACTIVE) = Some(Slot::Active(Box::new(ActiveCamera {
         recording: rec.id,
-        session,
-        monitor,
+        session: session.clone(),
+        monitor: monitor.clone(),
         ticker: Some(ticker),
-        stop_status,
+        stop_status: stop_status.clone(),
         capture,
-    });
+        video_t0_ns,
+    })));
+    drop(reservation);
+    spawn_status(app.clone(), rec.id, session, monitor, stop_status);
     tracing::info!(recording = %rec.id, device, "camera recording started");
     Ok(rid)
 }
@@ -198,10 +255,13 @@ fn status_of(id: Id<Recording>, session: &RecordingSession, monitor: &CameraMoni
 
 /// Current status (`idle` when nothing runs).
 pub fn status() -> CameraStatusDto {
-    match lock(&ACTIVE).as_ref() {
-        Some(a) => status_of(a.recording, &lock(&a.session), &a.monitor),
-        None => CameraStatusDto { state: "idle".into(), ..Default::default() },
-    }
+    let (id, session, monitor) = match lock(&ACTIVE).as_ref() {
+        Some(Slot::Active(a)) => (a.recording, a.session.clone(), a.monitor.clone()),
+        Some(Slot::Starting) => return CameraStatusDto { state: "arming".into(), ..Default::default() },
+        None => return CameraStatusDto { state: "idle".into(), ..Default::default() },
+    };
+    // The slot lock is released before taking the session lock.
+    status_of(id, &lock(&session), &monitor)
 }
 
 fn spawn_status(
@@ -213,14 +273,18 @@ fn spawn_status(
 ) {
     let _ = std::thread::Builder::new().name("dint-camera-status".into()).spawn(move || {
         while !stop.load(Ordering::SeqCst) {
-            let (dto, ended) = {
+            let (dto, end) = {
                 let mut s = lock(&session);
                 let _ = s.take_notices();
-                (status_of(id, &s, &monitor), s.finished().is_some())
+                (status_of(id, &s, &monitor), super::session_end(&s))
             };
+            if let super::SessionEnd::Aborted { code, message } = end {
+                abort_camera(&app, id, code, &message);
+                break;
+            }
             let died = dto.error.is_some();
             let _ = app.emit(STATUS_EVENT, &dto);
-            if ended || died {
+            if matches!(end, super::SessionEnd::Finished) || died {
                 if let Some(e) = &dto.error {
                     tracing::warn!("{e}");
                 }
@@ -232,6 +296,39 @@ fn spawn_status(
     });
 }
 
+/// The mic session went back to Idle/Failed without finishing (arming
+/// failed): stop ffmpeg, release the slot, mark the recording failed and tell
+/// the UI. Only acts while `id` is still the active recording.
+fn abort_camera(app: &AppHandle, id: Id<Recording>, code: &str, message: &str) {
+    let active = {
+        let mut slot = lock(&ACTIVE);
+        match slot.take() {
+            Some(Slot::Active(a)) if a.recording == id => *a,
+            other => {
+                *slot = other;
+                return;
+            }
+        }
+    };
+    let mut active = active;
+    active.stop_status.store(true, Ordering::SeqCst);
+    drop(active.ticker.take());
+    // The session dropped its writers already; make sure ffmpeg is gone and
+    // nothing is left of the unfinished file.
+    active.monitor.kill();
+    let part = active.capture.output.clone();
+    let _ = std::fs::remove_file(&part);
+    tracing::warn!(recording = %id, code, "camera recording aborted: {message}");
+    let state = app.state::<AppState>();
+    let _ =
+        state.store().finish_recording(id, RecordingState::Failed, Some(StopReason::Error), 0, Some(code));
+    let _ = app.emit(
+        STATUS_EVENT,
+        CameraStatusDto { state: "idle".into(), error: Some(message.to_owned()), ..Default::default() },
+    );
+    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": id.to_string(), "error": message }));
+}
+
 /// Stop the camera recording; the file is muxed and saved in the background.
 pub fn stop(app: &AppHandle) -> Result<(), String> {
     stop_camera(app, CoreStop::User)
@@ -239,7 +336,7 @@ pub fn stop(app: &AppHandle) -> Result<(), String> {
 
 /// Stop a running camera recording at shutdown; no-op when idle.
 pub fn stop_if_recording(app: &AppHandle) {
-    if is_recording()
+    if active_id().is_some()
         && let Err(e) = stop_camera(app, CoreStop::User)
     {
         tracing::warn!("stopping camera recording at shutdown: {e}");
@@ -247,17 +344,20 @@ pub fn stop_if_recording(app: &AppHandle) {
 }
 
 fn stop_camera(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
-    let Some(mut active) = lock(&ACTIVE).take() else {
+    let Some(mut active) = take_active() else {
         return Err("No camera recording is running".into());
     };
     active.stop_status.store(true, Ordering::SeqCst);
-    let finished = {
+    let (finished, mic_t0_ns) = {
         let mut s = lock(&active.session);
-        match s.finished().cloned() {
+        let t0 = s.manifest().t0_clock_ns;
+        let f = match s.finished().cloned() {
             Some(f) => Ok(f),
             None => s.stop(reason),
-        }
+        };
+        (f, t0)
     };
+    let audio_offset_s = mic_t0_ns.map_or(0.0, |t0| super::av_offset_s(active.video_t0_ns, t0));
     drop(active.ticker.take());
     let _ = app.emit(STATUS_EVENT, CameraStatusDto { state: "processing".into(), ..Default::default() });
     let state = app.state::<AppState>();
@@ -297,10 +397,14 @@ fn stop_camera(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     let root = state.dirs.root().to_path_buf();
     let (app2, rid, capture) = (app.clone(), active.recording, active.capture.clone());
     std::thread::spawn(move || {
-        if let Some(mic) = mic
-            && let Err(e) = super::mux(&video.path, &mic)
-        {
-            tracing::warn!("muxing microphone into camera video failed: {e}");
+        if let Some(mic) = mic {
+            match super::mux(&video.path, &mic, audio_offset_s) {
+                // The audio now lives in the MP4; the WAV has no DB row.
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&mic);
+                }
+                Err(e) => tracing::warn!("muxing microphone into camera video failed: {e}"),
+            }
         }
         let state = app2.state::<AppState>();
         let bytes = std::fs::metadata(&video.path).map(|m| m.len()).unwrap_or(video.bytes);

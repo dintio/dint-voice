@@ -242,11 +242,21 @@ impl Registry {
 
     /// Remove a plugin and everything it registered.
     pub fn unload(&mut self, plugin_id: &str) -> bool {
-        let Some(pos) = self.plugins.iter().position(|(_, i)| i.manifest.id == plugin_id) else {
-            return false;
-        };
+        match self.take(plugin_id) {
+            Some(plugin) => {
+                plugin.shutdown();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove a plugin and everything it registered *without* shutting it
+    /// down; the caller calls [`Plugin::shutdown`] (e.g. after releasing a
+    /// lock around the registry, since shutdown may block).
+    pub fn take(&mut self, plugin_id: &str) -> Option<Arc<dyn Plugin>> {
+        let pos = self.plugins.iter().position(|(_, i)| i.manifest.id == plugin_id)?;
         let (plugin, _) = self.plugins.remove(pos);
-        plugin.shutdown();
         let keep = |p: &String| p != plugin_id;
         self.engines.retain(|e| keep(&e.plugin));
         self.sources.retain(|e| keep(&e.plugin));
@@ -259,7 +269,7 @@ impl Registry {
         self.exporters.retain(|e| keep(&e.plugin));
         self.subscribers.retain(|e| keep(&e.plugin));
         self.disabled.remove(plugin_id);
-        true
+        Some(plugin)
     }
 
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) {
@@ -492,7 +502,10 @@ mod tests {
         reg.set_enabled("t.upper", false);
         assert_eq!(reg.run_pipeline("hoi", &TextContext::default(), None).text, "hoi!");
         reg.set_enabled("t.upper", true);
-        assert!(reg.unload("t.upper"));
+        let taken = reg.take("t.upper").expect("loaded");
+        assert_eq!(taken.manifest().id, "t.upper");
+        assert!(reg.take("t.upper").is_none());
+        assert!(!reg.unload("t.upper"));
         assert_eq!(reg.run_pipeline("hoi", &TextContext::default(), None).text, "hoi!");
     }
 

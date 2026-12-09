@@ -251,8 +251,8 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     if active.is_some() {
         return Err("A meeting is already recording".into());
     }
-    if lock(&meetings.screen).is_some() {
-        return Err("A screen recording is running; stop it first".into());
+    if lock(&meetings.screen).is_some() || screen::camera::is_recording() {
+        return Err(OTHER_RECORDING.into());
     }
     let state = app.state::<AppState>();
     let now = dint_core::now();
@@ -302,7 +302,7 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     let specs = track_specs(mic_track(device.clone()), system_source, system_enabled);
     let mut session =
         RecordingSession::new(cfg, specs, Arc::new(MonotonicClock::new())).map_err(|e| e.to_string())?;
-    session.start().map_err(|e| format!("{} ({})", e, e.code()))?;
+    session.start().map_err(|e| start_error(&e))?;
     let system_ok = system_recording(session.track_status(CoreTrack::System));
     let mut tracks = vec![(CoreTrack::Microphone, Id::new())];
     if system_ok {
@@ -348,7 +348,19 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
         }
     }
     let session: SharedSession = Arc::new(Mutex::new(session));
-    let ticker = spawn_ticker(session.clone(), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+    let ticker = match spawn_ticker(session.clone(), Duration::from_millis(100)) {
+        Ok(t) => t,
+        Err(e) => {
+            // Still arming: cancel closes the sources, deletes the `.part`
+            // files and the manifest and releases the lock.
+            if let Err(c) = lock(&session).cancel() {
+                tracing::warn!("cancel after ticker failure: {c}");
+            }
+            let msg = format!("cannot start the recording ticker: {e}");
+            record_failure(&state, meeting.id, rec.id, &tracks, "E_TICKER", &msg);
+            return Err(msg);
+        }
+    };
     let live_worker = if live_enabled {
         let tracks: Vec<_> =
             live_tracks.into_iter().filter(|t| t.track == Track::Microphone || system_ok).collect();
@@ -409,12 +421,115 @@ fn start_live(
         .ok()
 }
 
+/// Shown when a camera or screen recording blocks a meeting.
+const OTHER_RECORDING: &str = "Another recording (camera or screen) is running; stop it first";
+
+/// User-facing message for a failed `session.start()` (pure; tested).
+fn start_error(e: &dint_capture::CaptureError) -> String {
+    match e {
+        dint_capture::CaptureError::AlreadyRecording { .. } => OTHER_RECORDING.into(),
+        _ => format!("{} ({})", e, e.code()),
+    }
+}
+
+/// Mark a meeting whose session never recorded (or could not be finished)
+/// as failed: recording row released (Failed + error code), tracks failed.
+fn record_failure(
+    state: &AppState,
+    meeting: Id<Meeting>,
+    recording: Id<Recording>,
+    tracks: &[(CoreTrack, Id<RecordingTrack>)],
+    code: &str,
+    message: &str,
+) {
+    tracing::warn!(meeting = %meeting, code, "meeting recording failed: {message}");
+    let s = state.store();
+    if let Err(e) =
+        s.finish_recording(recording, RecordingState::Failed, Some(StopReason::Error), 0, Some(code))
+    {
+        tracing::warn!("finish_recording: {e}");
+    }
+    for (_, row) in tracks {
+        let _ = s.set_track_status(*row, TrackStatus::Failed);
+    }
+    let _ = s.set_meeting_status(meeting, MeetingStatus::Failed, Some(dint_core::now()));
+}
+
+/// The session aborted while arming (e.g. the microphone delivered nothing):
+/// release the slot, mark the meeting failed and tell the UI. Only acts if
+/// `meeting` is still the active one.
+fn abort_active(app: &AppHandle, meeting: Id<Meeting>, code: &str, message: &str) {
+    let meetings = app.state::<Meetings>();
+    let mut active = {
+        let mut slot = lock(&meetings.active);
+        if slot.as_ref().is_none_or(|a| a.meeting != meeting) {
+            return;
+        }
+        let Some(a) = slot.take() else { return };
+        a
+    };
+    active.stop_status.store(true, Ordering::SeqCst);
+    if let Some(w) = active.live.take() {
+        w.signal_stop();
+    }
+    drop(active.ticker.take());
+    let state = app.state::<AppState>();
+    record_failure(&state, meeting, active.recording, &active.tracks, code, message);
+    let _ = app
+        .emit(STATUS_EVENT, MeetingStatusDto { state: "idle".into(), mic_only: true, ..Default::default() });
+    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": meeting.to_string(), "error": message }));
+    crate::ops::notify(
+        app,
+        Notification::new(NotificationKind::Error { code: code.into() }, "Meeting recording failed", message),
+    );
+}
+
+/// What the status loop does after a poll (pure; tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusEnd {
+    Running,
+    /// Finished on its own (disk full, all sources lost): run the stop path.
+    Finished(CoreStop),
+    /// Went back to Idle without recording (arming failed).
+    Aborted {
+        code: &'static str,
+        message: String,
+    },
+}
+
+fn status_end(s: &RecordingSession) -> StatusEnd {
+    if let Some(f) = s.finished() {
+        return StatusEnd::Finished(f.stop_reason);
+    }
+    if let Some(a) = s.aborted() {
+        return StatusEnd::Aborted { code: a.code, message: a.message.clone() };
+    }
+    // Defensive: a started session must never sit in Idle/Failed silently.
+    match s.state() {
+        CoreState::Idle | CoreState::Failed => StatusEnd::Aborted {
+            code: "E_STATE",
+            message: format!("the recording session ended unexpectedly ({})", s.state().as_str()),
+        },
+        _ => StatusEnd::Running,
+    }
+}
+
 pub fn stop_meeting(app: &AppHandle) -> Result<(), String> {
     stop_inner(app, CoreStop::User)
 }
 
 fn stop_inner(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     let meetings = app.state::<Meetings>();
+    let aborted = {
+        let slot = lock(&meetings.active);
+        let Some(a) = slot.as_ref() else { return Err("No meeting is recording".into()) };
+        let s = lock(&a.session);
+        s.aborted().map(|x| (a.meeting, x.code, x.message.clone()))
+    };
+    if let Some((meeting, code, message)) = aborted {
+        abort_active(app, meeting, code, &message);
+        return Err(message);
+    }
     let Some(mut active) = lock(&meetings.active).take() else {
         return Err("No meeting is recording".into());
     };
@@ -661,15 +776,23 @@ fn spawn_status(
                     }
                 }
                 let dto = status_dto(&s, meeting, &w, live);
-                let ended = s.finished().map(|f| f.stop_reason);
-                (dto, ended)
+                (dto, status_end(&s))
             };
-            let _ = app.emit(STATUS_EVENT, &dto);
-            if let Some(reason) = ended {
-                // The session stopped on its own (disk full, all sources lost).
-                tracing::warn!(reason = reason.as_str(), "meeting session ended by itself");
-                let _ = stop_inner(&app, reason);
-                break;
+            match ended {
+                StatusEnd::Running => {
+                    let _ = app.emit(STATUS_EVENT, &dto);
+                }
+                StatusEnd::Finished(reason) => {
+                    let _ = app.emit(STATUS_EVENT, &dto);
+                    // The session stopped on its own (disk full, all sources lost).
+                    tracing::warn!(reason = reason.as_str(), "meeting session ended by itself");
+                    let _ = stop_inner(&app, reason);
+                    break;
+                }
+                StatusEnd::Aborted { code, message } => {
+                    abort_active(&app, meeting, code, &message);
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1220,6 +1343,45 @@ async fn system_audio_status(state: State<'_, AppState>) -> CmdResult<SystemAudi
     })
 }
 
+/// Result of [`request_system_audio_permission`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAudioPermissionDto {
+    /// The OS reports the permission as granted (to this process).
+    pub granted: bool,
+    #[serde(flatten)]
+    pub status: SystemAudioStatus,
+    /// What the user has to do next, if anything.
+    pub message: Option<String>,
+}
+
+/// Follow-up text after a permission request (pure; tested).
+fn permission_message(granted: bool, status: &SystemAudioStatus) -> Option<String> {
+    match status {
+        SystemAudioStatus::Unsupported { message } => Some(message.clone()),
+        _ if granted && status.is_available() => None,
+        _ if cfg!(target_os = "macos") => Some(
+            "Allow Dint Voice under System Settings > Privacy & Security > Screen & System Audio Recording, \
+             then quit and restart Dint Voice: macOS only applies the permission after a restart."
+                .into(),
+        ),
+        SystemAudioStatus::NeedsPermission { message } => Some(message.clone()),
+        SystemAudioStatus::Available => None,
+    }
+}
+
+/// Ask the OS for the system-audio permission (macOS: Screen & System Audio
+/// Recording prompt). Call from a user action.
+#[tauri::command]
+async fn request_system_audio_permission() -> CmdResult<SystemAudioPermissionDto> {
+    let granted = tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
+        .await
+        .map_err(|e| CmdError::from(e.to_string()))?;
+    let status = dint_capture::system_audio_status();
+    let message = permission_message(granted, &status);
+    Ok(SystemAudioPermissionDto { granted, status, message })
+}
+
 /// Run a native file dialog without blocking an async command thread: the
 /// dialog API's callback form completes a oneshot channel that we await.
 async fn dialog_path(
@@ -1433,6 +1595,7 @@ module_commands!(
     export_meeting,
     recording_info,
     system_audio_status,
+    request_system_audio_permission,
     screen_targets,
     screen_start,
     screen_stop,
@@ -1447,6 +1610,82 @@ module_commands!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_track_fills_silence_instead_of_stalling() {
+        let src: Arc<dyn SessionSource> =
+            Arc::new(dint_capture::testing::ScriptedSource::new(Track::System, &[("system", true)]));
+        let t = system_track(src);
+        assert!(!t.required);
+        assert!(matches!(t.idle, dint_capture::IdlePolicy::FillSilence { .. }));
+        assert_eq!(mic_track(None).idle, dint_capture::IdlePolicy::Watchdog);
+    }
+
+    #[test]
+    fn start_error_messages() {
+        let busy =
+            dint_capture::CaptureError::AlreadyRecording { holder: Some("recording x in pid 1".into()) };
+        assert_eq!(start_error(&busy), OTHER_RECORDING);
+        let other = dint_capture::CaptureError::Config("bad".into());
+        assert!(start_error(&other).ends_with("(E_CONFIG)"));
+    }
+
+    #[test]
+    fn permission_messages() {
+        assert_eq!(permission_message(true, &SystemAudioStatus::Available), None);
+        let unsupported = SystemAudioStatus::Unsupported { message: "old".into() };
+        assert_eq!(permission_message(true, &unsupported).as_deref(), Some("old"));
+        let needs = SystemAudioStatus::NeedsPermission { message: "allow".into() };
+        let m = permission_message(false, &needs).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(m.contains("restart"), "{m}");
+            // Granted but preflight still false until restart.
+            assert!(permission_message(true, &needs).unwrap().contains("restart"));
+        } else {
+            assert_eq!(m, "allow");
+        }
+    }
+
+    #[test]
+    fn status_loop_detects_aborted_arming() {
+        use dint_capture::testing::ScriptedSource;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = dint_core::FakeClock::new(1_000_000_000);
+        let mic = ScriptedSource::new(Track::Microphone, &[("builtin", true)]);
+        let mut cfg = SessionConfig::new("r1", dir.path().join("a"), dir.path().join("lock"));
+        cfg.sample_rate = 1000;
+        let tracks = vec![TrackSpec::new(CoreTrack::Microphone, "mic", Arc::new(mic.clone()))];
+        let mut s = RecordingSession::new(cfg, tracks, Arc::new(clock.clone())).unwrap();
+        s.start().unwrap();
+        assert_eq!(status_end(&s), StatusEnd::Running);
+        mic.hang();
+        clock.advance_ms(10_000);
+        assert!(s.tick().is_err());
+        match status_end(&s) {
+            StatusEnd::Aborted { code, .. } => assert_eq!(code, "E_ARM_TIMEOUT"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_loop_detects_finished_session() {
+        use dint_capture::testing::ScriptedSource;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = dint_core::FakeClock::new(1_000_000_000);
+        let mic = ScriptedSource::new(Track::Microphone, &[("builtin", true)]);
+        let mut cfg = SessionConfig::new("r2", dir.path().join("a"), dir.path().join("lock"));
+        cfg.sample_rate = 1000;
+        let tracks = vec![TrackSpec::new(CoreTrack::Microphone, "mic", Arc::new(mic.clone()))];
+        let mut s = RecordingSession::new(cfg, tracks, Arc::new(clock.clone())).unwrap();
+        s.start().unwrap();
+        clock.advance_ms(10);
+        mic.push(&[0.1; 10]);
+        s.tick().unwrap();
+        assert_eq!(s.state(), CoreState::Recording);
+        assert_eq!(status_end(&s), StatusEnd::Running);
+        s.stop(CoreStop::DiskFull).unwrap();
+        assert_eq!(status_end(&s), StatusEnd::Finished(CoreStop::DiskFull));
+    }
 
     #[test]
     fn session_config_from_settings() {

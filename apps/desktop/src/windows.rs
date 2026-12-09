@@ -263,6 +263,43 @@ pub const fn panel_config(kind: PanelKind) -> PanelConfig {
     }
 }
 
+/// Window level and Spaces behaviour for short-lived floating windows (the
+/// region picker): above full-screen apps on every Space, but still a normal
+/// key-capable window (pure; tested).
+pub const fn floating_window_config() -> (i64, u64) {
+    (
+        LEVEL_POP_UP_MENU,
+        BEHAVIOR_CAN_JOIN_ALL_SPACES | BEHAVIOR_FULL_SCREEN_AUXILIARY | BEHAVIOR_IGNORES_CYCLE,
+    )
+}
+
+/// Float `window` above full-screen Spaces (macOS; no-op elsewhere).
+///
+/// Unlike the overlay/quick panels the window is not converted to an
+/// `NSPanel` (it is destroyed again soon, and a swizzled class would have to
+/// be converted back before close); only its level and collection behaviour
+/// change. Runs on the main thread.
+pub fn make_overlay_panel(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let w = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            use tauri_nspanel::objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+            let Ok(ptr) = w.ns_window() else { return };
+            if ptr.is_null() {
+                return;
+            }
+            let (level, behavior) = floating_window_config();
+            // SAFETY: `ns_window` is the live NSWindow of `w`, used on the main thread.
+            let ns: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
+            ns.setLevel(level as _);
+            ns.setCollectionBehavior(NSWindowCollectionBehavior(behavior as _));
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
 #[cfg(target_os = "macos")]
 mod panels {
     //! NSPanel conversion via `tauri-nspanel` (`object_setClass` on the
@@ -1610,6 +1647,15 @@ mod tests {
         assert!(!overlay.can_become_key && overlay.becomes_key_only_if_needed);
         assert_eq!(quick.level, 101);
         assert!(quick.can_become_key);
+    }
+
+    #[test]
+    fn floating_windows_join_full_screen_spaces() {
+        let (level, behavior) = floating_window_config();
+        assert!(level > 25);
+        assert_ne!(behavior & BEHAVIOR_FULL_SCREEN_AUXILIARY, 0);
+        assert_ne!(behavior & BEHAVIOR_CAN_JOIN_ALL_SPACES, 0);
+        assert_eq!(behavior & BEHAVIOR_STATIONARY, 0);
     }
 
     #[cfg(target_os = "macos")]

@@ -354,6 +354,97 @@ impl CameraMonitor {
         let status = lock(&self.child).try_wait().ok().flatten()?;
         Some(failure_message(status.code(), &lock(&self.stderr)))
     }
+
+    /// Kill ffmpeg if it still runs (e.g. the session aborted underneath it).
+    pub fn kill(&self) {
+        let mut c = lock(&self.child);
+        if c.try_wait().ok().flatten().is_none() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_file(pid_file(&self.output));
+    }
+}
+
+/// Sidecar next to the capture output holding the ffmpeg pid while it runs
+/// (`<output>.pid`), so a relaunch after an app crash can stop an orphaned
+/// ffmpeg before repairing the file.
+pub fn pid_file(output: &Path) -> PathBuf {
+    let mut s = output.as_os_str().to_owned();
+    s.push(".pid");
+    PathBuf::from(s)
+}
+
+/// After a crash: if `<output>.pid` names a live ffmpeg, kill it and wait
+/// (up to 2 s) until it is gone. The pid file is removed either way.
+/// Returns true when a process was killed.
+pub fn kill_orphan(output: &Path) -> bool {
+    kill_orphan_named(output, "ffmpeg")
+}
+
+/// [`kill_orphan`] for a process whose executable name contains `expected`
+/// (guards against a reused pid).
+pub fn kill_orphan_named(output: &Path, expected: &str) -> bool {
+    let file = pid_file(output);
+    let Ok(raw) = std::fs::read_to_string(&file) else { return false };
+    let _ = std::fs::remove_file(&file);
+    let Some(pid) = raw.trim().parse::<u32>().ok().filter(|p| *p > 1) else { return false };
+    let Some(name) = process_name(pid) else { return false };
+    let base = Path::new(&name).file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned());
+    if !base.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()) {
+        return false;
+    }
+    tracing::warn!(pid, "killing orphaned camera ffmpeg from a previous run");
+    kill_pid(pid);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_name(pid).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Executable name of a live (non-zombie) process, if any.
+#[cfg(unix)]
+fn process_name(pid: u32) -> Option<String> {
+    let out = Command::new("ps").args(["-o", "stat=,comm=", "-p", &pid.to_string()]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    let (stat, comm) = line.split_once(char::is_whitespace)?;
+    if stat.starts_with('Z') {
+        return None;
+    }
+    Some(comm.trim().to_owned()).filter(|c| !c.is_empty())
+}
+
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.starts_with('"'))?;
+    let mut cols = line.split("\",\"");
+    let name = cols.next()?.trim_start_matches('"').to_owned();
+    let listed: u32 = cols.next()?.trim_end_matches('"').parse().ok()?;
+    (listed == pid).then_some(name)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_name(_pid: u32) -> Option<String> {
+    None
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 fn failure_message(code: Option<i32>, tail: &VecDeque<String>) -> String {
@@ -395,6 +486,9 @@ impl CameraRecorder {
                     t.push_back(line);
                 }
             })?;
+        }
+        if let Err(e) = std::fs::write(pid_file(&capture.output), child.id().to_string()) {
+            tracing::warn!("writing camera pid file: {e}");
         }
         Ok(Self { child: Arc::new(Mutex::new(child)), stdin, stderr, output: capture.output.clone() })
     }
@@ -465,6 +559,8 @@ impl Drop for CameraRecorder {
             let _ = c.kill();
             let _ = c.wait();
         }
+        // ffmpeg is gone (clean stop, kill or drop): no orphan to recover.
+        let _ = std::fs::remove_file(pid_file(&self.output));
     }
 }
 
@@ -664,6 +760,33 @@ dummy: Immediate exit requested
         assert!(CameraBackend::AvFoundation.list_args().unwrap().contains(&"-list_devices"));
         assert_eq!(CameraBackend::DShow.list_args().unwrap().last(), Some(&"dummy"));
         assert!(CameraBackend::V4l2.list_args().is_none());
+    }
+
+    #[test]
+    fn pid_sidecar_name() {
+        assert_eq!(pid_file(Path::new("/v/a-camera.mp4.part")), PathBuf::from("/v/a-camera.mp4.part.pid"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_is_killed_only_when_the_name_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("cam.mp4.part");
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        // Wrong name: left alone, pid file removed.
+        std::fs::write(pid_file(&out), child.id().to_string()).unwrap();
+        assert!(!kill_orphan_named(&out, "ffmpeg"));
+        assert!(!pid_file(&out).exists());
+        assert!(child.try_wait().unwrap().is_none(), "unrelated process survives");
+        // Matching name: killed.
+        std::fs::write(pid_file(&out), child.id().to_string()).unwrap();
+        assert!(kill_orphan_named(&out, "sleep"));
+        assert!(child.wait().is_ok());
+        assert!(!pid_file(&out).exists());
+        // No pid file / garbage / dead pid: nothing to do.
+        assert!(!kill_orphan(&out));
+        std::fs::write(pid_file(&out), "nope").unwrap();
+        assert!(!kill_orphan(&out));
     }
 
     /// Records two seconds from the first camera (needs ffmpeg, a camera and permission).

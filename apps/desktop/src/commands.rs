@@ -408,16 +408,20 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
         Some(false) => {
             update_list(state, ENABLED_KEY, id, enabled)?;
             if !enabled {
-                state.registry_mut().unload(id);
+                // Detach under the write lock, stop the process after it is
+                // released (shutdown waits up to ~2 s for the plugin).
+                let removed = state.registry_mut().take(id);
+                if let Some(plugin) = removed {
+                    plugin.shutdown();
+                }
                 let found = dint_plugin::discover(&state.dirs.plugins())
                     .into_iter()
                     .find(|(_, m)| m.as_ref().is_ok_and(|m| m.id == id));
                 if let Some((path, Ok(manifest))) = found {
-                    state.skipped().push(Skipped {
-                        path,
-                        manifest: Some(manifest),
-                        reason: NOT_ENABLED.into(),
-                    });
+                    push_skipped(
+                        &mut state.skipped(),
+                        Skipped { path, manifest: Some(manifest), reason: NOT_ENABLED.into() },
+                    );
                 }
             }
         }
@@ -452,7 +456,10 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
                 .and_then(|plugin| state.registry_mut().load(plugin));
             let mut skipped = state.skipped();
             match result {
-                Ok(()) => {
+                // A concurrent enable of the same plugin won the race: it is
+                // loaded, so this is a success (our duplicate process was
+                // stopped when its `Arc` dropped).
+                Ok(()) | Err(dint_plugin::PluginError::Duplicate(_)) => {
                     if let Some(pos) = find(&skipped) {
                         skipped.remove(pos);
                     }
@@ -469,6 +476,16 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
         }
     }
     Ok(())
+}
+
+/// Add a skipped entry, replacing any entry for the same plugin id or path
+/// (concurrent toggles must not leave duplicates).
+fn push_skipped(list: &mut Vec<Skipped>, entry: Skipped) {
+    let id = entry.manifest.as_ref().map(|m| m.id.clone());
+    list.retain(|s| {
+        s.path != entry.path && (id.is_none() || s.manifest.as_ref().map(|m| &m.id) != id.as_ref())
+    });
+    list.push(entry);
 }
 
 /// Add (`present = true`) or remove `id` in the string list under `key`.
@@ -1199,6 +1216,24 @@ mod tests {
         assert!(saved.is_empty());
 
         assert!(set_plugin_enabled_impl(&s, "com.example.unknown", true).is_err());
+    }
+
+    #[test]
+    fn skipped_entries_are_deduplicated() {
+        let m = |id: &str| Some(PluginManifest::builtin(id, id, &[]));
+        let mut list = vec![Skipped { path: "/p/a".into(), manifest: m("a"), reason: "x".into() }];
+        push_skipped(
+            &mut list,
+            Skipped { path: "/p/a".into(), manifest: m("a"), reason: NOT_ENABLED.into() },
+        );
+        push_skipped(
+            &mut list,
+            Skipped { path: "/p/b".into(), manifest: m("b"), reason: NOT_ENABLED.into() },
+        );
+        push_skipped(&mut list, Skipped { path: "/p/a2".into(), manifest: m("a"), reason: "y".into() });
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.iter().filter(|s| s.manifest.as_ref().unwrap().id == "a").count(), 1);
+        assert_eq!(list[1].reason, "y");
     }
 
     #[test]

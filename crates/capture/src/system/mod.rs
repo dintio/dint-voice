@@ -11,6 +11,17 @@
 //! - Windows: WASAPI loopback of the default output device via cpal.
 //! - Linux: a PulseAudio/PipeWire "monitor" input device via cpal.
 //!
+//! Silence: WASAPI loopback (and possibly ScreenCaptureKit) delivers no
+//! buffers at all while nothing is playing. That is not a failure, so
+//! [`crate::TrackSpec::new`] gives [`dint_core::TrackKind::System`] tracks
+//! [`crate::IdlePolicy::FillSilence`]: the session (which owns the clock)
+//! writes silence up to the clock after 200 ms without buffers instead of
+//! marking the track lost, so the system WAV keeps the wall-clock length and
+//! stays aligned with the microphone WAV. Doing this in the session rather
+//! than in each backend keeps the sample count tied to the same clock as all
+//! other tracks (no second timer, no drift) and works for every backend.
+//! Real failures still arrive as `DeviceLost`/`StreamError` events.
+//!
 //! The format conversion (interleaved/planar → mono, sample decoding,
 //! resampling) lives in platform-independent helpers so it can be tested
 //! without hardware.
@@ -84,6 +95,25 @@ pub fn system_audio_source() -> Option<Arc<dyn SessionSource>> {
 /// Availability for the UI.
 pub fn system_audio_status() -> SystemAudioStatus {
     platform_status()
+}
+
+/// Ask the OS for the permission system-audio capture needs; call it from a
+/// user action. Returns whether the permission is granted now.
+///
+/// - macOS: `CGRequestScreenCaptureAccess` (shows the Screen & System Audio
+///   Recording prompt once). A permission granted in System Settings only
+///   takes effect after the app restarts, so `false` here may still turn into
+///   "granted" after a restart.
+/// - Other platforms: no permission is needed (`true`).
+pub fn request_system_audio_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_screen_capture()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
 }
 
 #[cfg(target_os = "macos")]

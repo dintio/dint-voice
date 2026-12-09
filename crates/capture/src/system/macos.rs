@@ -29,6 +29,7 @@ const NON_INTERLEAVED: u32 = 1 << 5;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 unsafe extern "C" {
@@ -45,6 +46,15 @@ unsafe extern "C" {
 pub(crate) fn screen_capture_permitted() -> bool {
     // SAFETY: plain CoreGraphics query without arguments.
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Ask for the Screen & System Audio Recording permission. Shows the TCC
+/// prompt (and adds the app to the Privacy list) the first time; later calls
+/// return the current answer without a prompt. macOS only reports a newly
+/// granted permission to the process after a restart.
+pub(crate) fn request_screen_capture() -> bool {
+    // SAFETY: plain CoreGraphics call without arguments.
+    unsafe { CGRequestScreenCaptureAccess() }
 }
 
 /// Major macOS version from `kern.osproductversion`, `None` if unknown.

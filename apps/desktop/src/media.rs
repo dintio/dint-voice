@@ -220,6 +220,14 @@ pub fn protocol(ctx: tauri::UriSchemeContext<'_, tauri::Wry>, req: Request<Vec<u
 }
 
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    // Before `meetings::setup` starts crash recovery: an ffmpeg orphaned by a
+    // crash must stop writing before its `.part` is repaired and renamed.
+    if let Some(state) = app.try_state::<AppState>() {
+        let killed = kill_orphaned_ffmpeg(&state.dirs.root().join("video"));
+        if killed > 0 {
+            tracing::warn!(killed, "stopped camera ffmpeg processes left by a previous run");
+        }
+    }
     let handle = app.clone();
     std::thread::Builder::new().name("dint-retention".into()).spawn(move || {
         // Give startup (recovery) a head start.
@@ -235,6 +243,39 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     Ok(())
+}
+
+/// `*.pid` sidecars (see `dint_video::camera::pid_file`) under `video/<yyyy>/<mm>/`.
+fn pid_files(video_root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 {
+                    walk(&p, depth - 1, out);
+                }
+            } else if p.extension().is_some_and(|x| x == "pid") {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(video_root, 2, &mut out);
+    out
+}
+
+/// Kill camera ffmpeg processes recorded in pid sidecars (crash leftovers);
+/// every sidecar is removed. Returns how many processes were killed.
+fn kill_orphaned_ffmpeg(video_root: &Path) -> usize {
+    pid_files(video_root)
+        .into_iter()
+        .filter(|pid| {
+            // `<output>.pid` → `<output>`
+            let output = pid.with_extension("");
+            dint_video::camera::kill_orphan(&output)
+        })
+        .count()
 }
 
 /// Daily schedule: run at start, then once 24 h have passed.
@@ -442,8 +483,9 @@ async fn camera_stop(app: AppHandle) -> CmdResult<()> {
         .map_err(CmdError::from)
 }
 
+/// Async (never on the main thread); `camera::status` does not wait on a start.
 #[tauri::command]
-fn camera_status() -> camera::CameraStatusDto {
+async fn camera_status() -> camera::CameraStatusDto {
     camera::status()
 }
 
@@ -628,6 +670,21 @@ mod tests {
         assert!((1900..=2200).contains(&p.duration_ms()), "{}", p.duration_ms());
         assert!(dint_media::peaks::sidecar_path(&f).is_file());
         assert!(media_peaks(&tmp.path().join("x.txt")).is_err());
+    }
+
+    #[test]
+    fn stale_pid_files_are_found_and_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let month = tmp.path().join("2026").join("12");
+        std::fs::create_dir_all(&month).unwrap();
+        let pid = month.join("r-camera.mp4.part.pid");
+        // A pid that cannot be a live ffmpeg.
+        std::fs::write(&pid, "4294967295").unwrap();
+        std::fs::write(month.join("r-camera.mp4.part"), b"x").unwrap();
+        assert_eq!(pid_files(tmp.path()), vec![pid.clone()]);
+        assert_eq!(kill_orphaned_ffmpeg(tmp.path()), 0);
+        assert!(!pid.exists(), "sidecar removed");
+        assert!(month.join("r-camera.mp4.part").exists());
     }
 
     #[test]

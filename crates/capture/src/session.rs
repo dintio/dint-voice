@@ -67,6 +67,28 @@ pub struct TrackSpec {
     /// Arming fails when a required track delivers no audio in time.
     pub required: bool,
     pub level: LevelConfig,
+    /// How a pause in the callbacks is handled while recording.
+    pub idle: IdlePolicy,
+}
+
+/// What the session does when a track's source stops calling back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdlePolicy {
+    /// No callback for [`SessionConfig::stall_after`] means the source hung:
+    /// the track is marked lost and re-opened (microphones).
+    Watchdog,
+    /// Sources that legitimately deliver nothing while there is nothing to
+    /// hear (WASAPI loopback and possibly ScreenCaptureKit while the output is
+    /// silent). No callback for `after` is *not* an error: the session writes
+    /// silence up to the clock so the file stays time-aligned with the other
+    /// tracks, and keeps the stream open. Real failures still arrive as
+    /// `DeviceLost`/`StreamError` events.
+    FillSilence { after: Duration },
+}
+
+impl IdlePolicy {
+    /// Default gap after which a silent system-audio source is padded.
+    pub const SYSTEM_FILL_AFTER: Duration = Duration::from_millis(200);
 }
 
 impl TrackSpec {
@@ -81,7 +103,25 @@ impl TrackSpec {
             device_name: None,
             required: true,
             level,
+            idle: if kind == TrackKind::System {
+                IdlePolicy::FillSilence { after: IdlePolicy::SYSTEM_FILL_AFTER }
+            } else {
+                IdlePolicy::Watchdog
+            },
         }
+    }
+
+    /// Treat missing callbacks as silence instead of a hung source
+    /// (see [`IdlePolicy::FillSilence`]). Default for [`TrackKind::System`].
+    pub fn fill_silence_when_idle(mut self, after: Duration) -> Self {
+        self.idle = IdlePolicy::FillSilence { after };
+        self
+    }
+
+    /// Use the stall watchdog (default except for [`TrackKind::System`]).
+    pub fn stall_watchdog(mut self) -> Self {
+        self.idle = IdlePolicy::Watchdog;
+        self
     }
 
     pub fn device(mut self, id: Option<String>, name: Option<String>) -> Self {
@@ -197,6 +237,15 @@ pub enum SessionNotice {
     },
 }
 
+/// Why a session went back to Idle without recording (arming failed or was
+/// cancelled). See [`RecordingSession::aborted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAbort {
+    /// Stable code: `E_ARM_TIMEOUT`, `E_SOURCE`, `E_IO`, ... or `E_CANCELLED`.
+    pub code: &'static str,
+    pub message: String,
+}
+
 /// Result of a finished session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FinishedRecording {
@@ -231,6 +280,8 @@ struct TrackRt {
     status: TrackStatus,
     lost: Option<Lost>,
     got_data: bool,
+    /// Silence is being filled in for an idle source ([`IdlePolicy::FillSilence`]).
+    filling: bool,
     start_offset_ns: u64,
     last_sync_ns: u64,
 }
@@ -257,6 +308,7 @@ pub struct RecordingSession {
     all_lost_since_ns: Option<u64>,
     pending_stop: Option<StopReason>,
     finished: Option<FinishedRecording>,
+    aborted: Option<SessionAbort>,
 }
 
 fn ns(d: Duration) -> u64 {
@@ -327,6 +379,7 @@ impl RecordingSession {
                 status: TrackStatus::Active,
                 lost: None,
                 got_data: false,
+                filling: false,
                 start_offset_ns: 0,
                 last_sync_ns: 0,
             })
@@ -353,6 +406,7 @@ impl RecordingSession {
             all_lost_since_ns: None,
             pending_stop: None,
             finished: None,
+            aborted: None,
         })
     }
 
@@ -397,6 +451,20 @@ impl RecordingSession {
 
     pub fn finished(&self) -> Option<&FinishedRecording> {
         self.finished.as_ref()
+    }
+
+    /// Set when the session returned to Idle from Arming without recording
+    /// (arm timeout, source/writer failure, or [`Self::cancel`]). Sources are
+    /// closed, `.part` files deleted, attached writers dropped, lock released.
+    pub fn aborted(&self) -> Option<&SessionAbort> {
+        self.aborted.as_ref()
+    }
+
+    /// True once the session is over for good: finished (Done/Failed/
+    /// Interrupted) or aborted while arming. Hosts polling a started session
+    /// should stop on this.
+    pub fn has_ended(&self) -> bool {
+        self.finished.is_some() || self.aborted.is_some()
     }
 
     /// Recorded time without pauses (0 before Recording).
@@ -590,7 +658,7 @@ impl RecordingSession {
             if let Err(e) = self.open_track(i, None) {
                 if self.tracks[i].spec.required {
                     let err = CaptureError::from(e);
-                    self.abort_arming();
+                    self.abort_arming(&err);
                     return Err(err);
                 }
                 tracing::warn!(track = %self.tracks[i].spec.kind, "optional source failed: {e}");
@@ -601,24 +669,34 @@ impl RecordingSession {
         Ok(())
     }
 
-    fn abort_arming(&mut self) {
-        for i in 0..self.tracks.len() {
-            self.close_track(i);
-        }
+    fn abort_arming(&mut self, err: &CaptureError) {
+        self.teardown_arming();
         let _ = self.apply(RecordingEvent::ArmFailed);
         self.discard_files();
         self.lock = None;
+        let abort = SessionAbort { code: err.code(), message: err.to_string() };
+        self.notices.push(SessionNotice::Error { code: abort.code, message: abort.message.clone() });
+        self.aborted = Some(abort);
+    }
+
+    /// Close sources and drop attached (video) writers so nothing keeps
+    /// recording into files that are about to be discarded.
+    fn teardown_arming(&mut self) {
+        for i in 0..self.tracks.len() {
+            self.close_track(i);
+            self.tracks[i].writer = None;
+        }
+        drop(std::mem::take(&mut self.external));
     }
 
     /// Cancel while arming (nothing recorded, nothing left on disk).
     pub fn cancel(&mut self) -> CaptureResult<()> {
         dint_core::transition(self.state, RecordingEvent::Cancel)?;
-        for i in 0..self.tracks.len() {
-            self.close_track(i);
-        }
+        self.teardown_arming();
         self.apply(RecordingEvent::Cancel)?;
         self.discard_files();
         self.lock = None;
+        self.aborted = Some(SessionAbort { code: "E_CANCELLED", message: "recording cancelled".into() });
         Ok(())
     }
 
@@ -652,13 +730,9 @@ impl RecordingSession {
             match w {
                 Ok(w) => self.tracks[i].writer = Some(Box::new(w)),
                 Err(e) => {
-                    for j in 0..self.tracks.len() {
-                        self.close_track(j);
-                    }
-                    self.apply(RecordingEvent::ArmFailed)?;
-                    self.discard_files();
-                    self.lock = None;
-                    return Err(e.into());
+                    let err = CaptureError::from(e);
+                    self.abort_arming(&err);
+                    return Err(err);
                 }
             }
             let t = &mut self.tracks[i];
@@ -828,10 +902,19 @@ impl RecordingSession {
                 self.event(Some(kind), k, d);
             }
         }
-        let Some(w) = self.tracks[i].writer.as_mut() else {
+        if self.tracks[i].writer.is_none() {
             self.tracks[i].got_data = true;
             return;
-        };
+        }
+        if std::mem::take(&mut self.tracks[i].filling) && self.state == RecordingState::Recording {
+            // First audio after an idle stretch: it covers the time just
+            // before now, so place it there (fill up to now − its length).
+            let now = self.clock.now_ns();
+            let len_ns = samples.len() as u64 * 1_000_000_000 / u64::from(self.cfg.sample_rate);
+            let target = self.active_ns(now).saturating_sub(len_ns);
+            self.pad_to(i, target);
+        }
+        let Some(w) = self.tracks[i].writer.as_mut() else { return };
         if let Err(e) = w.write_samples(&samples) {
             self.write_failed(i, e);
         }
@@ -1019,8 +1102,9 @@ impl RecordingSession {
         if now.saturating_sub(self.arm_started_ns) >= ns(self.cfg.arm_timeout) {
             let missing: Vec<_> =
                 self.tracks.iter().filter(|t| t.spec.required && !t.got_data).map(|t| t.spec.kind).collect();
-            self.abort_arming();
-            return Err(CaptureError::ArmTimeout(missing));
+            let err = CaptureError::ArmTimeout(missing);
+            self.abort_arming(&err);
+            return Err(err);
         }
         Ok(())
     }
@@ -1037,8 +1121,16 @@ impl RecordingSession {
             }
             if t.stream.is_some() && t.lost.is_none() {
                 let last = t.shared.lock().unwrap().last_cb_ns;
-                if now.saturating_sub(last) > stall {
-                    self.mark_lost(i, "stalled");
+                let idle = now.saturating_sub(last);
+                match t.spec.idle {
+                    IdlePolicy::Watchdog if idle > stall => self.mark_lost(i, "stalled"),
+                    // Nothing to hear: keep the timeline with silence so this
+                    // file stays as long as the clock (and the mic track).
+                    IdlePolicy::FillSilence { after } if idle > ns(after) => {
+                        self.tracks[i].filling = true;
+                        self.pad_to(i, active);
+                    }
+                    _ => {}
                 }
             }
             if self.tracks[i].lost.is_some() {
@@ -1253,7 +1345,7 @@ pub fn spawn_ticker(session: SharedSession, every: Duration) -> std::io::Result<
                 if let Err(e) = s.tick() {
                     tracing::warn!(code = e.code(), "recording tick: {e}");
                 }
-                if !s.state().is_active() && s.state() != RecordingState::Idle {
+                if s.has_ended() || (!s.state().is_active() && s.state() != RecordingState::Idle) {
                     break;
                 }
             }
