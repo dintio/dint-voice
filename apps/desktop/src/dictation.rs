@@ -116,6 +116,29 @@ struct ActiveDownload {
     cancel: Arc<AtomicBool>,
 }
 
+/// Insert `text` into `target` outside a dictation (paste from history,
+/// quick actions): the dictation's insert-with-fallback (panic guard, per-app
+/// preference). Refuses to insert into our own windows.
+pub fn insert_text(
+    app: &AppHandle,
+    target: dint_plugin::TargetApp,
+    text: &str,
+) -> Result<&'static str, String> {
+    if target.id.contains("io.dint.voice") {
+        return Err("Switch to the app you want to paste into first".into());
+    }
+    let method = match app.try_state::<Runtime>() {
+        Some(runtime) => runtime.dictator.insert_text(target, text),
+        None => dint_dictation::Inserter::new(
+            app.state::<AppState>().registry.clone(),
+            Some(target),
+            Default::default(),
+        )
+        .insert(text),
+    }?;
+    Ok(method.as_str())
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

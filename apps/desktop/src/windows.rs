@@ -1445,14 +1445,10 @@ pub fn paste_last_dictation(app: &AppHandle) -> Result<&'static str, String> {
     let Some(text) = last.into_iter().next().map(|d| d.final_text).filter(|t| !t.is_empty()) else {
         return Err("There is no dictation yet".into());
     };
-    if let Some(target) = dint_insertion::focused_target().filter(|t| !t.id.contains("io.dint.voice")) {
-        let inserters = state.registry().inserters_for(&target);
-        for (id, inserter) in inserters {
-            match inserter.insert(&target, &text) {
-                Ok(()) => return Ok("inserted"),
-                Err(e) => tracing::debug!(inserter = %id, %e, "paste last dictation: inserter failed"),
-            }
-        }
+    match dint_insertion::focused_target().map(|t| crate::dictation::insert_text(app, t, &text)) {
+        Some(Ok(_)) => return Ok("inserted"),
+        Some(Err(e)) => tracing::debug!(%e, "paste last dictation: not inserted, copying"),
+        None => {}
     }
     copy_text(&text)?;
     Ok("copied")

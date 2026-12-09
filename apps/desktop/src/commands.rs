@@ -701,11 +701,11 @@ pub async fn paste_dictation(
     if let Some(w) = tauri::Manager::get_webview_window(&app, crate::windows::MAIN) {
         let _ = w.minimize();
     }
-    let registry = state.registry.clone();
+    let handle = app.clone();
     let r = tauri::async_runtime::spawn_blocking(move || -> Result<&'static str, String> {
         std::thread::sleep(std::time::Duration::from_millis(350));
         let target = dint_insertion::focused_target().unwrap_or_default();
-        insert_text(&registry, &target, &d.final_text)
+        crate::dictation::insert_text(&handle, target, &d.final_text)
     })
     .await
     .map_err(CmdError::from)?;
@@ -713,32 +713,6 @@ pub async fn paste_dictation(
         crate::windows::show_main(&app);
     }
     r.map_err(CmdError::from)
-}
-
-/// Try the inserters for `target` in priority order.
-pub fn insert_text(
-    registry: &std::sync::RwLock<dint_plugin::Registry>,
-    target: &dint_plugin::TargetApp,
-    text: &str,
-) -> Result<&'static str, String> {
-    if target.id.contains("io.dint.voice") {
-        return Err("Switch to the app you want to paste into first".into());
-    }
-    let inserters = registry.read().unwrap_or_else(|e| e.into_inner()).inserters_for(target);
-    let mut last = "No way to insert text is available".to_owned();
-    for (id, ins) in inserters {
-        if !ins.available(target) {
-            continue;
-        }
-        match ins.insert(target, text) {
-            Ok(()) => return Ok(ins.method().as_str()),
-            Err(e) => {
-                tracing::debug!(inserter = %id, %e, "insert failed, trying next");
-                last = e.to_string();
-            }
-        }
-    }
-    Err(last)
 }
 
 /// Rewrite with AI (the dictation's voice mode prompt if it has one, else

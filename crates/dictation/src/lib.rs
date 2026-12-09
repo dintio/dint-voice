@@ -12,6 +12,9 @@
 //!   release (A3).
 //! * [`ShortcutController`] maps a global shortcut (hold or toggle, A1) to
 //!   [`Dictator::start`] / [`Dictator::stop`].
+//! * [`Inserter`] is insert-with-fallback over the registered text
+//!   inserters (panic guard, per-app preference); [`Dictator::insert_text`]
+//!   uses it for insertions outside a dictation.
 
 mod dictator;
 mod insert;
@@ -22,6 +25,7 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 pub use dictator::{Dictator, SessionHook, StatusCallback, TargetFn};
+pub use insert::{InsertPreferences, Inserter};
 pub use shortcut::{MIN_HOLD, ShortcutController, ShortcutMode};
 
 /// Settings for a dictation. Changes apply to the next session.

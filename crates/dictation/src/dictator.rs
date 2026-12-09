@@ -13,7 +13,7 @@ use dint_plugin::{
     TextMode, TranscribeOptions,
 };
 
-use crate::insert::{Inserter, Preferred};
+use crate::insert::{InsertPreferences, Inserter};
 use crate::live::{LiveWorker, Msg};
 use crate::{DictationConfig, Error, Result, Status, guard, join_words, lock, read};
 
@@ -42,7 +42,7 @@ struct Shared {
     on_status: StatusCallback,
     target: TargetFn,
     session_hook: Mutex<Option<SessionHook>>,
-    preferred: Preferred,
+    preferred: InsertPreferences,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
     session: Mutex<Option<Session>>,
@@ -86,7 +86,7 @@ impl Dictator {
                 on_status,
                 target,
                 session_hook: Mutex::new(None),
-                preferred: Preferred::default(),
+                preferred: InsertPreferences::default(),
                 busy: AtomicBool::new(false),
                 session: Mutex::new(None),
                 cancel_flag: Mutex::new(None),
@@ -106,6 +106,19 @@ impl Dictator {
     /// Install (or clear) the per-session config hook.
     pub fn set_session_hook(&self, hook: Option<SessionHook>) {
         *lock(&self.shared.session_hook) = hook;
+    }
+
+    /// Insert `text` into `target` outside a dictation (paste from history,
+    /// quick actions) with the same fallback, panic guard and per-app
+    /// preference as dictations. Returns the method that worked or a human
+    /// message.
+    pub fn insert_text(&self, target: TargetApp, text: &str) -> Result<InsertMethod, String> {
+        Inserter::new(self.shared.registry.clone(), Some(target), self.shared.preferred.clone()).insert(text)
+    }
+
+    /// The per-app inserter memory shared by all dictations of this dictator.
+    pub fn insert_preferences(&self) -> InsertPreferences {
+        self.shared.preferred.clone()
     }
 
     /// True while audio is being recorded.
