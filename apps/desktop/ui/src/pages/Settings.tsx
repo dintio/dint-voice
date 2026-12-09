@@ -3,6 +3,12 @@ import { DictationSettings } from "../components/DictationSettings";
 import { UpdateProgress } from "../components/UpdateBanner";
 import type { Updater } from "../updates";
 import { Switch } from "./Plugins";
+import { GeneralSection } from "../settings/GeneralSection";
+import { AISection } from "../settings/AISection";
+import { RecordingSection } from "../settings/RecordingSection";
+import { SyncSection } from "../settings/SyncSection";
+import { NotificationsSection } from "../settings/NotificationsSection";
+import { DiagnosticsSection } from "../settings/DiagnosticsSection";
 
 export function SettingsPage({ info, updater }: { info: AppInfo | null; updater: Updater }) {
   return (
@@ -15,6 +21,13 @@ export function SettingsPage({ info, updater }: { info: AppInfo | null; updater:
       <div className="card">
         <DictationSettings />
       </div>
+
+      <GeneralSection />
+      <AISection />
+      <RecordingSection />
+      <NotificationsSection />
+      <SyncSection />
+      <DiagnosticsSection />
 
       <h2 className="section-title">Updates</h2>
       <div className="card">

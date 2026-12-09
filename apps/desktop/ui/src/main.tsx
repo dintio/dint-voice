@@ -4,6 +4,11 @@ import { App } from "./App";
 import { OverlayWindow } from "./windows/Overlay";
 import { QuickWindow } from "./windows/Quick";
 import "./styles.css";
+import "./styles/shell.css";
+import "./styles/ai.css";
+import "./styles/media.css";
+import "./styles/sync.css";
+import "./styles/ops.css";
 
 // One bundle, several windows: the Rust side opens `index.html#/<window>`.
 const route = window.location.hash.replace(/^#\/?/, "").split("/")[0];
