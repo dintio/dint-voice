@@ -256,9 +256,10 @@ function ShortcutRow({
     setError(null);
     try {
       const normalized = await shellApi.validateShortcut(value);
-      setDraft(normalized);
       await shellApi.setSetting(settingKey, normalized);
+      setDraft(normalized);
     } catch (e) {
+      setDraft(current);
       setError(errorText(e));
     } finally {
       setBusy(false);

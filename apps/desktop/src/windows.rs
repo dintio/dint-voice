@@ -851,11 +851,9 @@ async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value
     let value = validate_shell_setting(&key, &value).map_err(CmdError::from)?;
     if let Some(which) = ShellShortcut::for_key(&key) {
         let other = which.other();
-        let other_binding = other.wanted(read_setting::<serde_json::Value>(&app, other.key()).as_ref());
-        if let Some(b) = value.as_str().filter(|b| !b.is_empty())
-            && other_binding.as_deref() == Some(b)
-        {
-            return Err(CmdError::from(format!("{b} is already the {} shortcut", other.label())));
+        let other_stored = read_setting::<serde_json::Value>(&app, other.key());
+        if let Some(e) = shortcut_conflict(value.as_str().unwrap_or(""), other, other_stored.as_ref()) {
+            return Err(CmdError::from(e));
         }
     }
     app.state::<AppState>().store().set_setting(&key, &value)?;
@@ -1243,6 +1241,18 @@ impl ShellShortcut {
     }
 }
 
+/// Error when `binding` is the same shortcut as `other`'s stored binding
+/// (both normalized, so `alt+ctrl+m` equals `ctrl+alt+m`).
+pub fn shortcut_conflict(
+    binding: &str,
+    other: ShellShortcut,
+    other_stored: Option<&serde_json::Value>,
+) -> Option<String> {
+    let mine = validate_quick_shortcut(binding).ok().filter(|b| !b.is_empty())?;
+    let theirs = other.wanted(other_stored).and_then(|b| validate_quick_shortcut(&b).ok())?;
+    (mine == theirs).then(|| format!("{mine} is already the {} shortcut", other.label()))
+}
+
 /// Start a meeting, or stop the one that is recording. Returns the new
 /// meeting id, or `"stopped"`.
 pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
@@ -1308,8 +1318,21 @@ pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
         }
     });
     use dint_plugin::ShortcutSource as _;
-    let result = validate_quick_shortcut(&binding)
-        .and_then(|b| dint_shortcuts::GlobalShortcutSource.listen(&b, sink).map_err(|e| e.to_string()));
+    // Settings written outside the settings page (sync, control API) skip
+    // the duplicate check: never let the meeting shortcut shadow quick actions.
+    let conflict = match which {
+        ShellShortcut::Meeting => shortcut_conflict(
+            &binding,
+            ShellShortcut::Quick,
+            read_setting::<serde_json::Value>(app, QUICK_SHORTCUT_KEY).as_ref(),
+        ),
+        ShellShortcut::Quick => None,
+    };
+    let result = match conflict {
+        Some(e) => Err(e),
+        None => validate_quick_shortcut(&binding)
+            .and_then(|b| dint_shortcuts::GlobalShortcutSource.listen(&b, sink).map_err(|e| e.to_string())),
+    };
     match result {
         Ok(listener) => {
             tracing::info!(%binding, shortcut = which.key(), "global shortcut active");
@@ -1330,10 +1353,13 @@ fn watch_quick_shortcut(app: &AppHandle) {
     let app = app.clone();
     let _ = std::thread::Builder::new().name("quick-shortcut-watch".into()).spawn(move || {
         while let Ok(changed) = rx.recv() {
-            for which in [ShellShortcut::Quick, ShellShortcut::Meeting] {
-                if changed.keys.iter().any(|k| k == which.key()) {
-                    apply_shell_shortcut(&app, which);
-                }
+            // The meeting shortcut depends on the quick one (conflict check):
+            // re-apply it whenever either changes.
+            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY) {
+                apply_shell_shortcut(&app, ShellShortcut::Quick);
+            }
+            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY || k == MEETING_SHORTCUT_KEY) {
+                apply_shell_shortcut(&app, ShellShortcut::Meeting);
             }
         }
     });
@@ -1784,6 +1810,21 @@ mod tests {
         assert_eq!(ShellShortcut::Meeting.other(), ShellShortcut::Quick);
         assert_eq!(ShellShortcut::Meeting.wanted(None), None);
         assert_eq!(ShellShortcut::Quick.wanted(None).as_deref(), Some(QUICK_SHORTCUT_DEFAULT));
+    }
+
+    #[test]
+    fn meeting_and_quick_shortcuts_may_not_clash() {
+        use serde_json::json;
+        // Quick unset = its default ctrl+alt+d.
+        assert!(shortcut_conflict("alt+ctrl+d", ShellShortcut::Quick, None).is_some());
+        assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Quick, None).is_none());
+        assert!(shortcut_conflict("ctrl+alt+d", ShellShortcut::Quick, Some(&json!(""))).is_none());
+        assert!(shortcut_conflict("", ShellShortcut::Quick, None).is_none());
+        // Meeting unset = off.
+        assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Meeting, None).is_none());
+        assert!(
+            shortcut_conflict("ctrl+alt+m", ShellShortcut::Meeting, Some(&json!("alt+ctrl+m"))).is_some()
+        );
     }
 
     #[test]
