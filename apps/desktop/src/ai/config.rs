@@ -336,10 +336,8 @@ impl TokenStore for KeychainTokens {
     fn load(&self) -> Option<OAuthTokens> {
         read_key(Some(self.secrets.as_ref()), "llm", self.kind).and_then(|s| OAuthTokens::from_json(&s))
     }
-    fn save(&self, tokens: &OAuthTokens) {
-        if let Err(e) = write_key(self.secrets.as_ref(), "llm", self.kind, &tokens.to_json()) {
-            tracing::warn!(%e, kind = self.kind, "saving refreshed subscription login failed");
-        }
+    fn save(&self, tokens: &OAuthTokens) -> Result<(), String> {
+        write_key(self.secrets.as_ref(), "llm", self.kind, &tokens.to_json())
     }
 }
 

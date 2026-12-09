@@ -39,6 +39,7 @@ module_commands!(
     cliproxy_remove,
     subscription_login_start,
     subscription_login_finish,
+    subscription_login_open,
     subscription_accounts,
     subscription_logout,
     list_modes,
@@ -558,6 +559,9 @@ pub async fn subscription_login_start(
     state: State<'_, AppState>,
     subscription: Subscription,
 ) -> CmdResult<SubscriptionLoginDto> {
+    if state.ai.config().settings.local_only {
+        return Err(CmdError::from("Local-only mode is on: turn it off to sign in to a cloud subscription"));
+    }
     let pending = dint_llm::start_login(subscription).map_err(|e| CmdError::from(e.to_string()))?;
     let dto = SubscriptionLoginDto {
         state: pending.state.clone(),
@@ -576,6 +580,24 @@ pub async fn subscription_login_start(
     Ok(dto)
 }
 
+/// Open the login page of a pending login again (system browser).
+#[tauri::command]
+pub async fn subscription_login_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    login: String,
+) -> CmdResult<()> {
+    let url = {
+        let logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins
+            .get(&login)
+            .map(|(p, _)| p.url.clone())
+            .ok_or_else(|| CmdError::from("This login expired. Click “Sign in” again."))?
+    };
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(&url, None::<&str>).map_err(CmdError::from)
+}
+
 /// Exchange the pasted redirect URL (or code) for tokens and store them.
 #[tauri::command]
 pub async fn subscription_login_finish(
@@ -584,24 +606,39 @@ pub async fn subscription_login_finish(
     login: String,
     pasted: String,
 ) -> CmdResult<SubscriptionAccountDto> {
+    // Taken out before the exchange: an authorization code can be used once,
+    // so a double submit must not send it twice.
     let pending = {
-        let logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
-        logins
-            .get(&login)
-            .filter(|(_, at)| at.elapsed() < LOGIN_TTL)
-            .map(|(p, _)| p.clone())
-            .ok_or_else(|| CmdError::from("This login expired. Click “Sign in” again."))?
+        let mut logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins.remove(&login).filter(|(_, at)| at.elapsed() < LOGIN_TTL).map(|(p, _)| p).ok_or_else(|| {
+            CmdError::from("This login expired or is already being finished. Click “Sign in” again.")
+        })?
     };
     let secrets = secrets(&state)?;
     let net = state.ai.config().settings.net();
     let sub = pending.subscription;
-    let tokens = blocking({
+    let result = run_blocking({
         let pending = pending.clone();
         move || dint_llm::finish_login(&pending, &pasted, &net).map_err(|e| e.to_string())
     })
-    .await?;
-    config::save_subscription(secrets.as_ref(), sub, &tokens).map_err(CmdError::from)?;
-    state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner()).remove(&login);
+    .await;
+    let tokens = match result {
+        Ok(t) => t,
+        Err(e) => {
+            // Only a code that never reached the vendor (bad paste) may be retried.
+            if !e.contains("rejected") {
+                state
+                    .ai
+                    .pending_logins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(login, (pending, std::time::Instant::now()));
+            }
+            return Err(CmdError::from(e));
+        }
+    };
+    sub.with_login_lock(|| config::save_subscription(secrets.as_ref(), sub, &tokens))
+        .map_err(CmdError::from)?;
     tracing::info!(subscription = ?sub, "subscription signed in");
     refresh(&state);
     changed(&app);
@@ -636,7 +673,8 @@ pub async fn subscription_logout(
     subscription: Subscription,
 ) -> CmdResult<bool> {
     let r = config::secret_ref("llm", subscription.provider_id()).map_err(CmdError::from)?;
-    let removed = secrets(&state)?.delete(&r)?;
+    let store = secrets(&state)?;
+    let removed = subscription.with_login_lock(|| store.delete(&r))?;
     refresh(&state);
     changed(&app);
     Ok(removed)
@@ -951,6 +989,7 @@ mod tests {
             expires_at: u64::MAX / 2,
             account_id: None,
             email: Some("me@x.y".into()),
+            refresh_at: 0,
         };
         config::save_subscription(secrets.as_ref(), Subscription::Claude, &tokens).unwrap();
         let cfg = AiConfig::build(sub.clone(), Some(&store_arc));

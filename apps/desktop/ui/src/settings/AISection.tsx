@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText } from "../api";
 import {
@@ -7,6 +8,7 @@ import {
   type AiState,
   type KeyScope,
   type LoginProvider,
+  AI_CHANGED_EVENT,
   type ModelInfo,
   type Subscription,
   type SubscriptionAccount,
@@ -48,7 +50,16 @@ export function AISection() {
   const loadSignedIn = useCallback(() => {
     aiApi.subscriptionAccounts().then(setSignedIn).catch(fail);
   }, [fail]);
-  useEffect(loadSignedIn, [loadSignedIn]);
+  useEffect(() => {
+    loadSignedIn();
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen(AI_CHANGED_EVENT, loadSignedIn).then((u) => (disposed ? u() : (unlisten = u)));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [loadSignedIn]);
 
   const load = useCallback(() => {
     aiApi
@@ -220,7 +231,7 @@ export function AISection() {
                       >
                         <option value="">Same as above</option>
                         {state.providers
-                          .filter((p) => providerVisible(p.id, p.experimental, draft, signedIn))
+                          .filter((p) => providerVisible(p.id, p.experimental, draft, signedIn) || p.id === o.provider)
                           .map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -632,7 +643,7 @@ function SubscriptionBlock(props: {
   };
 
   const finish = async () => {
-    if (!login) return;
+    if (!login || busy || !pasted.trim()) return;
     setBusy(true);
     try {
       const acc = await aiApi.subscriptionLoginFinish(login.state, pasted);
@@ -643,6 +654,7 @@ function SubscriptionBlock(props: {
       props.done(`Signed in to ${acc.name}${acc.email ? ` as ${acc.email}` : ""}.`);
     } catch (e) {
       fail(e);
+      if (String(e).includes("expired") || String(e).includes("rejected")) setLogin(null);
     } finally {
       setBusy(false);
     }
@@ -652,6 +664,8 @@ function SubscriptionBlock(props: {
     try {
       await aiApi.subscriptionLogout(sub);
       props.reload();
+      const s = SUBSCRIPTIONS.find((x) => x.id === sub);
+      if (s && draft.provider === s.provider) props.done(`Signed out. Pick another provider above: ${s.label} no longer works.`);
     } catch (e) {
       fail(e);
     }
@@ -707,11 +721,11 @@ function SubscriptionBlock(props: {
             <ol className="small">
               <li>
                 A browser window opened for {login.sub.label}. If not,{" "}
-                <a href={login.url} target="_blank" rel="noreferrer">
+                <button className="btn small ghost" onClick={() => aiApi.subscriptionLoginOpen(login.state).catch(fail)}>
                   open the login page
-                </a>{" "}
+                </button>{" "}
                 or{" "}
-                <button className="btn small ghost" onClick={() => navigator.clipboard.writeText(login.url)}>
+                <button className="btn small ghost" onClick={() => navigator.clipboard.writeText(login.url).catch(fail)}>
                   copy the link
                 </button>
                 .
@@ -732,7 +746,7 @@ function SubscriptionBlock(props: {
                   placeholder={`${login.redirectPrefix}?code=…&state=…`}
                   value={pasted}
                   onChange={(e) => setPasted(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && pasted.trim() && finish()}
+                  onKeyDown={(e) => e.key === "Enter" && finish()}
                 />
               </div>
               <div className="btn-row">

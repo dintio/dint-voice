@@ -26,9 +26,10 @@ use crate::{client, net_err};
 
 /// Refresh this many seconds before the access token expires.
 const REFRESH_SKEW_SECS: u64 = 300;
-/// Serialises refreshes: refresh tokens rotate, so two parallel refreshes
-/// would invalidate each other.
-static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+/// One lock per subscription around refresh, sign-in and sign-out: refresh
+/// tokens rotate, so two parallel refreshes (or a refresh racing a sign-out)
+/// would lose the login.
+static LOGIN_LOCKS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
@@ -101,6 +102,21 @@ impl Subscription {
             Self::Codex => CODEX_REDIRECT_URI,
         }
     }
+
+    fn token_url(self) -> &'static str {
+        match self {
+            Self::Claude => CLAUDE_TOKEN_URL,
+            Self::Codex => CODEX_TOKEN_URL,
+        }
+    }
+
+    /// Run `f` while holding this subscription's login lock. Use it for anything
+    /// that writes the stored login (sign-in, sign-out) so it cannot interleave
+    /// with a token refresh.
+    pub fn with_login_lock<R>(self, f: impl FnOnce() -> R) -> R {
+        let _guard = LOGIN_LOCKS[self as usize].lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
 }
 
 /// Stored login. Serialised as JSON into the key store; never logged.
@@ -115,6 +131,9 @@ pub struct OAuthTokens {
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Unix seconds after which to refresh (0: five minutes before `expires_at`).
+    #[serde(default)]
+    pub refresh_at: u64,
 }
 
 impl std::fmt::Debug for OAuthTokens {
@@ -136,7 +155,12 @@ impl OAuthTokens {
     }
 
     fn fresh(&self, now: u64) -> bool {
-        self.expires_at > now + REFRESH_SKEW_SECS
+        let refresh_at = if self.refresh_at > 0 {
+            self.refresh_at
+        } else {
+            self.expires_at.saturating_sub(REFRESH_SKEW_SECS)
+        };
+        now < refresh_at
     }
 }
 
@@ -148,6 +172,7 @@ pub struct PendingLogin {
     pub url: String,
     pub state: String,
     verifier: String,
+    token_url: String,
 }
 
 impl std::fmt::Debug for PendingLogin {
@@ -190,7 +215,15 @@ pub fn start_login(subscription: Subscription) -> Result<PendingLogin> {
     let url = url::Url::parse_with_params(base, &params)
         .map_err(|e| PluginError::Failed(format!("login url: {e}")))?
         .to_string();
-    Ok(PendingLogin { subscription, url, state, verifier })
+    Ok(PendingLogin { subscription, url, state, verifier, token_url: subscription.token_url().to_owned() })
+}
+
+impl PendingLogin {
+    /// Exchange the code at another token endpoint (tests).
+    pub fn with_token_url(mut self, url: &str) -> Self {
+        self.token_url = url.to_owned();
+        self
+    }
 }
 
 /// Pull `code` (and `state`, if present) out of what the user pasted: the full
@@ -217,8 +250,12 @@ pub fn parse_redirect(input: &str) -> (Option<String>, Option<String>) {
     {
         return from_pairs(u.query().unwrap_or(""));
     }
+    // `localhost:1455/auth/callback?code=…` (no scheme) or a bare `?code=…&state=…`.
+    if let Some((_, query)) = v.split_once('?') {
+        return from_pairs(query.split('#').next().unwrap_or(""));
+    }
     if v.contains("code=") {
-        return from_pairs(v.trim_start_matches('?'));
+        return from_pairs(v);
     }
     if let Some((code, state)) = v.split_once('#') {
         return (Some(code.to_owned()), Some(state.to_owned()).filter(|s| !s.is_empty()));
@@ -237,7 +274,9 @@ pub fn finish_login(pending: &PendingLogin, pasted: &str, net: &NetConfig) -> Re
             "No authorization code found. Paste the full URL from the browser address bar.".into(),
         )
     })?;
-    if state.as_deref().is_some_and(|s| s != pending.state) {
+    // A pasted URL must carry our state; only a bare code (no URL) may omit it.
+    let looks_like_url = pasted.contains("code=");
+    if state.as_deref() != Some(pending.state.as_str()) && (looks_like_url || state.is_some()) {
         return Err(PluginError::Failed(
             "This URL belongs to another login attempt. Start the login again.".into(),
         ));
@@ -254,7 +293,7 @@ pub fn finish_login(pending: &PendingLogin, pasted: &str, net: &NetConfig) -> Re
                 "state": pending.state,
             });
             let v: Value = http
-                .post_json(CLAUDE_TOKEN_URL, &[("Accept", "application/json")], &body)
+                .post_json(&pending.token_url, &[("Accept", "application/json")], &body)
                 .map_err(|e| login_err("Claude", e))?;
             claude_tokens(&v, None)
         }
@@ -266,7 +305,7 @@ pub fn finish_login(pending: &PendingLogin, pasted: &str, net: &NetConfig) -> Re
                 ("code_verifier", &pending.verifier),
                 ("redirect_uri", CODEX_REDIRECT_URI),
             ];
-            let v = post_form(&http, CODEX_TOKEN_URL, &form).map_err(|e| login_err("ChatGPT", e))?;
+            let v = post_form(&http, &pending.token_url, &form).map_err(|e| login_err("ChatGPT", e))?;
             codex_tokens(&v, None)
         }
     }
@@ -312,27 +351,30 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn token_fields(v: &Value, who: &str, old_refresh: Option<&str>) -> Result<(String, String, u64)> {
+/// (access, refresh, expires_at, refresh_at)
+fn token_fields(v: &Value, who: &str, old_refresh: Option<&str>) -> Result<(String, String, u64, u64)> {
     let access = str_field(v, "access_token")
         .ok_or_else(|| PluginError::Failed(format!("{who}: token response without access_token")))?;
     let refresh = str_field(v, "refresh_token")
         .or_else(|| old_refresh.map(str::to_owned))
         .ok_or_else(|| PluginError::Failed(format!("{who}: token response without refresh_token")))?;
     let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
-    Ok((access, refresh, now() + expires_in))
+    Ok((access, refresh, now() + expires_in, now() + expires_in - REFRESH_SKEW_SECS.min(expires_in / 2)))
 }
 
 fn claude_tokens(v: &Value, old: Option<&OAuthTokens>) -> Result<OAuthTokens> {
-    let (access, refresh, expires_at) = token_fields(v, "Claude", old.map(|o| o.refresh.as_str()))?;
+    let (access, refresh, expires_at, refresh_at) =
+        token_fields(v, "Claude", old.map(|o| o.refresh.as_str()))?;
     let email = v
         .get("account")
         .and_then(|a| str_field(a, "email_address"))
         .or_else(|| old.and_then(|o| o.email.clone()));
-    Ok(OAuthTokens { access, refresh, expires_at, account_id: None, email })
+    Ok(OAuthTokens { access, refresh, expires_at, account_id: None, email, refresh_at })
 }
 
 fn codex_tokens(v: &Value, old: Option<&OAuthTokens>) -> Result<OAuthTokens> {
-    let (access, refresh, expires_at) = token_fields(v, "ChatGPT", old.map(|o| o.refresh.as_str()))?;
+    let (access, refresh, expires_at, refresh_at) =
+        token_fields(v, "ChatGPT", old.map(|o| o.refresh.as_str()))?;
     let claims = jwt_claims(&access);
     let account_id = claims
         .as_ref()
@@ -344,11 +386,16 @@ fn codex_tokens(v: &Value, old: Option<&OAuthTokens>) -> Result<OAuthTokens> {
         .and_then(|t| jwt_claims(&t))
         .and_then(|c| str_field(&c, "email"))
         .or_else(|| old.and_then(|o| o.email.clone()));
-    Ok(OAuthTokens { access, refresh, expires_at, account_id: Some(account_id), email })
+    Ok(OAuthTokens { access, refresh, expires_at, account_id: Some(account_id), email, refresh_at })
 }
 
-/// Use the refresh token to get a new access token.
-pub fn refresh_tokens(subscription: Subscription, old: &OAuthTokens, net: &NetConfig) -> Result<OAuthTokens> {
+/// Use the refresh token at `token_url` (normally the vendor's).
+fn refresh_at(
+    subscription: Subscription,
+    old: &OAuthTokens,
+    token_url: &str,
+    net: &NetConfig,
+) -> Result<OAuthTokens> {
     let http = client(Profile::Llm, net);
     match subscription {
         Subscription::Claude => {
@@ -359,7 +406,7 @@ pub fn refresh_tokens(subscription: Subscription, old: &OAuthTokens, net: &NetCo
                 "scope": CLAUDE_REFRESH_SCOPE,
             });
             let v: Value = http
-                .post_json(CLAUDE_TOKEN_URL, &[("Accept", "application/json")], &body)
+                .post_json(token_url, &[("Accept", "application/json")], &body)
                 .map_err(|e| refresh_err("Claude", e))?;
             claude_tokens(&v, Some(old))
         }
@@ -370,10 +417,15 @@ pub fn refresh_tokens(subscription: Subscription, old: &OAuthTokens, net: &NetCo
                 ("refresh_token", &old.refresh),
                 ("scope", "openid profile email"),
             ];
-            let v = post_form(&http, CODEX_TOKEN_URL, &form).map_err(|e| refresh_err("ChatGPT", e))?;
+            let v = post_form(&http, token_url, &form).map_err(|e| refresh_err("ChatGPT", e))?;
             codex_tokens(&v, Some(old))
         }
     }
+}
+
+/// Use the refresh token to get a new access token.
+pub fn refresh_tokens(subscription: Subscription, old: &OAuthTokens, net: &NetConfig) -> Result<OAuthTokens> {
+    refresh_at(subscription, old, subscription.token_url(), net)
 }
 
 fn refresh_err(who: &str, e: dint_net::NetError) -> PluginError {
@@ -388,7 +440,8 @@ fn refresh_err(who: &str, e: dint_net::NetError) -> PluginError {
 /// Where a login is kept (the app uses the keychain).
 pub trait TokenStore: Send + Sync {
     fn load(&self) -> Option<OAuthTokens>;
-    fn save(&self, tokens: &OAuthTokens);
+    /// Must persist or fail: a rotated refresh token that is not saved is lost.
+    fn save(&self, tokens: &OAuthTokens) -> std::result::Result<(), String>;
 }
 
 /// Keeps the access token fresh. Cheap to share between providers.
@@ -397,42 +450,66 @@ pub struct SubscriptionAuth {
     store: Arc<dyn TokenStore>,
     cached: Mutex<Option<OAuthTokens>>,
     net: NetConfig,
+    token_url: String,
 }
 
 impl SubscriptionAuth {
     pub fn new(subscription: Subscription, store: Arc<dyn TokenStore>, net: &NetConfig) -> Self {
-        Self { subscription, store, cached: Mutex::new(None), net: net.clone() }
+        Self {
+            subscription,
+            store,
+            cached: Mutex::new(None),
+            net: net.clone(),
+            token_url: subscription.token_url().to_owned(),
+        }
+    }
+
+    /// Refresh at another token endpoint (tests).
+    pub fn with_token_url(mut self, url: &str) -> Self {
+        self.token_url = url.to_owned();
+        self
     }
 
     /// Valid tokens, refreshed (and saved) when they are about to expire.
     pub fn tokens(&self) -> Result<OAuthTokens> {
-        let not_signed_in = || {
-            PluginError::Failed(format!(
-                "{}: not signed in. Sign in under Settings → AI.",
-                self.subscription.display_name()
-            ))
-        };
-        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = cached.as_ref().filter(|t| t.fresh(now())) {
-            return Ok(t.clone());
-        }
-        let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Another provider may have refreshed (and rotated the refresh token) already.
-        let stored = self.store.load().ok_or_else(not_signed_in)?;
-        if stored.fresh(now()) {
-            *cached = Some(stored.clone());
-            return Ok(stored);
-        }
-        let next = refresh_tokens(self.subscription, &stored, &self.net)?;
-        self.store.save(&next);
-        tracing::info!(subscription = ?self.subscription, "subscription token refreshed");
-        *cached = Some(next.clone());
-        Ok(next)
+        self.get(None)
     }
 
-    /// Forget the cached token (after a 401).
-    fn invalidate(&self) {
-        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    fn not_signed_in(&self) -> PluginError {
+        PluginError::Failed(format!(
+            "{}: not signed in. Sign in under Settings → AI.",
+            self.subscription.display_name()
+        ))
+    }
+
+    /// `rejected`: an access token the API just refused; refresh unless the
+    /// stored one is already different (someone else refreshed meanwhile).
+    fn get(&self, rejected: Option<&str>) -> Result<OAuthTokens> {
+        if rejected.is_none()
+            && let Some(t) =
+                self.cached.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|t| t.fresh(now()))
+        {
+            return Ok(t);
+        }
+        let t = self.subscription.with_login_lock(|| -> Result<OAuthTokens> {
+            // Always start from the store: another provider may have rotated the
+            // refresh token, or the user signed out.
+            let stored = self.store.load().ok_or_else(|| self.not_signed_in())?;
+            if stored.fresh(now()) && rejected != Some(stored.access.as_str()) {
+                return Ok(stored);
+            }
+            let next = refresh_at(self.subscription, &stored, &self.token_url, &self.net)?;
+            self.store.save(&next).map_err(|e| {
+                PluginError::Failed(format!(
+                    "Saving the refreshed {} login failed: {e}",
+                    self.subscription.display_name()
+                ))
+            })?;
+            tracing::info!(subscription = ?self.subscription, "subscription token refreshed");
+            Ok(next)
+        })?;
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+        Ok(t)
     }
 }
 
@@ -497,14 +574,20 @@ impl SubscriptionProvider {
         let t = self.auth.tokens()?;
         match f(&t) {
             Err(e) if e.status() == Some(401) => {
-                self.auth.invalidate();
-                let mut stale = t;
-                stale.expires_at = 0;
-                self.auth.store.save(&stale);
-                let t = self.auth.tokens()?;
-                f(&t).map_err(|e| net_err(self.who(), e))
+                let t = self.auth.get(Some(&t.access))?;
+                f(&t).map_err(|e| self.err(e))
             }
-            r => r.map_err(|e| net_err(self.who(), e)),
+            r => r.map_err(|e| self.err(e)),
+        }
+    }
+
+    fn err(&self, e: dint_net::NetError) -> PluginError {
+        match e.status() {
+            Some(401 | 403) => PluginError::Failed(format!(
+                "{}: the login was rejected ({e}). Sign in again under Settings → AI.",
+                self.who()
+            )),
+            _ => net_err(self.who(), e),
         }
     }
 
@@ -647,7 +730,16 @@ fn parse_responses_sse(body: &str, fallback_model: &str) -> Result<CompletionRes
                     text.push_str(d);
                 }
             }
-            "response.completed" | "response.done" | "response.incomplete" => {
+            "response.incomplete" => {
+                let reason = ev
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown reason");
+                return Err(PluginError::Failed(format!(
+                    "ChatGPT subscription: answer was cut off ({reason})"
+                )));
+            }
+            "response.completed" | "response.done" => {
                 let r = ev.get("response").unwrap_or(&Value::Null);
                 if let Some(m) = r.get("model").and_then(Value::as_str) {
                     model = m.to_owned();
@@ -680,7 +772,7 @@ fn parse_responses_sse(body: &str, fallback_model: &str) -> Result<CompletionRes
     {
         text = t;
     }
-    if text.is_empty() && !body.contains("response.completed") {
+    if text.is_empty() && !body.contains("\"response.completed\"") && !body.contains("\"response.done\"") {
         return Err(PluginError::Failed("ChatGPT subscription: unexpected response".into()));
     }
     Ok(CompletionResponse { text, model })
@@ -755,9 +847,18 @@ mod tests {
         fn load(&self) -> Option<OAuthTokens> {
             self.0.lock().unwrap().clone()
         }
-        fn save(&self, t: &OAuthTokens) {
+        fn save(&self, t: &OAuthTokens) -> std::result::Result<(), String> {
             *self.0.lock().unwrap() = Some(t.clone());
+            Ok(())
         }
+    }
+
+    fn mem(t: Option<OAuthTokens>) -> Arc<Mem> {
+        Arc::new(Mem(Mutex::new(t)))
+    }
+
+    fn jwt(claims: Value) -> String {
+        format!("x.{}.y", b64url_encode(claims.to_string().as_bytes()))
     }
 
     fn tokens(account: Option<&str>) -> OAuthTokens {
@@ -767,6 +868,7 @@ mod tests {
             expires_at: now() + 3600,
             account_id: account.map(str::to_owned),
             email: None,
+            refresh_at: 0,
         }
     }
 
@@ -816,6 +918,8 @@ mod tests {
         assert_eq!((c.as_deref(), s.as_deref()), (Some("abc"), Some("st1")));
         let (c, s) = parse_redirect("  code=abc%2Fd&state=st ");
         assert_eq!((c.as_deref(), s.as_deref()), (Some("abc/d"), Some("st")));
+        let (c, s) = parse_redirect("localhost:1455/auth/callback?code=abc&state=st2");
+        assert_eq!((c.as_deref(), s.as_deref()), (Some("abc"), Some("st2")));
         let (c, s) = parse_redirect("abc#st");
         assert_eq!((c.as_deref(), s.as_deref()), (Some("abc"), Some("st")));
         assert_eq!(parse_redirect("abc"), (Some("abc".into()), None));
@@ -830,11 +934,14 @@ mod tests {
                 .to_string()
                 .contains("access_denied")
         );
+        let no_state = "http://localhost:54545/callback?code=abc";
+        assert!(
+            finish_login(&p, no_state, &NetConfig::default()).unwrap_err().to_string().contains("another")
+        );
     }
 
     #[test]
     fn codex_tokens_read_account_and_email_from_jwts() {
-        let jwt = |claims: Value| format!("x.{}.y", b64url_encode(claims.to_string().as_bytes()));
         let access = jwt(json!({CODEX_JWT_CLAIM: {"chatgpt_account_id": "acct-1"}}));
         let id = jwt(json!({"email": "a@b.c"}));
         let t = codex_tokens(
@@ -844,7 +951,8 @@ mod tests {
         .unwrap();
         assert_eq!(t.account_id.as_deref(), Some("acct-1"));
         assert_eq!(t.email.as_deref(), Some("a@b.c"));
-        assert!(!format!("{t:?}").contains("acc"), "debug output hides tokens");
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains(&t.access) && !dbg.contains("refresh:"), "{dbg}");
         assert_eq!(OAuthTokens::from_json(&t.to_json()), Some(t));
     }
 
@@ -909,5 +1017,142 @@ mod tests {
             &NetConfig::default(),
         );
         assert!(auth.tokens().unwrap_err().to_string().contains("not signed in"));
+    }
+
+    #[test]
+    fn claude_code_exchange_sends_verifier() {
+        let srv = MockServer::start(vec![Reply::json(
+            200,
+            r#"{"access_token":"sk-ant-oat-1","refresh_token":"rt-1","expires_in":28800,"account":{"email_address":"me@x.y"}}"#,
+        )]);
+        let p = start_login(Subscription::Claude).unwrap().with_token_url(&srv.url("/token"));
+        let pasted = format!("{CLAUDE_REDIRECT_URI}?code=the-code&state={}", p.state);
+        let t = finish_login(&p, &pasted, &NetConfig::default()).unwrap();
+        assert_eq!((t.access.as_str(), t.refresh.as_str()), ("sk-ant-oat-1", "rt-1"));
+        assert_eq!(t.email.as_deref(), Some("me@x.y"));
+        assert!(t.fresh(now()) && !t.fresh(t.expires_at - 60));
+        let b = srv.requests()[0].json();
+        assert_eq!(b["grant_type"], "authorization_code");
+        assert_eq!(b["code"], "the-code");
+        assert_eq!(b["code_verifier"], p.verifier);
+        assert_eq!(b["redirect_uri"], CLAUDE_REDIRECT_URI);
+        assert_eq!(b["client_id"], CLAUDE_CLIENT_ID);
+    }
+
+    #[test]
+    fn codex_code_exchange_is_form_encoded() {
+        let access = jwt(json!({CODEX_JWT_CLAIM: {"chatgpt_account_id": "acct-9"}}));
+        let srv = MockServer::start(vec![Reply::json(
+            200,
+            &json!({"access_token": access, "refresh_token": "rt", "expires_in": 100}).to_string(),
+        )]);
+        let p = start_login(Subscription::Codex).unwrap().with_token_url(&srv.url("/token"));
+        let t = finish_login(&p, &format!("code=c1&state={}", p.state), &NetConfig::default()).unwrap();
+        assert_eq!(t.account_id.as_deref(), Some("acct-9"));
+        assert!(t.refresh_at < t.expires_at && t.refresh_at > now(), "short tokens refresh at half-life");
+        let r = &srv.requests()[0];
+        assert_eq!(r.header("content-type").as_deref(), Some("application/x-www-form-urlencoded"));
+        let form: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(r.body_str().as_bytes()).into_owned().collect();
+        assert_eq!(form["grant_type"], "authorization_code");
+        assert_eq!(form["code"], "c1");
+        assert_eq!(form["code_verifier"], p.verifier);
+        assert_eq!(form["redirect_uri"], CODEX_REDIRECT_URI);
+    }
+
+    #[test]
+    fn expired_token_is_refreshed_and_rotation_saved() {
+        let srv = MockServer::start(vec![Reply::json(
+            200,
+            r#"{"access_token":"acc-2","refresh_token":"ref-2","expires_in":3600}"#,
+        )]);
+        let mut old = tokens(None);
+        old.expires_at = now() + 10;
+        old.email = Some("me@x.y".into());
+        let store = mem(Some(old));
+        let auth = SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default())
+            .with_token_url(&srv.url("/token"));
+        let t = auth.tokens().unwrap();
+        assert_eq!((t.access.as_str(), t.refresh.as_str()), ("acc-2", "ref-2"));
+        assert_eq!(store.load().unwrap(), t, "rotated tokens are saved");
+        assert_eq!(t.email.as_deref(), Some("me@x.y"), "email kept");
+        let b = srv.requests()[0].json();
+        assert_eq!(b["grant_type"], "refresh_token");
+        assert_eq!(b["refresh_token"], "ref");
+        auth.tokens().unwrap();
+        assert_eq!(srv.requests().len(), 1, "fresh token is cached");
+    }
+
+    #[test]
+    fn rejected_refresh_asks_to_sign_in_again_and_keeps_store() {
+        let srv = MockServer::start(vec![Reply::json(400, r#"{"error":"invalid_grant"}"#)]);
+        let mut old = tokens(None);
+        old.expires_at = 0;
+        let store = mem(Some(old.clone()));
+        let auth = SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default())
+            .with_token_url(&srv.url("/token"));
+        assert!(auth.tokens().unwrap_err().to_string().contains("Sign in again"));
+        assert_eq!(store.load(), Some(old));
+    }
+
+    #[test]
+    fn unauthorized_refreshes_once_then_retries() {
+        let api = MockServer::start(vec![
+            Reply::json(401, r#"{"error":{"message":"expired"}}"#),
+            Reply::json(200, r#"{"model":"c","content":[{"type":"text","text":"ok"}]}"#),
+        ]);
+        let tok = MockServer::start(vec![Reply::json(
+            200,
+            r#"{"access_token":"acc-2","refresh_token":"ref-2","expires_in":3600}"#,
+        )]);
+        let store = mem(Some(tokens(None)));
+        let auth = Arc::new(
+            SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default())
+                .with_token_url(&tok.url("/token")),
+        );
+        let p = SubscriptionProvider::with_base(auth, &api.base(), &NetConfig::default());
+        assert_eq!(p.complete(&req()).unwrap().text, "ok");
+        let reqs = api.requests();
+        assert_eq!(reqs[0].header("authorization").as_deref(), Some("Bearer acc"));
+        assert_eq!(reqs[1].header("authorization").as_deref(), Some("Bearer acc-2"));
+        assert_eq!(tok.requests().len(), 1);
+        assert_eq!(store.load().unwrap().refresh, "ref-2");
+    }
+
+    #[test]
+    fn unauthorized_uses_token_refreshed_elsewhere_and_stops_after_one_retry() {
+        let api = MockServer::start(vec![Reply::json(401, "{}"), Reply::json(401, "{}")]);
+        let store = mem(Some(tokens(None)));
+        let auth =
+            Arc::new(SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default()));
+        auth.tokens().unwrap();
+        // Another instance rotated the login meanwhile: use it, no refresh call.
+        let mut newer = tokens(None);
+        newer.access = "acc-new".into();
+        newer.refresh = "ref-new".into();
+        store.save(&newer).unwrap();
+        let p = SubscriptionProvider::with_base(auth, &api.base(), &NetConfig::default());
+        let err = p.complete(&req()).unwrap_err().to_string();
+        assert!(err.contains("Sign in again"), "{err}");
+        assert_eq!(api.requests()[1].header("authorization").as_deref(), Some("Bearer acc-new"));
+        assert_eq!(api.requests().len(), 2);
+        assert_eq!(store.load().unwrap(), newer, "stored login untouched");
+    }
+
+    #[test]
+    fn signed_out_login_is_not_brought_back() {
+        let store = mem(Some(tokens(None)));
+        let auth = SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default());
+        auth.tokens().unwrap();
+        *store.0.lock().unwrap() = None;
+        assert!(auth.get(Some("acc")).unwrap_err().to_string().contains("not signed in"));
+        assert!(store.load().is_none());
+    }
+
+    #[test]
+    fn incomplete_answer_is_an_error() {
+        let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Ha\"}\n\
+                   data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n";
+        assert!(parse_responses_sse(sse, "m").unwrap_err().to_string().contains("max_output_tokens"));
     }
 }
