@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { OverlayWindow } from "./windows/Overlay";
 import { QuickWindow } from "./windows/Quick";
+import { RegionWindow } from "./windows/Region";
 import "./styles.css";
 import "./styles/shell.css";
 import "./styles/ai.css";
@@ -21,6 +22,8 @@ function Root() {
       return <OverlayWindow />;
     case "quick":
       return <QuickWindow />;
+    case "region":
+      return <RegionWindow />;
     case "settings":
       return <App initialPage="settings" standalone />;
     default:

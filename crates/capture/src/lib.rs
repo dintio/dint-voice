@@ -34,6 +34,7 @@ mod manifest;
 mod mic;
 mod session;
 mod source;
+pub mod system;
 pub mod testing;
 mod watcher;
 mod wav;
@@ -53,6 +54,7 @@ pub use session::{
     SharedSession, StartOutcome, Ticker, TrackSpec, spawn_ticker,
 };
 pub use source::{OpenedSource, PlainSource, SessionSource, SourceEvent, SourceEventSink, choose_device};
+pub use system::{SYSTEM_SOURCE_ID, SystemAudioStatus, system_audio_source, system_audio_status};
 pub use watcher::{DeviceChange, DeviceWatcher};
 pub use wav::{
     AudioTrackWriter, FileFactory, FinishedTrack, FlushPolicy, MediaFile, RepairedWav, TrackWriter,
