@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::api::{ControlApi, dispatch};
 use crate::instance::Endpoint;
 use crate::protocol::{ControlError, DEFAULT_MAX_MESSAGE_BYTES, ErrorKind, decode_request, encode_response};
-use crate::wire::{Line, read_line, write_line};
+use crate::wire::{Line, read_line, set_timeouts, write_line};
 
 /// Server limits.
 #[derive(Debug, Clone)]
@@ -194,8 +194,8 @@ fn same_user(stream: &Stream) -> bool {
 }
 
 fn handle_connection(stream: Stream, api: &dyn ControlApi, config: &ServerConfig) -> io::Result<()> {
-    stream.set_recv_timeout(Some(config.idle_timeout))?;
-    stream.set_send_timeout(Some(config.write_timeout))?;
+    // Without timeouts (Windows named pipes) an idle client keeps its slot until it disconnects.
+    set_timeouts(&stream, config.idle_timeout, config.write_timeout)?;
     let mut reader = BufReader::new(stream);
     if !same_user(reader.get_ref()) {
         let err = ControlError::new(ErrorKind::Unauthorized, "peer is not the same user");

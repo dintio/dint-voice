@@ -2,11 +2,11 @@
 
 use std::io::{self, BufReader};
 use std::path::Path;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use interprocess::ConnectWaitMode;
-use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::{ConnectOptions, Stream};
 use serde_json::json;
 
@@ -15,7 +15,7 @@ use crate::protocol::{
     ControlError, ControlRequest, ControlResponse, DEFAULT_MAX_MESSAGE_BYTES, ErrorKind, PROTOCOL_VERSION,
     decode_response, encode_request,
 };
-use crate::wire::{Line, read_line, write_line};
+use crate::wire::{Line, read_line, set_timeouts, write_line};
 
 /// Default timeout for quick control requests.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,8 +75,19 @@ impl IpcClient {
         let deadline = Instant::now() + timeout;
         let stream = self.connect(deadline)?;
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        stream.set_recv_timeout(Some(remaining))?;
-        stream.set_send_timeout(Some(remaining))?;
+        if set_timeouts(&stream, remaining, remaining)? {
+            return Self::exchange(stream, req);
+        }
+        // No I/O timeouts on this transport (Windows named pipes): wait on a helper
+        // thread. On timeout it is left blocked; it ends when the app closes the pipe.
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().name("dint-ipc-call".into()).spawn(move || {
+            let _ = tx.send(Self::exchange(stream, req));
+        })?;
+        rx.recv_timeout(remaining).unwrap_or(Err(IpcError::Timeout))
+    }
+
+    fn exchange(stream: Stream, req: ControlRequest) -> Result<ControlResponse, IpcError> {
         let mut reader = BufReader::new(stream);
 
         let hello = !matches!(req, ControlRequest::Hello { .. });
@@ -89,17 +100,16 @@ impl IpcClient {
         write_line(reader.get_mut(), &batch).map_err(map_io)?;
 
         if hello {
-            match self.read_response(&mut reader, 0)? {
+            match Self::read_response(&mut reader, 0)? {
                 Ok(ControlResponse::Hello { .. }) => {}
                 Ok(_) => return Err(IpcError::Protocol("unexpected hello answer".into())),
                 Err(e) => return Err(IpcError::Remote(e)),
             }
         }
-        self.read_response(&mut reader, 1)?.map_err(IpcError::Remote)
+        Self::read_response(&mut reader, 1)?.map_err(IpcError::Remote)
     }
 
     fn read_response(
-        &self,
         reader: &mut BufReader<Stream>,
         id: u64,
     ) -> Result<Result<ControlResponse, ControlError>, IpcError> {

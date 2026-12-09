@@ -2,6 +2,22 @@
 
 use std::io::{self, BufRead, Write};
 
+/// Applies I/O timeouts where the transport supports them. Windows named pipes
+/// do not (`Unsupported`); callers then need another way to bound waits.
+/// Returns whether the timeouts are in effect.
+pub(crate) fn set_timeouts(
+    stream: &interprocess::local_socket::Stream,
+    recv: std::time::Duration,
+    send: std::time::Duration,
+) -> io::Result<bool> {
+    use interprocess::local_socket::traits::Stream as _;
+    match stream.set_recv_timeout(Some(recv)).and_then(|()| stream.set_send_timeout(Some(send))) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Outcome of [`read_line`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Line {
