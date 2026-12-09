@@ -532,6 +532,7 @@ impl ControlApi for AppControl {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct CliInfo {
     /// The `dint` binary next to the app, when present.
     pub path: Option<String>,

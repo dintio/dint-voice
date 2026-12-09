@@ -288,6 +288,7 @@ pub fn retention_due(last: Option<OffsetDateTime>, now: OffsetDateTime) -> bool 
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct RetentionResult {
     pub deleted_files: usize,
     pub freed_bytes: u64,
@@ -358,6 +359,8 @@ fn protected_ids(app: &AppHandle) -> std::collections::HashSet<uuid::Uuid> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Waveform")]
 pub struct WaveformDto {
     pub duration_ms: u64,
     /// `[min, max]` pairs in `-1..1`, `width` buckets.
@@ -447,6 +450,8 @@ use crate::meetings::screen::camera;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "CameraDevice")]
 pub struct CameraDeviceDto {
     pub id: String,
     pub name: String,
@@ -515,6 +520,8 @@ fn region_done(app: AppHandle, rect: Option<crate::meetings::screen::RegionArg>)
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "StorageInfo")]
 pub struct StorageDto {
     pub free_bytes: Option<u64>,
     pub audio_dir: String,

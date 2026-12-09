@@ -97,6 +97,8 @@ pub fn iso(t: OffsetDateTime) -> String {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Dictation")]
 pub struct DictationDto {
     pub id: String,
     pub created_at: String,
@@ -127,12 +129,16 @@ impl From<Dictation> for DictationDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Meeting")]
 pub struct MeetingDto {
     pub id: String,
     pub title: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[ts(type = "\"recording\" | \"processing\" | \"ready\" | \"interrupted\" | \"failed\"")]
     pub status: &'static str,
+    #[ts(type = "\"desktop\" | \"phone\" | \"import\"")]
     pub source: &'static str,
 }
 
@@ -152,6 +158,8 @@ impl From<Meeting> for MeetingDto {
 /// One search hit. `snippet` marks matches with `[` and `]`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SearchHit")]
 pub enum SearchHitDto {
     Dictation { id: String, snippet: String, created_at: Option<String>, target_app: Option<String> },
     Segment { meeting_id: String, meeting_title: Option<String>, start_ms: u64, snippet: String },
@@ -159,6 +167,8 @@ pub enum SearchHitDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Plugin")]
 pub struct PluginDto {
     pub id: String,
     pub name: String,
@@ -192,6 +202,8 @@ impl From<&PluginInfo> for PluginDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SkippedPlugin")]
 pub struct SkippedDto {
     pub path: String,
     pub id: Option<String>,
@@ -224,6 +236,8 @@ impl From<&Skipped> for SkippedDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Plugins")]
 pub struct PluginsDto {
     pub loaded: Vec<PluginDto>,
     pub skipped: Vec<SkippedDto>,
@@ -232,6 +246,7 @@ pub struct PluginsDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct AppInfo {
     pub name: &'static str,
     pub version: &'static str,
@@ -544,6 +559,9 @@ pub fn set_setting_impl(state: &AppState, key: &str, value: &Value) -> CmdResult
 /// Filter from the UI. Dates are ISO 8601 (`2026-12-09` or full RFC 3339).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryFilter")]
+#[ts(optional_fields)]
 pub struct HistoryFilterDto {
     pub search: Option<String>,
     pub voice_mode: Option<String>,
@@ -584,6 +602,8 @@ impl HistoryFilterDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryItem")]
 pub struct HistoryItemDto {
     #[serde(flatten)]
     pub dictation: DictationDto,
@@ -608,6 +628,8 @@ impl From<dint_store::HistoryItem> for HistoryItemDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryPage")]
 pub struct HistoryPageDto {
     pub items: Vec<HistoryItemDto>,
     pub total: u64,
@@ -618,9 +640,12 @@ pub struct HistoryPageDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "TextVersion")]
 pub struct TextVersionDto {
     pub seq: i64,
     pub text: String,
+    #[ts(type = "\"original\" | \"edit\" | \"llm\" | \"retranscribe\" | \"sync\"")]
     pub source: &'static str,
     pub created_at: String,
 }
@@ -837,20 +862,27 @@ pub async fn export_dictations(
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "DictionaryEntry")]
 pub struct DictionaryEntryDto {
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub id: Option<String>,
     pub term: String,
     #[serde(default)]
     pub variants: Vec<String>,
     #[serde(default)]
+    #[ts(as = "Option<_>", optional)]
     pub learned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Snippet")]
 pub struct SnippetDto {
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub id: Option<String>,
     pub trigger: String,
     pub expansion: String,
@@ -858,6 +890,8 @@ pub struct SnippetDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Vocabulary")]
 pub struct VocabularyDto {
     pub dictionary: Vec<DictionaryEntryDto>,
     pub snippets: Vec<SnippetDto>,
@@ -1032,6 +1066,7 @@ pub fn vocabulary_to_csv(v: &VocabularyDto) -> String {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct CsvImport {
     pub terms: usize,
     pub snippets: usize,

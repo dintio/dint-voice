@@ -63,6 +63,8 @@ pub const MACOS_PERMISSION_MESSAGE: &str = "System audio needs the screen record
 /// Whether system audio can be captured here, and why not.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(rename = "SystemAudioAvailability"))]
 pub enum SystemAudioStatus {
     Available,
     /// Needs a permission the user has not granted yet.

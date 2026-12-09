@@ -16,7 +16,7 @@ use dint_video::{CameraRecorder, CameraTrackWriter, Codec, Encoder as _, FfmpegE
 use serde::Serialize;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
-use super::super::{DEVICE_ID, lock, meter, relative_to, setting, video_dir, year_month};
+use super::super::{DEVICE_ID, FinishedPayload, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::state::AppState;
 
 /// Event with a [`CameraStatusDto`] (about 5×/s while recording).
@@ -231,6 +231,8 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
 /// Live state for the UI.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "CameraStatus")]
 pub struct CameraStatusDto {
     /// `idle`, `arming`, `recording`, `finalizing`, `processing`, …
     pub state: String,
@@ -326,7 +328,7 @@ fn abort_camera(app: &AppHandle, id: Id<Recording>, code: &str, message: &str) {
         STATUS_EVENT,
         CameraStatusDto { state: "idle".into(), error: Some(message.to_owned()), ..Default::default() },
     );
-    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": id.to_string(), "error": message }));
+    let _ = app.emit(FINISHED_EVENT, FinishedPayload::failed(id, message));
 }
 
 /// Stop the camera recording; the file is muxed and saved in the background.
@@ -428,7 +430,7 @@ fn stop_camera(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
             tracing::warn!("saving camera video row: {e}");
         }
         let _ = app2.emit(STATUS_EVENT, CameraStatusDto { state: "idle".into(), ..Default::default() });
-        let _ = app2.emit(FINISHED_EVENT, serde_json::json!({ "id": rid.to_string() }));
+        let _ = app2.emit(FINISHED_EVENT, FinishedPayload::done(rid));
     });
     Ok(())
 }

@@ -185,6 +185,8 @@ impl LiveTrack {
 /// Draft segment as sent to the UI.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "LiveSegment")]
 pub struct LiveSegmentDto {
     pub id: String,
     pub start_ms: u64,
@@ -199,6 +201,7 @@ pub struct LiveSegmentDto {
 /// Payload of [`TRANSCRIPT_EVENT`].
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct LiveTranscriptEvent {
     pub meeting_id: String,
     pub segments: Vec<LiveSegmentDto>,

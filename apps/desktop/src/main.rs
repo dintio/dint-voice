@@ -30,6 +30,8 @@ mod macros;
 
 mod ai;
 mod commands;
+#[cfg(test)]
+mod contract;
 mod control;
 mod dictation;
 mod lifecycle;

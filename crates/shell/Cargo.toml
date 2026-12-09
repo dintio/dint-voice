@@ -10,7 +10,12 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# TypeScript bindings for the desktop IPC contract (`ts_rs::TS` derives).
+ts = ["dep:ts-rs"]
+
 [dependencies]
+ts-rs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

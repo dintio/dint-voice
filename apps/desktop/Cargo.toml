@@ -22,21 +22,21 @@ tauri-build = { version = "2", features = [] }
 dint-core.workspace = true
 dint-store.workspace = true
 dint-plugin.workspace = true
-dint-capture.workspace = true
+dint-capture = { workspace = true, features = ["ts"] }
 dint-engine.workspace = true
 dint-shortcuts.workspace = true
 dint-insertion.workspace = true
 dint-dictation.workspace = true
-dint-shell.workspace = true
+dint-shell = { workspace = true, features = ["ts"] }
 dint-ipc.workspace = true
 dint-secrets.workspace = true
 dint-net.workspace = true
-dint-llm.workspace = true
+dint-llm = { workspace = true, features = ["ts"] }
 dint-notify.workspace = true
 dint-diag.workspace = true
-dint-probe.workspace = true
+dint-probe = { workspace = true, features = ["ts"] }
 dint-media.workspace = true
-dint-modes.workspace = true
+dint-modes = { workspace = true, features = ["ts"] }
 dint-sync.workspace = true
 dint-clipboard.workspace = true
 dint-video.workspace = true
@@ -46,6 +46,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
+ts-rs.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }

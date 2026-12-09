@@ -182,6 +182,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Provider")]
 pub struct ProviderDto {
     pub id: &'static str,
     pub name: &'static str,
@@ -235,6 +237,8 @@ fn provider_dtos() -> Vec<ProviderDto> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "AiState")]
 pub struct AiSettingsDto {
     pub settings: AiSettings,
     pub providers: Vec<ProviderDto>,
@@ -332,6 +336,8 @@ pub async fn delete_api_key(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ModelInfo")]
 pub struct ModelDto {
     pub id: String,
     pub name: String,
@@ -373,6 +379,7 @@ pub async fn list_models(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct TestResult {
     pub ok: bool,
     pub message: String,
@@ -480,6 +487,8 @@ fn management(shared: &AiShared) -> Result<CliProxyManagement, String> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "LoginStart")]
 pub struct LoginStartDto {
     pub state: String,
     pub url: String,
@@ -525,6 +534,8 @@ pub async fn cliproxy_remove(state: State<'_, AppState>, name: String) -> CmdRes
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ModesState")]
 pub struct ModesDto {
     pub modes: Vec<VoiceMode>,
     pub builtin_ids: Vec<&'static str>,
@@ -599,6 +610,7 @@ pub async fn save_rules(state: State<'_, AppState>, rules: Vec<AppRule>) -> CmdR
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ImportResult {
     pub modes: usize,
     pub rules: usize,
@@ -651,6 +663,7 @@ pub async fn import_modes(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 /// Returns the TOML; `path` is the written file, if any.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ExportResult {
     pub toml: String,
     pub path: Option<String>,
@@ -719,6 +732,7 @@ pub async fn set_mode_override(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ModeTestResult {
     pub prompt: Option<String>,
     pub output: Option<String>,
