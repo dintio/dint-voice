@@ -923,7 +923,7 @@ fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, Strin
 fn fail_meeting(app: &AppHandle, id: Id<Meeting>, err: &str) {
     tracing::warn!(meeting = %id, "meeting processing failed: {err}");
     let _ = app.state::<AppState>().store().set_meeting_status(id, MeetingStatus::Failed, None);
-    let _ = app.emit(FINISHED_EVENT, FinishedPayload::failed(id, &err));
+    let _ = app.emit(FINISHED_EVENT, FinishedPayload::failed(id, err));
 }
 
 /// Transcribe + summarise; meeting ends `ready` or `failed`.
