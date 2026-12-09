@@ -1,4 +1,5 @@
-// Wizard strings in English and Dutch (`ui.language`).
+// Wizard strings (`ui.language`). English and Dutch are translated; any other
+// language can be picked and falls back to English text.
 import { createContext, useContext } from "react";
 import type { UiLanguage } from "./api";
 
@@ -28,6 +29,8 @@ const en = {
   "welcome.privacy": "Local-first and private",
   "welcome.privacyText": "Speech recognition runs on this device. Nothing leaves your computer unless you turn on a cloud service yourself.",
   "welcome.language": "App language",
+  "welcome.otherLanguage": "Other language…",
+  "welcome.untranslated": "Not translated yet, the app shows English text for now.",
   "welcome.time": "Setup takes about two minutes. Every step can be skipped and changed later in Settings.",
   // permissions
   "perm.title": "Permissions",
@@ -168,6 +171,8 @@ const nl: Record<StringKey, string> = {
   "welcome.privacy": "Lokaal en privé",
   "welcome.privacyText": "Spraakherkenning draait op dit apparaat. Er verlaat niets je computer, tenzij je zelf een clouddienst aanzet.",
   "welcome.language": "Taal van de app",
+  "welcome.otherLanguage": "Andere taal…",
+  "welcome.untranslated": "Nog niet vertaald, de app toont voorlopig Engelse tekst.",
   "welcome.time": "De installatie duurt ongeveer twee minuten. Elke stap is over te slaan en later te wijzigen in Instellingen.",
   "perm.title": "Toestemmingen",
   "perm.lead": "Dint Voice vraagt alleen wat nodig is. De status werkt live bij.",
@@ -275,13 +280,26 @@ const nl: Record<StringKey, string> = {
   "common.error": "Er ging iets mis: {e}",
 };
 
-const STRINGS: Record<UiLanguage, Record<StringKey, string>> = { en, nl };
+const STRINGS: Partial<Record<UiLanguage, Record<StringKey, string>>> = { en, nl };
+
+/** UI languages with translations. */
+export const TRANSLATED_LANGUAGES = Object.keys(STRINGS);
+export const isTranslated = (lang: UiLanguage) => TRANSLATED_LANGUAGES.includes(lang);
+
+/** ISO 639-1 codes: every language the app language picker offers. */
+export const ALL_LANGUAGES = (
+  "aa ab af ak am an ar as av ay az ba be bg bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es " +
+  "et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it iu ja jv ka kg " +
+  "ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl " +
+  "nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv " +
+  "sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu"
+).split(" ");
 
 export type T = (key: StringKey, vars?: Record<string, string | number>) => string;
 
 export function translator(lang: UiLanguage): T {
   return (key, vars) => {
-    let s = STRINGS[lang][key] ?? en[key] ?? key;
+    let s = STRINGS[lang]?.[key] ?? en[key] ?? key;
     if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
     return s;
   };
@@ -300,3 +318,6 @@ export function languageName(code: string, lang: UiLanguage): string {
   }
   return code.toUpperCase();
 }
+
+/** Language name in that language itself, e.g. "nl" → "Nederlands", "de" → "Deutsch". */
+export const nativeLanguageName = (code: string) => languageName(code, code);
