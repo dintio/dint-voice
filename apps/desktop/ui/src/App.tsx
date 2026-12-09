@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, type AppInfo } from "./api";
 import { useUpdater } from "./updates";
 import { StatusPill } from "./components/StatusPill";
@@ -8,7 +9,7 @@ import { MeetingsPage } from "./pages/Meetings";
 import { PluginsPage } from "./pages/Plugins";
 import { SettingsPage } from "./pages/Settings";
 
-type Page = "dictations" | "meetings" | "plugins" | "settings";
+export type Page = "dictations" | "meetings" | "plugins" | "settings";
 
 const PAGES: { id: Page; label: string; icon: string }[] = [
   { id: "dictations", label: "Dictations", icon: "M4 6h16M4 12h16M4 18h10" },
@@ -21,10 +22,25 @@ const PAGES: { id: Page; label: string; icon: string }[] = [
   },
 ];
 
-export function App() {
-  const [page, setPage] = useState<Page>("dictations");
+export function App({ initialPage = "dictations", standalone = false }: { initialPage?: Page; standalone?: boolean }) {
+  const [page, setPage] = useState<Page>(initialPage);
+  void standalone;
   const [info, setInfo] = useState<AppInfo | null>(null);
   const updater = useUpdater(info);
+
+  // The backend can ask the main window to show a page (tray, deep links).
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<string>("navigate", (e) => {
+      const p = e.payload.split("/")[0] as Page;
+      if (PAGES.some((x) => x.id === p)) setPage(p);
+    }).then((u) => (disposed ? u() : (unlisten = u)));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     api.appInfo().then(setInfo).catch((e) => console.error("app_info failed", e));

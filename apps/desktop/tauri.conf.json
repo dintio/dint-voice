@@ -18,12 +18,14 @@
         "height": 660,
         "minWidth": 720,
         "minHeight": 480,
-        "center": true
+        "center": true,
+        "visible": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
-    }
+      "csp": "default-src 'self'; img-src 'self' asset: data: dint-media: http://dint-media.localhost; media-src 'self' dint-media: http://dint-media.localhost; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost dint-media: http://dint-media.localhost"
+    },
+    "macOSPrivateApi": true
   },
   "bundle": {
     "active": true,
@@ -32,7 +34,7 @@
     "category": "Productivity",
     "shortDescription": "Live dictation and meeting transcription",
     "longDescription": "Dint Voice: private, local live dictation and meeting transcription.",
-    "copyright": "© Dint",
+    "copyright": "\u00a9 Dint",
     "license": "MIT",
     "icon": [
       "icons/32x32.png",
@@ -53,6 +55,13 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRCMTU5QUUzNUZCQkU4RDgKUldUWTZMdGY0NW9WUy9ISDZhRnBCUm9vZXI5MjdEOTlHeitwZ0pmbGtsY3AzWG04VllXTytiS1cK",
       "windows": {
         "installMode": "passive"
+      }
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "dint"
+        ]
       }
     }
   }

@@ -27,15 +27,31 @@ dint-engine.workspace = true
 dint-shortcuts.workspace = true
 dint-insertion.workspace = true
 dint-dictation.workspace = true
+dint-shell.workspace = true
+dint-ipc.workspace = true
+dint-secrets.workspace = true
+dint-net.workspace = true
+dint-llm.workspace = true
+dint-notify.workspace = true
+dint-diag.workspace = true
+dint-probe.workspace = true
+dint-media.workspace = true
+dint-modes.workspace = true
+dint-sync.workspace = true
+dint-clipboard.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

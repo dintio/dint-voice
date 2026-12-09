@@ -16,6 +16,18 @@ use time::format_description::well_known::Rfc3339;
 use crate::plugins::{self, DISABLED_BUILTIN_KEY, ENABLED_KEY, NOT_ENABLED, Skipped};
 use crate::state::AppState;
 
+module_commands!(
+    app_info,
+    list_dictations,
+    search,
+    delete_dictation,
+    list_meetings,
+    list_plugins,
+    set_plugin_enabled,
+    get_settings,
+    set_setting,
+);
+
 /// Settings key: check for updates automatically on startup.
 pub const AUTO_CHECK_KEY: &str = "updates.auto_check";
 /// Settings returned by `get_settings` without keys.

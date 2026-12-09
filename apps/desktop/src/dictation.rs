@@ -15,6 +15,18 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::{CmdError, CmdResult, DictationDto};
 use crate::state::AppState;
 
+module_commands!(
+    dictation_status,
+    start_dictation,
+    stop_dictation,
+    cancel_dictation,
+    apply_dictation_settings,
+    dictation_setup,
+    request_accessibility,
+    download_model,
+    cancel_download,
+);
+
 /// Event name the UI listens to.
 pub const STATUS_EVENT: &str = "dictation-status";
 /// Event with model download progress.
@@ -82,6 +94,8 @@ pub fn emit_status(app: &AppHandle, status: DictationStatus) {
     if let Some(cell) = app.try_state::<StatusCell>() {
         *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
     }
+    crate::windows::on_dictation_status(app, &status);
+    crate::ops::on_dictation_status(app, &status);
     if let Err(e) = app.emit(STATUS_EVENT, status) {
         tracing::warn!(%e, "emitting dictation status failed");
     }
