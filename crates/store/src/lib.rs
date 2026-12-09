@@ -23,8 +23,9 @@ mod uploads;
 mod vocabulary;
 mod voice_modes;
 
-use std::path::Path;
-use std::sync::{Mutex, mpsc};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
@@ -47,10 +48,29 @@ const MIGRATIONS: &[M<'static>] = &[
     M::up(include_str!("../migrations/0002_recordings_jobs_modes_sync.sql")),
 ];
 
+type WatcherList = Mutex<Vec<mpsc::Sender<SettingsChanged>>>;
+type Watchers = Arc<WatcherList>;
+
 pub struct Store {
     conn: Connection,
-    /// Receivers of [`SettingsChanged`] (see [`Store::subscribe_settings`]).
-    watchers: Mutex<Vec<mpsc::Sender<SettingsChanged>>>,
+    /// Receivers of [`SettingsChanged`] (see [`Store::subscribe_settings`]),
+    /// shared by every handle on the same database file.
+    watchers: Watchers,
+}
+
+/// Watcher list per database file, so a write through one handle (e.g. the
+/// sync worker's) reaches subscribers of another (the app's).
+fn shared_watchers(path: &Path) -> Watchers {
+    static ALL: OnceLock<Mutex<HashMap<PathBuf, Weak<WatcherList>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut all = ALL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|_, w| w.strong_count() > 0);
+    if let Some(w) = all.get(&key).and_then(Weak::upgrade) {
+        return w;
+    }
+    let w = Watchers::default();
+    all.insert(key, Arc::downgrade(&w));
+    w
 }
 
 impl Store {
@@ -63,7 +83,7 @@ impl Store {
         configure(&conn)?;
         migrations().to_latest(&mut conn)?;
         tracing::debug!(path = %path.display(), "store opened");
-        Ok(Self::from_conn(conn))
+        Ok(Self { conn, watchers: shared_watchers(path) })
     }
 
     /// Read-only handle for UI queries while another handle writes.
@@ -73,7 +93,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(Self::from_conn(conn))
+        Ok(Self { conn, watchers: shared_watchers(path) })
     }
 
     /// In-memory database, for tests and previews.
@@ -81,11 +101,7 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         configure(&conn)?;
         migrations().to_latest(&mut conn)?;
-        Ok(Self::from_conn(conn))
-    }
-
-    fn from_conn(conn: Connection) -> Self {
-        Self { conn, watchers: Mutex::new(Vec::new()) }
+        Ok(Self { conn, watchers: Watchers::default() })
     }
 
     /// Crash recovery. Call once at startup, before any recording starts:

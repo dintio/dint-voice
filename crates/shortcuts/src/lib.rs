@@ -41,7 +41,7 @@ pub const SOURCE_ID: &str = "global";
 
 /// Default push-to-talk binding for this platform.
 pub fn default_binding() -> &'static str {
-    if cfg!(target_os = "macos") { "right_option" } else { "ctrl+alt+space" }
+    dint_core::DEFAULT_DICTATION_SHORTCUT
 }
 
 pub struct GlobalShortcuts {

@@ -1558,6 +1558,7 @@ dependencies = [
 name = "dint-shortcuts"
 version = "0.1.0"
 dependencies = [
+ "dint-core",
  "dint-plugin",
  "handy-keys",
  "objc2-application-services",

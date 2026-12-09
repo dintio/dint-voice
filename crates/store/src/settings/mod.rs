@@ -1,13 +1,16 @@
 //! Non-secret settings, stored as JSON in the `settings` table (the single
 //! source of truth for preferences).
 //!
-//! Two layers:
-//! * untyped: [`Store::setting`] / [`Store::set_setting`] (kept for existing callers);
-//! * typed: [`SettingKey`] constants in [`keys`], read with [`Store::get`]
-//!   (falls back to the key's default) and written with [`Store::set`].
+//! Every setting is a typed [`SettingKey`] from the registry in [`keys`]
+//! (fixed keys in [`keys::ALL`], variable ones as functions). Read with
+//! [`Store::get`] (falls back to the key's default) and write with
+//! [`Store::set`] (refuses secret-looking values). The generic UI commands
+//! use the type-erased [`Store::get_json`] / [`Store::set_json`], which
+//! validate the value against the key's type. There is no untyped access.
 //!
-//! Every write is broadcast to [`Store::subscribe_settings`] receivers so a
-//! change is active without restart.
+//! Every write is broadcast to [`Store::subscribe_settings`] receivers of
+//! every handle on the same database, so a change (also from sync merges or
+//! another handle) is active without restart.
 
 pub mod keys;
 
@@ -84,9 +87,15 @@ pub trait AnySettingKey: Sync {
     fn key(&self) -> &str;
     fn scope(&self) -> Scope;
     fn default_json(&self) -> serde_json::Value;
+    /// Parse `value` as the key's type and return it re-serialized (e.g. an
+    /// enum string checked against its variants). Errors on a type mismatch.
+    fn normalize(
+        &self,
+        value: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, serde_json::Error>;
 }
 
-impl<T: Serialize> AnySettingKey for SettingKey<T>
+impl<T: Serialize + DeserializeOwned> AnySettingKey for SettingKey<T>
 where
     SettingKey<T>: Sync,
 {
@@ -98,6 +107,12 @@ where
     }
     fn default_json(&self) -> serde_json::Value {
         serde_json::to_value(self.default_value()).unwrap_or(serde_json::Value::Null)
+    }
+    fn normalize(
+        &self,
+        value: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, serde_json::Error> {
+        serde_json::to_value(serde_json::from_value::<T>(value)?)
     }
 }
 
@@ -132,16 +147,16 @@ fn contains_secret(v: &serde_json::Value) -> bool {
 }
 
 impl Store {
-    /// Read a non-secret setting stored as JSON.
-    pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let raw: Option<String> = self
+    fn raw_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
-            .optional()?;
-        raw.map(|s| serde_json::from_str(&s).map_err(Error::from)).transpose()
+            .optional()?)
     }
 
-    pub fn set_setting<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
+    /// Raw write (no type or secret check). Crate-internal: callers go through
+    /// [`Store::set`] / [`Store::set_json`].
+    fn write_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         let json = serde_json::to_string(value)?;
         self.conn.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -155,11 +170,7 @@ impl Store {
     /// Typed read. Missing keys, and stored values that no longer match the
     /// type (e.g. after a schema change), yield the key's default.
     pub fn get<T: DeserializeOwned>(&self, key: &SettingKey<T>) -> Result<T> {
-        let raw: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key.key()], |r| r.get(0))
-            .optional()?;
-        let Some(raw) = raw else { return Ok(key.default_value()) };
+        let Some(raw) = self.raw_setting(key.key())? else { return Ok(key.default_value()) };
         match serde_json::from_str(&raw) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -169,6 +180,15 @@ impl Store {
         }
     }
 
+    /// [`Store::get`] that also falls back to the default on a database error
+    /// (logged). For settings read on hot paths where an error has no better answer.
+    pub fn get_or_default<T: DeserializeOwned>(&self, key: &SettingKey<T>) -> T {
+        self.get(key).unwrap_or_else(|e| {
+            tracing::warn!(key = key.key(), error = %e, "reading setting failed, using default");
+            key.default_value()
+        })
+    }
+
     /// Typed write. Refuses values that look like API keys or tokens
     /// ([`Error::SecretInSettings`]): those belong in the OS keychain.
     pub fn set<T: Serialize>(&self, key: &SettingKey<T>, value: &T) -> Result<()> {
@@ -176,13 +196,46 @@ impl Store {
         if contains_secret(&json) {
             return Err(Error::SecretInSettings { key: key.key().to_owned() });
         }
-        self.set_setting(key.key(), &json)
+        self.write_setting(key.key(), &json)
+    }
+
+    /// Typed read without the type: the stored value as JSON, or the key's
+    /// default when missing or of the wrong type (same rules as [`Store::get`]).
+    pub fn get_json(&self, key: &dyn AnySettingKey) -> Result<serde_json::Value> {
+        let Some(raw) = self.raw_setting(key.key())? else { return Ok(key.default_json()) };
+        let stored = serde_json::from_str(&raw).map_err(Error::from);
+        match stored.and_then(|v| key.normalize(v).map_err(Error::from)) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                tracing::warn!(key = key.key(), error = %e, "stored setting has wrong type, using default");
+                Ok(key.default_json())
+            }
+        }
+    }
+
+    /// Typed write from JSON (generic settings commands): the value must parse
+    /// as the key's type ([`Error::InvalidSetting`]) and must not look like a
+    /// secret ([`Error::SecretInSettings`]). Stores the normalized value.
+    pub fn set_json(&self, key: &dyn AnySettingKey, value: serde_json::Value) -> Result<serde_json::Value> {
+        let value = key
+            .normalize(value)
+            .map_err(|e| Error::InvalidSetting { key: key.key().to_owned(), message: e.to_string() })?;
+        if contains_secret(&value) {
+            return Err(Error::SecretInSettings { key: key.key().to_owned() });
+        }
+        self.write_setting(key.key(), &value)?;
+        Ok(value)
+    }
+
+    /// Whether a value is stored for `key` (vs. falling back to the default).
+    pub fn is_stored(&self, key: &dyn AnySettingKey) -> Result<bool> {
+        Ok(self.raw_setting(key.key())?.is_some())
     }
 
     /// Remove a stored value so the default applies again.
-    pub fn reset_setting(&self, key: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
-        self.notify_settings(vec![key.to_owned()]);
+    pub fn reset(&self, key: &dyn AnySettingKey) -> Result<()> {
+        self.conn.execute("DELETE FROM settings WHERE key = ?1", [key.key()])?;
+        self.notify_settings(vec![key.key().to_owned()]);
         Ok(())
     }
 
@@ -241,12 +294,34 @@ mod tests {
     #[test]
     fn settings_roundtrip() {
         let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.setting::<String>("hotkey").unwrap(), None);
-        s.set_setting("hotkey", "RightOption").unwrap();
-        s.set_setting("languages", &["nl", "en"]).unwrap();
-        s.set_setting("hotkey", "Fn").unwrap();
-        assert_eq!(s.setting::<String>("hotkey").unwrap().as_deref(), Some("Fn"));
-        assert_eq!(s.setting::<Vec<String>>("languages").unwrap().unwrap(), ["nl", "en"]);
+        assert_eq!(s.get(&keys::DICTATION_SHORTCUT).unwrap(), dint_core::DEFAULT_DICTATION_SHORTCUT);
+        s.set(&keys::DICTATION_SHORTCUT, &"right_option".to_owned()).unwrap();
+        s.set(&keys::DICTATION_LANGUAGES, &vec!["nl".to_owned(), "en".to_owned()]).unwrap();
+        s.set(&keys::DICTATION_SHORTCUT, &"fn".to_owned()).unwrap();
+        assert_eq!(s.get(&keys::DICTATION_SHORTCUT).unwrap(), "fn");
+        assert_eq!(s.get(&keys::DICTATION_LANGUAGES).unwrap(), ["nl", "en"]);
+    }
+
+    #[test]
+    fn json_access_validates_against_the_key_type() {
+        use serde_json::json;
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.get_json(&keys::VIDEO_FPS).unwrap(), json!(30));
+        assert_eq!(s.set_json(&keys::VIDEO_FPS, json!(60)).unwrap(), json!(60));
+        assert_eq!(s.get(&keys::VIDEO_FPS).unwrap(), 60);
+        assert!(matches!(s.set_json(&keys::VIDEO_FPS, json!("fast")), Err(Error::InvalidSetting { .. })));
+        assert!(matches!(s.set_json(&keys::VIDEO_FPS, json!(-1)), Err(Error::InvalidSetting { .. })));
+        assert!(matches!(s.set_json(&keys::UI_THEME, json!("blue")), Err(Error::InvalidSetting { .. })));
+        assert_eq!(s.set_json(&keys::RETENTION_AUDIO_DAYS, json!(null)).unwrap(), json!(null));
+        assert!(matches!(
+            s.set_json(&keys::LLM_MODEL, json!("sk-abcdefghijklmnopqrstuvwxyz")),
+            Err(Error::SecretInSettings { .. })
+        ));
+        // A stored value of the wrong type reads as the default.
+        s.write_setting("video.fps", &json!("x")).unwrap();
+        assert_eq!(s.get_json(&keys::VIDEO_FPS).unwrap(), json!(30));
+        s.reset(&keys::VIDEO_FPS).unwrap();
+        assert_eq!(s.get(&keys::VIDEO_FPS).unwrap(), 30);
     }
 
     #[test]
@@ -256,13 +331,12 @@ mod tests {
         assert_eq!(s.get(&keys::LANGUAGE_ENABLED).unwrap(), ["nl", "en"]);
         s.set(&keys::AUTOSTART_ENABLED, &true).unwrap();
         assert!(s.get(&keys::AUTOSTART_ENABLED).unwrap());
-        // Same table as the untyped API.
-        assert_eq!(s.setting::<bool>("autostart.enabled").unwrap(), Some(true));
+        assert_eq!(s.raw_setting("autostart.enabled").unwrap().as_deref(), Some("true"));
 
-        s.set_setting(keys::LLM_CLEANUP_BUDGET_MS.key(), "not a number").unwrap();
+        s.write_setting(keys::LLM_CLEANUP_BUDGET_MS.key(), &"not a number".into()).unwrap();
         assert_eq!(s.get(&keys::LLM_CLEANUP_BUDGET_MS).unwrap(), 2500);
 
-        s.reset_setting("autostart.enabled").unwrap();
+        s.reset(&keys::AUTOSTART_ENABLED).unwrap();
         assert!(!s.get(&keys::AUTOSTART_ENABLED).unwrap());
 
         let win = keys::window("main");
@@ -300,9 +374,28 @@ mod tests {
     }
 
     #[test]
+    fn watchers_see_writes_from_other_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("dint.db");
+        let a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        let rx = a.subscribe_settings();
+        b.set(&keys::UI_THEME, &keys::Theme::Dark).unwrap();
+        assert_eq!(rx.try_recv().unwrap().keys, ["ui.theme"]);
+        let merged =
+            StoredSetting { key: "ui.language".into(), value: "nl".into(), updated_at: dint_core::now() };
+        assert!(b.merge_setting(&merged).unwrap());
+        assert_eq!(rx.try_recv().unwrap().keys, ["ui.language"]);
+        // In-memory stores are separate databases.
+        let c = Store::open_in_memory().unwrap();
+        c.set(&keys::UI_THEME, &keys::Theme::Light).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn merge_is_last_writer_wins() {
         let s = Store::open_in_memory().unwrap();
-        s.set_setting("ui.theme", "dark").unwrap();
+        s.set(&keys::UI_THEME, &keys::Theme::Dark).unwrap();
         let old = StoredSetting {
             key: "ui.theme".into(),
             value: "light".into(),
@@ -311,7 +404,7 @@ mod tests {
         assert!(!s.merge_setting(&old).unwrap());
         let newer = StoredSetting { updated_at: dint_core::now() + time::Duration::hours(1), ..old };
         assert!(s.merge_setting(&newer).unwrap());
-        assert_eq!(s.setting::<String>("ui.theme").unwrap().as_deref(), Some("light"));
+        assert_eq!(s.get(&keys::UI_THEME).unwrap(), keys::Theme::Light);
         assert_eq!(s.stored_settings().unwrap().len(), 1);
     }
 }
