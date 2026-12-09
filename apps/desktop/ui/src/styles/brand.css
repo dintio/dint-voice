@@ -2,11 +2,11 @@
    Base shell styles stay in styles.css; this file only adds classes.
    Note: imported via App.tsx, i.e. before styles.css, so overrides need higher specificity. */
 
-/* Brand palette. Emerald is the identity colour; ivory and charcoal are the grounds.
-   The light emerald variant keeps contrast on charcoal (dark theme). */
+/* Brand palette. Forest green is the identity colour; ivory and charcoal are the grounds.
+   The light green variant keeps contrast on charcoal (dark theme). */
 :root {
-  --brand-emerald: #087f6d;
-  --brand-emerald-light: #2bb39b;
+  --brand-emerald: #1f5a3c;
+  --brand-emerald-light: #5fbf8a;
   --brand-ivory: #f7f4ec;
   --brand-charcoal: #1b1d1c;
   --brand-mark: var(--brand-emerald);

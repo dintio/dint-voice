@@ -349,11 +349,13 @@ mod tests {
         for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
             assert_eq!(rgba[(y * w + x) * 4 + 3], 0, "corner ({x},{y}) must be transparent");
         }
-        // The d: opaque bowl and stem, transparent waveform cut-out and counter-space.
-        assert!(alpha(11.0, 28.0) > 200, "bowl");
-        assert!(alpha(34.75, 10.0) > 200, "stem top");
-        assert_eq!(alpha(22.5, 28.0), 0, "middle waveform bar is cut out");
-        assert_eq!(alpha(12.0, 10.0), 0, "above the bowl, left of the stem");
+        // The stamp: opaque scalloped disc with the d knocked out (the d sits at 60%
+        // scale around the centre); the waveform bars stay opaque inside the d.
+        assert!(alpha(24.0, 6.0) > 200, "stamp top");
+        assert!(alpha(12.0, 12.0) > 200, "stamp body, above the bowl");
+        assert_eq!(alpha(16.5, 26.5), 0, "bowl is knocked out");
+        assert_eq!(alpha(30.7, 16.0), 0, "stem is knocked out");
+        assert!(alpha(23.4, 26.4) > 200, "middle waveform bar stays");
         // A meaningful silhouette: neither almost empty nor a near-solid block.
         let opaque = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 128).count();
         let share = opaque as f32 / (w * h) as f32;
