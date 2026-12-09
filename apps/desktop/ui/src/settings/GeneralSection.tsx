@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { errorText } from "../api";
-import { applyTheme, shellApi, type OverlayAnchor, type ShellSettings, type Theme } from "../api/shell";
+import {
+  applyTheme,
+  bindingFromKeyEvent,
+  shellApi,
+  type OverlayAnchor,
+  type ShellSettings,
+  type Theme,
+} from "../api/shell";
 import { Switch } from "../pages/Plugins";
 
 const ANCHORS: { value: OverlayAnchor; label: string }[] = [
@@ -160,6 +167,16 @@ export function GeneralSection() {
               </div>
             </div>
 
+            <QuickShortcutRow
+              settings={s}
+              onSaved={() =>
+                shellApi
+                  .settings()
+                  .then(setS)
+                  .catch((e) => setError(errorText(e)))
+              }
+            />
+
             {document.documentElement.dataset.window !== "settings" && (
               <div className="setting-row">
                 <div>
@@ -179,5 +196,101 @@ export function GeneralSection() {
         {error && <div className="error small">{error}</div>}
       </div>
     </>
+  );
+}
+
+/** Record or type the global shortcut that opens the quick-action popup. */
+function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSaved: () => void }) {
+  const [draft, setDraft] = useState(settings.quickShortcut ?? "");
+  const [recording, setRecording] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => setDraft(settings.quickShortcut ?? ""), [settings.quickShortcut]);
+
+  const save = async (value: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const normalized = await shellApi.validateShortcut(value);
+      setDraft(normalized);
+      await shellApi.setSetting("shortcuts.quick", normalized);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+      onSaved();
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!recording) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void save(draft);
+      }
+      return;
+    }
+    e.preventDefault();
+    if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      setRecording(false);
+      setDraft(settings.quickShortcut ?? "");
+      return;
+    }
+    const binding = bindingFromKeyEvent(e);
+    if (binding) {
+      setRecording(false);
+      setDraft(binding);
+      void save(binding);
+    }
+  };
+
+  const shownError = error ?? settings.quickShortcutError;
+  return (
+    <div className="setting-row">
+      <div>
+        <div>Quick actions shortcut</div>
+        <div className="small muted">
+          Opens the quick actions anywhere. Click Record and press the keys, or type e.g.{" "}
+          <code>{settings.quickShortcutDefault}</code>. Leave empty to turn it off.
+        </div>
+        {shownError && <div className="small error-text">{shownError}</div>}
+      </div>
+      <div className="btn-row shell-shortcut">
+        <input
+          className={recording ? "shell-shortcut-input recording" : "shell-shortcut-input"}
+          value={recording ? "Press the shortcut…" : draft}
+          readOnly={recording}
+          placeholder="Off"
+          aria-label="Quick actions shortcut"
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onKeyDown}
+          onBlur={() => {
+            if (recording) setRecording(false);
+            else if (draft !== (settings.quickShortcut ?? "")) void save(draft);
+          }}
+        />
+        <button
+          className="btn small"
+          disabled={busy}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            setRecording(true);
+            setError(null);
+            (e.currentTarget.previousElementSibling as HTMLInputElement | null)?.focus();
+          }}
+        >
+          Record
+        </button>
+        <button
+          className="btn small"
+          disabled={busy || draft === settings.quickShortcutDefault}
+          onClick={() => void save(settings.quickShortcutDefault)}
+        >
+          Default
+        </button>
+      </div>
+    </div>
   );
 }

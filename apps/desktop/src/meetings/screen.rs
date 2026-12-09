@@ -25,6 +25,9 @@ use super::{DEVICE_ID, Meetings, iso, lock, meter, relative_to, setting, video_d
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
 
+#[path = "camera.rs"]
+pub mod camera;
+
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 pub const STATUS_EVENT: &str = "screen-status";
 pub const PERMISSION_URL: &str =
@@ -187,6 +190,9 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
     let meetings = app.state::<Meetings>();
     if lock(&meetings.active).is_some() {
         return Err("A meeting is recording; stop it first".into());
+    }
+    if camera::is_recording() {
+        return Err("A camera recording is running; stop it first".into());
     }
     let mut slot = lock(&meetings.screen);
     if slot.is_some() {
@@ -366,8 +372,9 @@ pub async fn screen_stop(app: AppHandle) -> CmdResult<()> {
     stop_screen(&app, CoreStop::User).map_err(CmdError::from)
 }
 
-/// Stop a running screen recording (shutdown); no-op when idle.
+/// Stop a running screen or camera recording (shutdown); no-op when idle.
 pub fn stop_if_recording(app: &AppHandle) {
+    camera::stop_if_recording(app);
     if app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some())
         && let Err(e) = stop_screen(app, CoreStop::User)
     {
@@ -524,6 +531,8 @@ pub fn screen_status(meetings: State<'_, Meetings>) -> ScreenStatusDto {
 #[serde(rename_all = "camelCase")]
 pub struct RecordingDto {
     pub id: String,
+    /// `screen` or `camera`.
+    pub kind: &'static str,
     pub started_at: String,
     pub duration_ms: u64,
     pub state: &'static str,
@@ -538,7 +547,11 @@ pub struct RecordingDto {
 
 fn meta_path(video: &Path) -> PathBuf {
     let name = video.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    video.with_file_name(name.replace("-screen.mp4", "-meta.json"))
+    let meta = ["-screen.mp4", "-camera.mp4"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map_or_else(|| format!("{name}-meta.json"), |id| format!("{id}-meta.json"));
+    video.with_file_name(meta)
 }
 
 fn linked_meeting(video: &Path) -> Option<String> {
@@ -552,7 +565,7 @@ pub async fn list_recordings(state: State<'_, AppState>) -> CmdResult<Vec<Record
     let root = state.dirs.root();
     let mut out = Vec::new();
     for r in store.recent_recordings(200)? {
-        if !matches!(r.kind, RecordingKind::Screen | RecordingKind::ScreenCamera) {
+        if !matches!(r.kind, RecordingKind::Screen | RecordingKind::ScreenCamera | RecordingKind::Camera) {
             continue;
         }
         let vf = store.video_files(r.id)?.into_iter().next();
@@ -562,6 +575,7 @@ pub async fn list_recordings(state: State<'_, AppState>) -> CmdResult<Vec<Record
         }
         out.push(RecordingDto {
             id: r.id.to_string(),
+            kind: if r.kind == RecordingKind::Camera { "camera" } else { "screen" },
             started_at: iso(r.started_at),
             duration_ms: r.duration_ms,
             state: r.state.as_str(),
@@ -602,7 +616,9 @@ pub async fn transcribe_recording(app: AppHandle, id: String) -> CmdResult<Strin
 #[tauri::command]
 pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()> {
     let meetings = app.state::<Meetings>();
-    if lock(&meetings.screen).as_ref().is_some_and(|a| a.recording.to_string() == id) {
+    if lock(&meetings.screen).as_ref().is_some_and(|a| a.recording.to_string() == id)
+        || camera::active_id().is_some_and(|a| a == id)
+    {
         return Err("Stop the recording before deleting it".into());
     }
     let (video, mic) = recording_paths(&app.state::<AppState>(), &id)?;
@@ -616,6 +632,147 @@ pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()>
 pub async fn open_screen_permission(app: AppHandle) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt as _;
     app.opener().open_url(PERMISSION_URL, None::<&str>).map_err(CmdError::from)
+}
+
+// --- region picker ----------------------------------------------------------
+
+/// Label of the region picker window.
+pub const REGION_WINDOW: &str = "region";
+
+/// Picker answer: rectangle in window points + the window's top-left corner
+/// in global desktop points.
+type PickAnswer = Option<(RegionArg, (f64, f64))>;
+
+struct PendingPick {
+    done: tauri::async_runtime::Sender<PickAnswer>,
+    /// Where the window was asked to open (fallback when its real position is unknown).
+    origin: (f64, f64),
+}
+
+static PENDING_PICK: Mutex<Option<PendingPick>> = Mutex::new(None);
+
+/// A region chosen in the picker: display points (for `screen_start`) and
+/// the matching pixels.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedRegionDto {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+}
+
+/// Convert the picker's rectangle (window points) to a region on the display (pure; tested).
+pub fn picked_region(
+    rect: &RegionArg,
+    window_origin: (f64, f64),
+    display: &dint_video::DisplayGeometry,
+) -> Result<PickedRegionDto, String> {
+    let p = dint_video::pick_to_display(
+        Region::new(rect.x, rect.y, rect.width, rect.height),
+        window_origin,
+        display,
+        16,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(PickedRegionDto {
+        x: p.region.x,
+        y: p.region.y,
+        width: p.region.width,
+        height: p.region.height,
+        pixel_width: p.pixels.width,
+        pixel_height: p.pixels.height,
+    })
+}
+
+fn finish_pick(answer: PickAnswer) {
+    if let Some(p) = lock(&PENDING_PICK).take() {
+        let _ = p.done.try_send(answer);
+    }
+}
+
+/// Open the region picker over `display_id` (a `display:<n>` target id) and
+/// wait, without blocking a thread, until the user confirms (`Some`) or
+/// cancels (`None`).
+pub async fn pick_region(app: AppHandle, display_id: String) -> Result<Option<PickedRegionDto>, String> {
+    let src = source(Arc::new(MonotonicClock::new()))?;
+    let target = src
+        .list_targets()
+        .map_err(video_err)?
+        .into_iter()
+        .find(|t| t.id == display_id && t.kind == TargetKind::Display)
+        .ok_or("That screen is no longer available")?;
+    let display = target.geometry.ok_or("screen has no geometry")?;
+    // A previous picker still open: cancel it.
+    finish_pick(None);
+    if let Some(w) = app.get_webview_window(REGION_WINDOW) {
+        let _ = w.destroy();
+    }
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    let origin = (display.origin_x, display.origin_y);
+    *lock(&PENDING_PICK) = Some(PendingPick { done: tx, origin });
+    // Query before the hash: the UI routes on the first hash segment.
+    let url = format!("index.html?display={}#/region", urlencode(&display_id));
+    let built = tauri::WebviewWindowBuilder::new(&app, REGION_WINDOW, tauri::WebviewUrl::App(url.into()))
+        .title("Select region")
+        .position(origin.0, origin.1)
+        .inner_size(display.width_pt, display.height_pt)
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .content_protected(true)
+        .accept_first_mouse(true)
+        .disable_drag_drop_handler()
+        .focused(true)
+        .build();
+    let window = match built {
+        Ok(w) => w,
+        Err(e) => {
+            finish_pick(None);
+            return Err(format!("opening the region picker: {e}"));
+        }
+    };
+    window.on_window_event(|e| {
+        if matches!(e, tauri::WindowEvent::Destroyed) {
+            finish_pick(None);
+        }
+    });
+    let _ = window.set_focus();
+    match rx.recv().await.flatten() {
+        Some((rect, window_origin)) => picked_region(&rect, window_origin, &display).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Called by the picker window: resolve the pending pick and close the window.
+pub fn region_done(app: &AppHandle, rect: Option<RegionArg>) {
+    let window = app.get_webview_window(REGION_WINDOW);
+    let requested = lock(&PENDING_PICK).as_ref().map(|p| p.origin);
+    // The OS may have moved the window (menu bar, notch): use where it really is.
+    let actual = window.as_ref().and_then(|w| {
+        let pos = w.inner_position().ok()?;
+        Some(pos.to_logical::<f64>(w.scale_factor().ok()?))
+    });
+    let origin = actual.map(|p| (p.x, p.y)).or(requested).unwrap_or((0.0, 0.0));
+    finish_pick(rect.map(|r| (r, origin)));
+    if let Some(w) = window {
+        let _ = w.destroy();
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Row for a video track repaired during crash recovery.
@@ -684,5 +841,22 @@ mod tests {
             meta_path(Path::new("/v/2026/12/abc-screen.mp4")),
             PathBuf::from("/v/2026/12/abc-meta.json")
         );
+        assert_eq!(
+            meta_path(Path::new("/v/2026/12/abc-camera.mp4")),
+            PathBuf::from("/v/2026/12/abc-meta.json")
+        );
+    }
+
+    #[test]
+    fn picker_rect_maps_to_display_with_offset_and_scale() {
+        let d = DisplayGeometry::new(1440.0, 900.0, 2.0).with_origin(1728.0, 0.0);
+        let r = RegionArg { x: 100.0, y: 50.0, width: 640.0, height: 360.0 };
+        // Window opened 25 pt below the display top (menu bar).
+        let p = picked_region(&r, (1728.0, 25.0), &d).unwrap();
+        assert_eq!((p.x, p.y, p.width, p.height), (100.0, 75.0, 640.0, 360.0));
+        assert_eq!((p.pixel_width, p.pixel_height), (1280, 720));
+        let tiny = RegionArg { x: 0.0, y: 0.0, width: 3.0, height: 3.0 };
+        assert!(picked_region(&tiny, (1728.0, 0.0), &d).is_err());
+        assert_eq!(urlencode("display:1"), "display%3A1");
     }
 }

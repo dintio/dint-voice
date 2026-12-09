@@ -9,16 +9,21 @@ import {
   type ScreenStatus,
   type ScreenTarget,
 } from "../api/meetings";
-import { formatBytes, timecode } from "../api/media";
+import { formatBytes, mediaApi, timecode, type PickedRegion } from "../api/media";
+import { CameraPanel } from "../components/CameraPanel";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player } from "../components/Player";
 
 const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
+/** `list_recordings` rows; `kind` tells screen and camera recordings apart. */
+type Recording = ScreenRecording & { kind?: "screen" | "camera" };
 
 export function RecordingsPage() {
   const [targets, setTargets] = useState<ScreenTarget[]>([]);
   const [target, setTarget] = useState("");
-  const [recordings, setRecordings] = useState<ScreenRecording[] | null>(null);
+  const [recordings, setRecordings] = useState<Recording[] | null>(null);
+  const [region, setRegion] = useState<PickedRegion | null>(null);
+  const [picking, setPicking] = useState(false);
   const [status, setStatus] = useState<ScreenStatus>({ state: "idle", elapsedMs: 0, level: 0, paused: false, droppedFrames: 0 });
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState(false);
@@ -77,6 +82,26 @@ export function RecordingsPage() {
 
   const live = LIVE.includes(status.state);
   const displays = targets.filter((t) => t.kind === "display");
+  const targetIsDisplay = displays.some((t) => t.id === target);
+
+  const pickRegion = async () => {
+    setPicking(true);
+    try {
+      const r = await mediaApi.regionPick(target);
+      if (r) setRegion(r);
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const startScreen = () =>
+    meetingsApi.screenStart(
+      target,
+      region && targetIsDisplay ? { x: region.x, y: region.y, width: region.width, height: region.height } : null,
+    );
   const windows = targets.filter((t) => t.kind === "window");
 
   return (
@@ -119,7 +144,14 @@ export function RecordingsPage() {
           </div>
         ) : (
           <div className="setting-row">
-            <select value={target} onChange={(e) => setTarget(e.target.value)} disabled={targets.length === 0}>
+            <select
+              value={target}
+              onChange={(e) => {
+                setTarget(e.target.value);
+                setRegion(null);
+              }}
+              disabled={targets.length === 0}
+            >
               {displays.length > 0 && (
                 <optgroup label="Screens">
                   {displays.map((t) => (
@@ -144,27 +176,46 @@ export function RecordingsPage() {
               <button className="btn ghost" onClick={loadTargets}>
                 Refresh
               </button>
-              <button className="btn primary" disabled={busy || !target} onClick={() => run(() => meetingsApi.screenStart(target))}>
+              <button
+                className="btn"
+                disabled={!targetIsDisplay || picking}
+                title={targetIsDisplay ? "Record only part of this screen" : "Regions work on whole screens only"}
+                onClick={pickRegion}
+              >
+                {picking ? "Selecting…" : "Select region"}
+              </button>
+              <button className="btn primary" disabled={busy || !target} onClick={() => run(startScreen)}>
                 Record screen
               </button>
             </div>
           </div>
         )}
+        {!live && region && targetIsDisplay && (
+          <div className="small">
+            <span className="region-chip">
+              Region {region.pixelWidth}×{region.pixelHeight} px at {Math.round(region.x)},{Math.round(region.y)}
+              <button className="btn small ghost" onClick={() => setRegion(null)} aria-label="Clear region">
+                ×
+              </button>
+            </span>
+          </div>
+        )}
         {status.error && <div className="error-text small">{status.error}</div>}
         <div className="muted small">The screen is recorded with your microphone. System audio is not captured yet.</div>
       </div>
+      <CameraPanel screenBusy={live} onFinished={reload} />
       <div className="list">
         {recordings === null ? null : recordings.length === 0 ? (
           <div className="empty">
-            <h2>No screen recordings yet</h2>
-            <p className="muted">Choose a screen or window above and press Record.</p>
+            <h2>No recordings yet</h2>
+            <p className="muted">Choose a screen, window or camera above and press Record.</p>
           </div>
         ) : (
           recordings.map((r) => (
             <div className="row recording-row" key={r.id}>
               <div className="row-main">
                 <div className="row-text">
-                  Screen recording · {shortTime(r.startedAt)}
+                  {r.kind === "camera" ? "Camera recording" : "Screen recording"} · {shortTime(r.startedAt)}
                   {r.recovered && <span className="tag">recovered</span>}
                 </div>
                 <div className="row-meta">
@@ -174,7 +225,7 @@ export function RecordingsPage() {
                 </div>
                 {open === r.id && r.mediaPath && (
                   <div className="recording-player">
-                    <Player path={r.mediaPath} video />
+                    <Player path={r.mediaPath} video waveform />
                   </div>
                 )}
               </div>

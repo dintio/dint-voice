@@ -5,7 +5,10 @@ export const MEETING_STATUS_EVENT = "meeting-status";
 export const MEETING_FINISHED_EVENT = "meeting-finished";
 export const SCREEN_STATUS_EVENT = "screen-status";
 export const SCREEN_FINISHED_EVENT = "screen-finished";
+export const MEETING_TRANSCRIPT_EVENT = "meeting-transcript";
 export const MIC_DEVICE_KEY = "recording.mic_device";
+export const SYSTEM_AUDIO_KEY = "recording.system_audio";
+export const LIVE_TRANSCRIPT_KEY = "meetings.live_transcript";
 
 export type ExportFormat = "md" | "txt" | "srt" | "vtt" | "json";
 export const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
@@ -22,11 +25,43 @@ export interface MeetingStatus {
   meetingId?: string | null;
   elapsedMs?: number;
   level?: number;
+  /** Level 0..1 per recording audio track. */
+  levels?: TrackLevel[];
   paused?: boolean;
   warnings?: string[];
+  /** No system-audio track is recording. */
   micOnly?: boolean;
+  liveTranscript?: boolean;
   /** [done, total] chunks while transcribing. */
   progress?: [number, number];
+}
+
+export interface TrackLevel {
+  track: "microphone" | "system";
+  level: number;
+}
+
+/** `system_audio_status`: availability plus the `recording.system_audio` setting. */
+export interface SystemAudioStatus {
+  state: "available" | "needs_permission" | "unsupported";
+  message?: string;
+  enabled: boolean;
+}
+
+/** Draft segment of the live transcript (`meeting-transcript`). */
+export interface LiveSegment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  track: string;
+  speaker: string | null;
+  text: string;
+  final: boolean;
+}
+
+export interface LiveTranscriptEvent {
+  meetingId: string;
+  segments: LiveSegment[];
 }
 
 export interface Segment {
@@ -125,6 +160,7 @@ export const meetingsApi = {
   /** Native save dialog; returns the saved path. */
   exportMeeting: (id: string, format: ExportFormat) => invoke<string | null>("export_meeting", { id, format }),
   info: () => invoke<RecordingInfo>("recording_info"),
+  systemAudioStatus: () => invoke<SystemAudioStatus>("system_audio_status"),
   screenTargets: () => invoke<ScreenTarget[]>("screen_targets"),
   screenStart: (targetId: string, region?: Region | null) => invoke<string>("screen_start", { targetId, region: region ?? null }),
   screenStop: () => invoke<void>("screen_stop"),

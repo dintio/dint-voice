@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type Settings } from "../api";
-import { MIC_DEVICE_KEY, meetingsApi, type RecordingInfo } from "../api/meetings";
+import {
+  LIVE_TRANSCRIPT_KEY,
+  MIC_DEVICE_KEY,
+  SYSTEM_AUDIO_KEY,
+  meetingsApi,
+  type RecordingInfo,
+  type SystemAudioStatus,
+} from "../api/meetings";
 import { formatBytes, mediaApi, type StorageInfo } from "../api/media";
 import { Switch } from "../pages/Plugins";
 
 const KEYS = [
   MIC_DEVICE_KEY,
+  SYSTEM_AUDIO_KEY,
+  LIVE_TRANSCRIPT_KEY,
   "retention.audio_days",
   "retention.video_days",
   "recording.min_free_mb_audio",
@@ -24,6 +33,7 @@ function numOrNull(v: string): number | null {
 export function RecordingSection() {
   const [s, setS] = useState<Settings | null>(null);
   const [info, setInfo] = useState<RecordingInfo | null>(null);
+  const [sys, setSys] = useState<SystemAudioStatus | null>(null);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -31,6 +41,7 @@ export function RecordingSection() {
   useEffect(() => {
     api.getSettings(KEYS).then(setS).catch((e) => setError(errorText(e)));
     meetingsApi.info().then(setInfo).catch((e) => setError(errorText(e)));
+    meetingsApi.systemAudioStatus().then(setSys).catch(() => {});
     mediaApi.storageInfo().then(setStorage).catch(() => {});
   }, []);
 
@@ -82,9 +93,27 @@ export function RecordingSection() {
             ))}
           </select>
         </label>
-        <div className="muted small">
-          {info?.systemAudio ? "System audio capture is available." : "Meetings record the microphone only; system audio is not captured yet."}
+        <div className="setting-row">
+          <span>Record system audio (other participants)</span>
+          <Switch
+            label="Record system audio"
+            checked={s[SYSTEM_AUDIO_KEY] !== false}
+            disabled={sys !== null && sys.state === "unsupported"}
+            onChange={(v: boolean) => set(SYSTEM_AUDIO_KEY, v)}
+          />
         </div>
+        <div className={`small ${sys && sys.state !== "available" ? "warn-text" : "muted"}`}>
+          {sys === null
+            ? "Checking system audio…"
+            : sys.state === "available"
+              ? "System audio is recorded as a separate track (“Others”)."
+              : (sys.message ?? "System audio capture is not available.")}
+        </div>
+        <div className="setting-row">
+          <span>Live transcript while recording</span>
+          <Switch label="Live transcript" checked={s[LIVE_TRANSCRIPT_KEY] !== false} onChange={(v: boolean) => set(LIVE_TRANSCRIPT_KEY, v)} />
+        </div>
+        <div className="muted small">Draft text during the meeting; the accurate transcript replaces it when the meeting ends.</div>
       </div>
 
       <h2 className="section-title">Storage</h2>

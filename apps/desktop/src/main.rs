@@ -139,6 +139,7 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
 /// they only get the commands their UI needs. Other windows get all commands.
 const LIMITED_WINDOWS: &[(&str, &[&str])] = &[
     ("overlay", &["shell_settings", "overlay_view", "overlay_action", "dictation_status"]),
+    ("region", &["region_done"]),
     ("quick", &["shell_settings", "show_quick", "hide_quick", "quick_state", "quick_action", "dictation_status"]),
 ];
 

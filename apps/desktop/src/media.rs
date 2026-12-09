@@ -1,5 +1,7 @@
 //! `dint-media://` playback protocol (scoped to the data dir's `audio/` and
-//! `video/`, HTTP Range support), waveform peaks and retention.
+//! `video/`, HTTP Range support), waveform peaks for every format (WAV
+//! directly, everything else decoded by ffmpeg), retention, and the camera
+//! recording and region-picker commands (logic in `meetings::screen`).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -321,18 +323,152 @@ pub struct WaveformDto {
     pub peaks: Vec<[f32; 2]>,
 }
 
-/// Peaks for a media path (`audio/...wav`), cached in a `.peaks` sidecar.
+/// Shown instead of a waveform when a compressed file needs ffmpeg.
+pub const WAVEFORM_FFMPEG_MISSING: &str = "E_FFMPEG_MISSING: ffmpeg is needed to draw waveforms for this format. Install it with `brew install ffmpeg`.";
+
+/// Longest decode we wait for (a multi-hour video decodes in well under this).
+const DECODE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Decode `media` with ffmpeg to 8 kHz mono f32 and build peaks while streaming.
+fn decode_peaks(media: &Path) -> Result<dint_media::Peaks, String> {
+    let tool = dint_exec::approve_from_path("ffmpeg", "ffmpeg", None)
+        .map_err(|_| WAVEFORM_FFMPEG_MISSING.to_owned())?;
+    let reg = dint_exec::ToolRegistry::new();
+    let id = tool.id.clone();
+    reg.register(tool).map_err(|e| e.to_string())?;
+    let mut child = reg
+        .spawn(
+            &id,
+            &dint_media::peaks::decode_args(media),
+            dint_exec::SpawnOptions::default().timeout(DECODE_TIMEOUT).stdout(dint_exec::Stdio::Piped),
+        )
+        .map_err(|e| format!("starting ffmpeg: {e}"))?;
+    let mut decoder = dint_media::peaks::F32leDecoder::new(dint_media::peaks::DECODE_RATE);
+    if let Some(mut out) = child.take_stdout() {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => decoder.push(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("reading ffmpeg output: {e}")),
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+    let peaks = decoder.finish();
+    if !status.success() && peaks.total_frames == 0 {
+        let tail = child.stderr_tail().last().cloned().unwrap_or_default();
+        return Err(if tail.contains("matches no streams") {
+            "This file has no audio track".into()
+        } else {
+            format!("ffmpeg could not decode the audio: {tail}")
+        });
+    }
+    Ok(peaks)
+}
+
+/// Peaks for any supported media file, cached in a `.peaks` sidecar.
+fn media_peaks(p: &Path) -> Result<dint_media::Peaks, String> {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        return dint_media::peaks::load_or_build(p).map_err(|e| e.to_string());
+    }
+    if !dint_media::peaks::needs_decode(p) {
+        return Err("Waveforms are not available for this file type".into());
+    }
+    let mut err = None;
+    let r = dint_media::peaks::load_or_build_with(p, |m| {
+        decode_peaks(m).map_err(|e| {
+            err = Some(e.clone());
+            dint_media::MediaError::Io(std::io::Error::other(e))
+        })
+    });
+    r.map_err(|e| err.unwrap_or_else(|| e.to_string()))
+}
+
+/// Peaks for a media path (`audio/…` or `video/…`, any format), cached in a
+/// `.peaks` sidecar. Non-WAV files are decoded with ffmpeg off the async runtime.
 #[tauri::command]
 async fn waveform(state: State<'_, AppState>, path: String, width: u32) -> CmdResult<WaveformDto> {
     let p = resolve_media(state.dirs.root(), &path).map_err(CmdError::from)?;
-    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-        return Err("Waveforms are only available for WAV audio".into());
-    }
-    let peaks = dint_media::peaks::load_or_build(&p)?;
+    let peaks = tauri::async_runtime::spawn_blocking(move || media_peaks(&p))
+        .await
+        .map_err(|e| CmdError::from(format!("waveform task: {e}")))??;
     let dur = peaks.duration_ms();
     let width = width.clamp(16, 4096) as usize;
     let peaks = peaks.render(0, dur.max(1), width).into_iter().map(|b| [b.min, b.max]).collect();
     Ok(WaveformDto { duration_ms: dur, peaks })
+}
+
+// --- camera recording (plan 07, E2) -------------------------------------------
+
+use crate::meetings::screen::camera;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraDeviceDto {
+    pub id: String,
+    pub name: String,
+}
+
+/// Cameras ffmpeg can open.
+#[tauri::command]
+async fn camera_devices() -> CmdResult<Vec<CameraDeviceDto>> {
+    let list = tauri::async_runtime::spawn_blocking(camera::devices)
+        .await
+        .map_err(|e| CmdError::from(e.to_string()))??;
+    Ok(list.into_iter().map(|d| CameraDeviceDto { id: d.id, name: d.name }).collect())
+}
+
+/// Start recording `device` (id from `camera_devices`); returns the recording id.
+#[tauri::command]
+async fn camera_start(
+    app: AppHandle,
+    device: String,
+    fps: Option<u32>,
+    size: Option<String>,
+) -> CmdResult<String> {
+    tauri::async_runtime::spawn_blocking(move || camera::start(&app, &device, fps, size.as_deref()))
+        .await
+        .map_err(|e| CmdError::from(e.to_string()))?
+        .map_err(CmdError::from)
+}
+
+#[tauri::command]
+async fn camera_stop(app: AppHandle) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || camera::stop(&app))
+        .await
+        .map_err(|e| CmdError::from(e.to_string()))?
+        .map_err(CmdError::from)
+}
+
+#[tauri::command]
+fn camera_status() -> camera::CameraStatusDto {
+    camera::status()
+}
+
+/// Open System Settings → Privacy & Security → Camera.
+#[tauri::command]
+async fn open_camera_permission(app: AppHandle) -> CmdResult<()> {
+    camera::open_permission(&app).map_err(CmdError::from)
+}
+
+// --- region picker -------------------------------------------------------------
+
+/// Open the region picker over a display and wait for the user's choice
+/// (`null` when cancelled).
+#[tauri::command]
+async fn region_pick(
+    app: AppHandle,
+    display_id: String,
+) -> CmdResult<Option<crate::meetings::screen::PickedRegionDto>> {
+    crate::meetings::screen::pick_region(app, display_id).await.map_err(CmdError::from)
+}
+
+/// Sent by the `region` window: the dragged rectangle in window points, or `null`.
+#[tauri::command]
+fn region_done(app: AppHandle, rect: Option<crate::meetings::screen::RegionArg>) {
+    crate::meetings::screen::region_done(&app, rect);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,7 +493,18 @@ async fn run_retention_now(app: AppHandle) -> CmdResult<RetentionResult> {
     Ok(run_retention(&app))
 }
 
-module_commands!(waveform, storage_info, run_retention_now);
+module_commands!(
+    waveform,
+    storage_info,
+    run_retention_now,
+    camera_devices,
+    camera_start,
+    camera_stop,
+    camera_status,
+    open_camera_permission,
+    region_pick,
+    region_done,
+);
 
 #[cfg(test)]
 mod tests {
@@ -454,6 +601,33 @@ mod tests {
         assert_eq!(content_type(Path::new("x.MP4")), "video/mp4");
         assert_eq!(content_type(Path::new("x.wav")), "audio/wav");
         assert_eq!(content_type(Path::new("x")), "application/octet-stream");
+    }
+
+    /// Decodes an AAC file made by ffmpeg and caches its peaks (needs ffmpeg on PATH).
+    #[test]
+    #[ignore = "needs ffmpeg on PATH"]
+    fn waveform_for_compressed_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("tone.m4a");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+            ])
+            .arg(&f)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let p = media_peaks(&f).unwrap();
+        assert!((1900..=2200).contains(&p.duration_ms()), "{}", p.duration_ms());
+        assert!(dint_media::peaks::sidecar_path(&f).is_file());
+        assert!(media_peaks(&tmp.path().join("x.txt")).is_err());
     }
 
     #[test]

@@ -378,13 +378,13 @@ pub async fn diagnostics_bundle(
         Some(d) => PathBuf::from(d),
         None => {
             use tauri_plugin_dialog::DialogExt as _;
-            let picked = app
+            let dialog = app
                 .dialog()
                 .file()
                 .set_title("Save diagnostics bundle")
                 .set_file_name(dint_diag::DiagnosticBundle::default_file_name())
-                .add_filter("Zip archive", &["zip"])
-                .blocking_save_file();
+                .add_filter("Zip archive", &["zip"]);
+            let picked = crate::commands::dialog_answer(|done| dialog.save_file(done)).await.flatten();
             match picked {
                 Some(p) => p.into_path().map_err(CmdError::from)?,
                 None => return Ok(None),

@@ -13,7 +13,7 @@ use tauri::State;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::plugins::{self, DISABLED_BUILTIN_KEY, ENABLED_KEY, NOT_ENABLED, Skipped};
+use crate::plugins::{DISABLED_BUILTIN_KEY, ENABLED_KEY, NOT_ENABLED, Skipped};
 use crate::state::AppState;
 
 module_commands!(
@@ -67,6 +67,29 @@ impl<E: std::fmt::Display> From<E> for CmdError {
 }
 
 pub type CmdResult<T> = Result<T, CmdError>;
+
+/// Run a callback-style native dialog and await its answer without blocking
+/// an async worker thread (the `blocking_*` dialog functions park the
+/// calling thread until the user closes the dialog).
+///
+/// `start` receives the completion callback and must hand it to the dialog
+/// (e.g. `|done| app.dialog().file().save_file(done)`). Returns `None` when
+/// the callback is dropped without being called.
+pub async fn dialog_answer<T: Send + 'static>(start: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> Option<T> {
+    let (tx, mut rx) = tauri::async_runtime::channel::<T>(1);
+    start(Box::new(move |answer| {
+        // Capacity 1 and a single send: never blocks the (main) dialog thread.
+        let _ = tx.try_send(answer);
+    }));
+    rx.recv().await
+}
+
+/// Await a file/folder dialog: `None` when cancelled or not a local path.
+pub async fn dialog_path(
+    start: impl FnOnce(Box<dyn FnOnce(Option<tauri_plugin_dialog::FilePath>) + Send>),
+) -> Option<std::path::PathBuf> {
+    dialog_answer(start).await.flatten().and_then(|p| p.into_path().ok())
+}
 
 pub fn iso(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_default()
@@ -331,13 +354,48 @@ pub async fn list_plugins(state: State<'_, AppState>) -> CmdResult<PluginsDto> {
 /// * Third-party plugins are started and loaded when enabled, and unloaded
 ///   (process stopped) when disabled; approval is kept in `plugins.enabled`.
 #[tauri::command]
-pub async fn set_plugin_enabled(
-    state: State<'_, AppState>,
-    id: String,
-    enabled: bool,
-) -> CmdResult<PluginsDto> {
-    set_plugin_enabled_impl(&state, &id, enabled)?;
-    Ok(plugins_dto(&state))
+pub async fn set_plugin_enabled(app: tauri::AppHandle, id: String, enabled: bool) -> CmdResult<PluginsDto> {
+    // Enabling may start a plugin process (up to its timeout): run it on a
+    // blocking thread, not on an async worker.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = tauri::Manager::state::<AppState>(&app);
+        set_plugin_enabled_impl(&state, &id, enabled)?;
+        Ok(plugins_dto(&state))
+    })
+    .await
+    .map_err(CmdError::from)?
+}
+
+/// Start a third-party plugin without holding any app lock: the process is
+/// spawned and initialized (via a load into a throw-away registry, which
+/// runs `Plugin::register` and thereby `initialize`). Loading the returned
+/// plugin into the real registry afterwards is fast because the process is
+/// already running.
+fn start_third_party(
+    state: &AppState,
+    path: &std::path::Path,
+    manifest: &PluginManifest,
+) -> dint_plugin::Result<std::sync::Arc<dyn dint_plugin::Plugin>> {
+    use dint_plugin::process::ProcessPlugin;
+    match manifest.runtime {
+        dint_plugin::Runtime::Process { .. } => {
+            let data_dir = state.dirs.plugin_data(&manifest.id);
+            let plugin: std::sync::Arc<dyn dint_plugin::Plugin> = std::sync::Arc::new(ProcessPlugin::new(
+                path,
+                manifest.clone(),
+                std::collections::HashMap::new(),
+                data_dir,
+            )?);
+            // The scratch registry only borrows the plugin; dropping it does
+            // not stop the process (that happens on `shutdown`/drop of the
+            // plugin itself).
+            dint_plugin::Registry::new().load(plugin.clone())?;
+            Ok(plugin)
+        }
+        dint_plugin::Runtime::Builtin => {
+            Err(dint_plugin::PluginError::Manifest("builtin runtime on disk".into()))
+        }
+    }
 }
 
 pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> CmdResult<()> {
@@ -364,32 +422,49 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
             }
         }
         None => {
-            let mut skipped = state.skipped();
-            let Some(pos) = skipped.iter().position(|s| s.manifest.as_ref().is_some_and(|m| m.id == id))
-            else {
+            let entry = {
+                let skipped = state.skipped();
+                skipped
+                    .iter()
+                    .find(|s| s.manifest.as_ref().is_some_and(|m| m.id == id))
+                    .map(|s| (s.path.clone(), s.manifest.clone().expect("checked by find")))
+            };
+            let Some((path, manifest)) = entry else {
                 return Err(CmdError(format!("unknown plugin: {id}")));
             };
             update_list(state, ENABLED_KEY, id, enabled)?;
-            if enabled {
-                let entry = &mut skipped[pos];
-                let manifest = entry.manifest.clone().expect("checked above");
-                // Re-read the manifest so edits on disk are picked up.
-                let manifest = PluginManifest::load(&entry.path.join("plugin.toml")).unwrap_or(manifest);
-                let result =
-                    plugins::load_third_party(&state.dirs, &mut state.registry_mut(), &entry.path, &manifest);
-                match result {
-                    Ok(()) => {
+            let find = |skipped: &[Skipped]| {
+                skipped.iter().position(|s| s.manifest.as_ref().is_some_and(|m| m.id == id))
+            };
+            if !enabled {
+                let mut skipped = state.skipped();
+                if let Some(pos) = find(&skipped) {
+                    skipped[pos].reason = NOT_ENABLED.into();
+                }
+                return Ok(());
+            }
+            // Re-read the manifest so edits on disk are picked up.
+            let manifest = PluginManifest::load(&path.join("plugin.toml")).unwrap_or(manifest);
+            // Slow part (process spawn + initialize) without the registry
+            // write lock or the skipped-list lock; only the insert below
+            // takes the write lock.
+            let result = start_third_party(state, &path, &manifest)
+                .and_then(|plugin| state.registry_mut().load(plugin));
+            let mut skipped = state.skipped();
+            match result {
+                Ok(()) => {
+                    if let Some(pos) = find(&skipped) {
                         skipped.remove(pos);
-                        tracing::info!(plugin = %id, "third-party plugin enabled");
                     }
-                    Err(e) => {
-                        tracing::warn!(plugin = %id, %e, "plugin failed to load");
-                        entry.manifest = Some(manifest);
-                        entry.reason = e.to_string();
+                    tracing::info!(plugin = %id, "third-party plugin enabled");
+                }
+                Err(e) => {
+                    tracing::warn!(plugin = %id, %e, "plugin failed to load");
+                    if let Some(pos) = find(&skipped) {
+                        skipped[pos].manifest = Some(manifest);
+                        skipped[pos].reason = e.to_string();
                     }
                 }
-            } else {
-                skipped[pos].reason = NOT_ENABLED.into();
             }
         }
     }
@@ -731,13 +806,12 @@ pub async fn export_dictations(
     let text = render_export(&items, markdown);
     use tauri_plugin_dialog::DialogExt;
     let ext = if markdown { "md" } else { "txt" };
-    let picked = app
+    let dialog = app
         .dialog()
         .file()
         .add_filter(if markdown { "Markdown" } else { "Text" }, &[ext])
-        .set_file_name(format!("dictations.{ext}"))
-        .blocking_save_file();
-    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+        .set_file_name(format!("dictations.{ext}"));
+    let Some(path) = dialog_path(|done| dialog.save_file(done)).await else { return Ok(None) };
     std::fs::write(&path, text)?;
     Ok(Some(path.display().to_string()))
 }
@@ -994,8 +1068,8 @@ pub async fn import_vocabulary_csv(
         Some(t) => t,
         None => {
             use tauri_plugin_dialog::DialogExt;
-            let picked = app.dialog().file().add_filter("CSV", &["csv", "txt"]).blocking_pick_file();
-            let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+            let dialog = app.dialog().file().add_filter("CSV", &["csv", "txt"]);
+            let Some(path) = dialog_path(|done| dialog.pick_file(done)).await else { return Ok(None) };
             std::fs::read_to_string(path)?
         }
     };
@@ -1012,13 +1086,8 @@ pub async fn export_vocabulary_csv(
 ) -> CmdResult<Option<String>> {
     let csv = vocabulary_to_csv(&vocabulary_dto(&state)?);
     use tauri_plugin_dialog::DialogExt;
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("CSV", &["csv"])
-        .set_file_name("dint-vocabulary.csv")
-        .blocking_save_file();
-    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    let dialog = app.dialog().file().add_filter("CSV", &["csv"]).set_file_name("dint-vocabulary.csv");
+    let Some(path) = dialog_path(|done| dialog.save_file(done)).await else { return Ok(None) };
     std::fs::write(&path, csv)?;
     Ok(Some(path.display().to_string()))
 }
@@ -1026,6 +1095,7 @@ pub async fn export_vocabulary_csv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins;
     use dint_store::{DataDirs, Store};
 
     fn state() -> (tempfile::TempDir, AppState) {
@@ -1035,6 +1105,32 @@ mod tests {
         let store = Store::open(&dirs.database()).unwrap();
         let plugins = plugins::load(&dirs, &store);
         (tmp, AppState::new(dirs, store, plugins))
+    }
+
+    #[test]
+    fn dialog_callbacks_become_futures() {
+        // Answer from another thread, like the native dialog does.
+        let answer = tauri::async_runtime::block_on(dialog_answer(|done: Box<dyn FnOnce(u32) + Send>| {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                done(42);
+            });
+        }));
+        assert_eq!(answer, Some(42));
+        // Answered synchronously inside `start`.
+        let answer = tauri::async_runtime::block_on(dialog_answer(|done| done("now")));
+        assert_eq!(answer, Some("now"));
+        // Callback dropped without an answer: resolves to None instead of hanging.
+        let answer =
+            tauri::async_runtime::block_on(dialog_answer(|done: Box<dyn FnOnce(u8) + Send>| drop(done)));
+        assert_eq!(answer, None);
+        // Cancelled file dialog.
+        let path = tauri::async_runtime::block_on(dialog_path(|done| done(None)));
+        assert_eq!(path, None);
+        let path = tauri::async_runtime::block_on(dialog_path(|done| {
+            done(Some(tauri_plugin_dialog::FilePath::Path("/tmp/x.csv".into())))
+        }));
+        assert_eq!(path, Some(std::path::PathBuf::from("/tmp/x.csv")));
     }
 
     #[test]

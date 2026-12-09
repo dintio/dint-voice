@@ -68,7 +68,11 @@ impl VideoSource for SckSource {
                 id: target_id(TargetKind::Display, d.display_id()),
                 kind: TargetKind::Display,
                 name: format!("Display {}", i + 1),
-                geometry: Some(DisplayGeometry::new(f64::from(d.width()), f64::from(d.height()), self.scale)),
+                geometry: Some({
+                    let f = d.frame();
+                    DisplayGeometry::new(f64::from(d.width()), f64::from(d.height()), self.scale)
+                        .with_origin(f.origin.x, f.origin.y)
+                }),
                 app: None,
             })
             .collect();

@@ -396,10 +396,165 @@ pub fn load_or_build(audio: &Path) -> Result<Peaks> {
     Ok(peaks)
 }
 
+/// Sample rate used when decoding compressed media for a waveform.
+pub const DECODE_RATE: u32 = 8_000;
+
+/// Extensions whose peaks come from an ffmpeg decode (everything but WAV).
+pub const DECODED_EXTENSIONS: [&str; 11] =
+    ["m4a", "aac", "mp3", "mp4", "mov", "m4v", "mkv", "webm", "ogg", "opus", "flac"];
+
+/// True when `path` needs [`decode_args`] (not WAV, but a known media type).
+pub fn needs_decode(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DECODED_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// ffmpeg arguments that decode the first audio stream of `input` to raw
+/// little-endian f32, mono, [`DECODE_RATE`] Hz on stdout. Video is ignored.
+pub fn decode_args(input: &Path) -> Vec<std::ffi::OsString> {
+    // A leading '-' would be read as an option.
+    let input_arg = if input.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(input).into_os_string()
+    } else {
+        input.as_os_str().to_owned()
+    };
+    let mut a: Vec<std::ffi::OsString> =
+        ["-hide_banner", "-nostdin", "-loglevel", "error", "-i"].iter().map(Into::into).collect();
+    a.push(input_arg);
+    let rate = DECODE_RATE.to_string();
+    for s in ["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", &rate, "-f", "f32le", "-"] {
+        a.push(s.into());
+    }
+    a
+}
+
+/// Streams raw little-endian f32 bytes into a [`PeakBuilder`]; a trailing
+/// partial sample is carried over to the next [`Self::push`].
+#[derive(Debug, Clone)]
+pub struct F32leDecoder {
+    builder: PeakBuilder,
+    carry: Vec<u8>,
+    buf: Vec<f32>,
+}
+
+impl F32leDecoder {
+    pub fn new(sample_rate: u32) -> Self {
+        Self { builder: PeakBuilder::new(sample_rate), carry: Vec::new(), buf: Vec::new() }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.carry.extend_from_slice(bytes);
+        let whole = self.carry.len() / 4 * 4;
+        self.buf.clear();
+        self.buf.extend(self.carry[..whole].as_chunks::<4>().0.iter().map(|c| {
+            let v = f32::from_le_bytes(*c);
+            if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+        }));
+        self.builder.push(&self.buf);
+        self.carry.drain(..whole);
+    }
+
+    pub fn finish(self) -> Peaks {
+        self.builder.finish()
+    }
+}
+
+impl Peaks {
+    /// Peaks from raw little-endian f32 mono samples (ffmpeg `-f f32le`).
+    pub fn from_f32le(bytes: &[u8], sample_rate: u32) -> Self {
+        let mut d = F32leDecoder::new(sample_rate);
+        d.push(bytes);
+        d.finish()
+    }
+}
+
+/// Like [`load_or_build`] for any media file: the sidecar is reused when its
+/// hash matches `media`, otherwise `build` produces the peaks (e.g. from an
+/// ffmpeg decode) and the result is cached with the file's hash.
+pub fn load_or_build_with(media: &Path, build: impl FnOnce(&Path) -> Result<Peaks>) -> Result<Peaks> {
+    let cache = sidecar_path(media);
+    let hash = hash_file(media)?;
+    if let Ok(cached) = Peaks::load(&cache)
+        && cached.source_hash == hash
+    {
+        return Ok(cached);
+    }
+    let mut peaks = build(media)?;
+    peaks.source_hash = hash;
+    if let Err(e) = peaks.save(&cache) {
+        tracing::warn!(path = %cache.display(), error = %e, "could not write peaks cache");
+    }
+    Ok(peaks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::signal;
+
+    #[test]
+    fn decode_args_are_mono_8k_f32le_on_stdout() {
+        let a: Vec<String> =
+            decode_args(Path::new("/v/x.mp4")).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        let at = |k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
+        assert_eq!(at("-i"), "/v/x.mp4");
+        assert_eq!(at("-ac"), "1");
+        assert_eq!(at("-ar"), "8000");
+        assert_eq!(at("-f"), "f32le");
+        assert_eq!(at("-map"), "0:a:0");
+        assert!(a.contains(&"-vn".to_owned()));
+        assert_eq!(a.last().unwrap(), "-");
+        let a = decode_args(Path::new("-evil.m4a"));
+        assert!(a.iter().any(|x| x.to_string_lossy() == "./-evil.m4a"));
+        assert!(needs_decode(Path::new("a.M4A")) && needs_decode(Path::new("b.webm")));
+        assert!(!needs_decode(Path::new("a.wav")) && !needs_decode(Path::new("a.txt")));
+    }
+
+    #[test]
+    fn peaks_from_f32le_bytes_and_split_chunks() {
+        let a = signal::sine(200.0, 0.5, DECODE_RATE, 1000);
+        let bytes: Vec<u8> = a.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let whole = Peaks::from_f32le(&bytes, DECODE_RATE);
+        assert_eq!(whole.total_frames, 8000);
+        assert_eq!(whole.duration_ms(), 1000);
+        let max = whole.render(0, 1000, 10).iter().map(|p| p.max).fold(0.0f32, f32::max);
+        assert!((max - 0.5).abs() < 0.02, "{max}");
+        // Chunk boundaries inside a sample must not change the result.
+        let mut d = F32leDecoder::new(DECODE_RATE);
+        for c in bytes.chunks(7) {
+            d.push(c);
+        }
+        assert_eq!(d.finish(), whole);
+        // NaN / out of range samples are sanitized.
+        let p = Peaks::from_f32le(&[f32::NAN.to_le_bytes(), 4.0f32.to_le_bytes()].concat(), DECODE_RATE);
+        assert_eq!(p.total_frames, 2);
+    }
+
+    #[test]
+    fn load_or_build_with_caches_by_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x.m4a");
+        std::fs::write(&f, b"fake media").unwrap();
+        let mut calls = 0;
+        let p = load_or_build_with(&f, |_| {
+            calls += 1;
+            Ok(Peaks::from_samples(&[0.1; 800], DECODE_RATE))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(sidecar_path(&f).is_file());
+        let again = load_or_build_with(&f, |_| panic!("cache must be used")).unwrap();
+        assert_eq!(again, p);
+        std::fs::write(&f, b"changed").unwrap();
+        let mut rebuilt = false;
+        load_or_build_with(&f, |_| {
+            rebuilt = true;
+            Ok(Peaks::from_samples(&[0.1; 80], DECODE_RATE))
+        })
+        .unwrap();
+        assert!(rebuilt);
+    }
     use crate::wav::{SampleFormat, write_wav};
 
     #[test]

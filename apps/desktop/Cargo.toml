@@ -58,6 +58,9 @@ tauri-plugin-opener = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dint-video = { workspace = true, features = ["sck"] }
+# Non-activating NSPanel for the overlay and quick-action popup (plan 05).
+tauri-nspanel = "2.1"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -112,3 +112,39 @@
 .recording-player {
   margin-top: 8px;
 }
+
+/* two-track meters + live draft transcript */
+.level-meter-labelled {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.live-panel {
+  margin-top: 10px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  padding-top: 8px;
+}
+.live-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.live-panel-head .section-title {
+  margin: 0;
+}
+.live-tag {
+  font-style: italic;
+  opacity: 0.8;
+}
+.live-transcript {
+  max-height: 240px;
+  overflow-y: auto;
+}
+.segment.draft {
+  opacity: 0.85;
+  cursor: default;
+}
+.segment.draft .segment-time {
+  min-width: 48px;
+  font-variant-numeric: tabular-nums;
+}

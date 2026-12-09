@@ -6,15 +6,18 @@ import {
   EXPORT_FORMATS,
   MEETING_FINISHED_EVENT,
   MEETING_STATUS_EVENT,
+  MEETING_TRANSCRIPT_EVENT,
   meetingsApi,
   type ExportFormat,
+  type LiveSegment,
+  type LiveTranscriptEvent,
   type MeetingDetail,
   type MeetingStatus,
 } from "../api/meetings";
 import { timecode } from "../api/media";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player, type PlayerHandle } from "../components/Player";
-import { TranscriptView } from "../components/TranscriptView";
+import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
 
 export function MeetingsPage({ openId = null }: { openId?: string | null }) {
@@ -26,6 +29,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
   }, [openId]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [live, setLive] = useState<{ meetingId: string | null; segments: LiveSegment[] }>({ meetingId: null, segments: [] });
 
   const reload = useCallback(() => {
     api
@@ -44,9 +48,20 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
       });
     });
     const un2 = listen(MEETING_FINISHED_EVENT, reload);
+    const un3 = listen<LiveTranscriptEvent>(MEETING_TRANSCRIPT_EVENT, (e) => {
+      const { meetingId, segments } = e.payload;
+      setLive((prev) => {
+        const base = prev.meetingId === meetingId ? prev.segments : [];
+        const seen = new Set(base.map((s) => s.id));
+        const merged = [...base, ...segments.filter((s) => !seen.has(s.id))];
+        merged.sort((a, b) => a.startMs - b.startMs);
+        return { meetingId, segments: merged };
+      });
+    });
     return () => {
       un1.then((f) => f());
       un2.then((f) => f());
+      un3.then((f) => f());
     };
   }, [reload]);
 
@@ -64,6 +79,9 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
   };
 
   const active = ACTIVE_STATES.includes(status.state);
+  const levels = status.levels ?? [];
+  const twoTracks = levels.length > 1;
+  const liveSegments = live.meetingId && live.meetingId === status.meetingId ? live.segments : [];
 
   if (selected) {
     return (
@@ -98,7 +116,13 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
             <span className={`rec-dot${status.paused ? " paused" : ""}`} />
             <strong className="meeting-timer">{timecode(status.elapsedMs ?? 0)}</strong>
             <span className="muted">{status.paused ? "Paused" : status.state === "recording" ? "Recording" : status.state}</span>
-            <LevelMeter level={status.paused ? 0 : (status.level ?? 0)} />
+            {twoTracks ? (
+              levels.map((l) => (
+                <LevelMeter key={l.track} label={l.track === "system" ? "Others" : "Me"} level={status.paused ? 0 : l.level} />
+              ))
+            ) : (
+              <LevelMeter level={status.paused ? 0 : (status.level ?? 0)} />
+            )}
             <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
               {status.paused ? "Resume" : "Pause"}
             </button>
@@ -106,12 +130,22 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
               Stop
             </button>
           </div>
-          {status.micOnly && <div className="muted small">Microphone only: system audio (other participants) is not captured yet.</div>}
           {(status.warnings ?? []).map((w) => (
             <div key={w} className="small warn-text">
               {w}
             </div>
           ))}
+          {status.liveTranscript && (
+            <div className="live-panel">
+              <div className="live-panel-head">
+                <h2 className="section-title">Live transcript</h2>
+                <span className="tag live-tag" title="Draft text; replaced by the accurate transcript after the meeting">
+                  live (draft)
+                </span>
+              </div>
+              <LiveTranscript segments={liveSegments} />
+            </div>
+          )}
         </div>
       )}
       {status.state === "processing" && (
@@ -126,7 +160,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
         {meetings === null ? null : meetings.length === 0 ? (
           <div className="empty">
             <h2>No meetings yet</h2>
-            <p className="muted">Start a meeting to record your microphone, or import an audio file to transcribe it.</p>
+            <p className="muted">Start a meeting to record your microphone and system audio, or import an audio file to transcribe it.</p>
           </div>
         ) : (
           meetings.map((m) => (

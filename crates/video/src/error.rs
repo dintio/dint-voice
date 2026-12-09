@@ -21,6 +21,8 @@ pub enum VideoError {
     TargetNotFound(String),
     #[error("screen recording permission denied")]
     PermissionDenied,
+    #[error("camera permission denied")]
+    CameraPermissionDenied,
     #[error("capture source: {0}")]
     Source(String),
     #[error("invalid configuration: {0}")]
@@ -41,6 +43,7 @@ impl VideoError {
             Self::InvalidRegion(_) => "E_REGION",
             Self::TargetNotFound(_) => "E_TARGET",
             Self::PermissionDenied => "E_PERMISSION",
+            Self::CameraPermissionDenied => "E_CAMERA_PERMISSION",
             Self::Source(_) => "E_SOURCE",
             Self::Config(_) => "E_CONFIG",
             Self::NotFragmented(_) => "E_MP4",

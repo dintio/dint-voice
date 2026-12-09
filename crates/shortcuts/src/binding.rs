@@ -49,6 +49,12 @@ impl Binding {
         self.modifiers.contains(Modifiers::FN)
     }
 
+    /// True when at least one modifier (ctrl, alt, shift, cmd, fn) is part
+    /// of the binding.
+    pub fn has_modifiers(&self) -> bool {
+        !self.modifiers.is_empty()
+    }
+
     pub(crate) fn hotkey(&self) -> handy_keys::Hotkey {
         handy_keys::Hotkey { modifiers: self.modifiers, key: self.key }
     }

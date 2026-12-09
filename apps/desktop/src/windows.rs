@@ -10,7 +10,14 @@
 //!   Driven by `dint_shell::overlay::OverlayModel`; the view is sent as
 //!   `overlay-view`. Placed with `dint_shell::placement::place`.
 //! - **quick**: small frameless popup at the mouse cursor (`show_quick`),
-//!   hidden on blur/Escape; actions run through `quick_action`.
+//!   hidden on blur/Escape; actions run through `quick_action`. A global
+//!   shortcut (`shortcuts.quick`, default `ctrl+alt+d`, empty = off) opens it.
+//!
+//! On macOS both the overlay and the quick popup are converted to a
+//! non-activating `NSPanel` (see [`panel_config`]): they float above
+//! full-screen apps, show on every Space and never activate Dint Voice, so
+//! the app the user was typing in keeps the focus. The quick panel can still
+//! become the key window to receive keyboard input.
 //!
 //! Files dropped on the main window are transcribed as meetings.
 
@@ -55,6 +62,11 @@ pub const OVERLAY_ANCHOR_KEY: &str = "overlay.anchor";
 pub const OVERLAY_ENABLED_KEY: &str = "overlay.enabled";
 pub const OVERLAY_HIDE_FROM_CAPTURE_KEY: &str = "overlay.hide_from_capture";
 pub const KEEP_IN_TRAY_KEY: &str = "app.keep_running_in_tray";
+/// Global shortcut that opens the quick-action popup (empty string = off).
+pub const QUICK_SHORTCUT_KEY: &str = "shortcuts.quick";
+/// Default for [`QUICK_SHORTCUT_KEY`]; avoids Spotlight (cmd+space) and the
+/// input-source switcher (ctrl+space) on every platform.
+pub const QUICK_SHORTCUT_DEFAULT: &str = "ctrl+alt+d";
 
 /// Pill size in logical pixels.
 const OVERLAY_SIZE: Size = Size::new(300.0, 56.0);
@@ -74,6 +86,15 @@ pub struct Windows {
     overlay: Mutex<OverlayRuntime>,
     ticker_running: AtomicBool,
     saver: Mutex<Option<mpsc::Sender<String>>>,
+    quick_shortcut: Mutex<QuickShortcut>,
+}
+
+/// The running quick-action shortcut listener and its last error.
+#[derive(Default)]
+struct QuickShortcut {
+    listener: Option<Box<dyn dint_plugin::ShortcutListener>>,
+    binding: Option<String>,
+    error: Option<String>,
 }
 
 struct OverlayRuntime {
@@ -99,7 +120,12 @@ impl Windows {
             }),
             ticker_running: AtomicBool::new(false),
             saver: Mutex::new(None),
+            quick_shortcut: Mutex::new(QuickShortcut::default()),
         }
+    }
+
+    fn quick_shortcut(&self) -> std::sync::MutexGuard<'_, QuickShortcut> {
+        self.quick_shortcut.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn now_ms(&self) -> u64 {
@@ -156,7 +182,191 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .disable_drag_drop_handler()
         .visible(false)
         .build()?;
+
+    // `setup` runs on the main thread, as AppKit requires.
+    #[cfg(target_os = "macos")]
+    panels::install(app);
+    apply_quick_shortcut(app);
+    watch_quick_shortcut(app);
     Ok(())
+}
+
+// --- macOS panels -------------------------------------------------------------
+
+/// Which floating surface a [`PanelConfig`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKind {
+    /// Recording overlay: never key, above full-screen apps and the menu bar.
+    Overlay,
+    /// Quick-action popup: may become key (keyboard input) without
+    /// activating the app.
+    Quick,
+}
+
+/// AppKit configuration of a floating panel, as raw values so it can be
+/// unit-tested on every platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelConfig {
+    /// Bits OR-ed into the window's `styleMask`.
+    pub style_mask: u64,
+    /// `NSWindowLevel`.
+    pub level: i64,
+    /// `NSWindowCollectionBehavior` bits.
+    pub collection_behavior: u64,
+    pub can_become_key: bool,
+    pub becomes_key_only_if_needed: bool,
+    pub hides_on_deactivate: bool,
+}
+
+/// `NSWindowStyleMaskNonactivatingPanel`.
+pub const STYLE_NONACTIVATING_PANEL: u64 = 1 << 7;
+/// `NSWindowCollectionBehaviorCanJoinAllSpaces`.
+pub const BEHAVIOR_CAN_JOIN_ALL_SPACES: u64 = 1 << 0;
+/// `NSWindowCollectionBehaviorStationary`.
+pub const BEHAVIOR_STATIONARY: u64 = 1 << 4;
+/// `NSWindowCollectionBehaviorIgnoresCycle`.
+pub const BEHAVIOR_IGNORES_CYCLE: u64 = 1 << 6;
+/// `NSWindowCollectionBehaviorFullScreenAuxiliary`.
+pub const BEHAVIOR_FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
+/// `NSPopUpMenuWindowLevel`.
+pub const LEVEL_POP_UP_MENU: i64 = 101;
+/// `kCGScreenSaverWindowLevel - 1`: above full-screen apps, below the
+/// screen saver.
+pub const LEVEL_BELOW_SCREEN_SAVER: i64 = 1000 - 1;
+
+/// Panel settings for the overlay and the quick popup.
+///
+/// The quick popup uses `becomes_key_only_if_needed = false` so a click on
+/// one of its buttons keeps it key (it is made key explicitly when shown).
+pub const fn panel_config(kind: PanelKind) -> PanelConfig {
+    let collection_behavior = BEHAVIOR_CAN_JOIN_ALL_SPACES
+        | BEHAVIOR_FULL_SCREEN_AUXILIARY
+        | BEHAVIOR_STATIONARY
+        | BEHAVIOR_IGNORES_CYCLE;
+    match kind {
+        PanelKind::Overlay => PanelConfig {
+            style_mask: STYLE_NONACTIVATING_PANEL,
+            level: LEVEL_BELOW_SCREEN_SAVER,
+            collection_behavior,
+            can_become_key: false,
+            becomes_key_only_if_needed: true,
+            hides_on_deactivate: false,
+        },
+        PanelKind::Quick => PanelConfig {
+            style_mask: STYLE_NONACTIVATING_PANEL,
+            level: LEVEL_POP_UP_MENU,
+            collection_behavior,
+            can_become_key: true,
+            becomes_key_only_if_needed: false,
+            hides_on_deactivate: false,
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod panels {
+    //! NSPanel conversion via `tauri-nspanel` (`object_setClass` on the
+    //! existing `NSWindow`). All functions here must run on the main thread.
+
+    use std::sync::{Mutex, OnceLock};
+
+    use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
+    use tauri::{AppHandle, Manager as _};
+    use tauri_nspanel::{Panel, PanelHandle, tauri_panel};
+
+    use super::{OVERLAY, PanelConfig, PanelKind, QUICK, panel_config};
+
+    tauri_panel! {
+        panel!(DintOverlayPanel {
+            config: {
+                can_become_key_window: false,
+                can_become_main_window: false,
+                is_floating_panel: true
+            }
+        })
+
+        panel!(DintQuickPanel {
+            config: {
+                can_become_key_window: true,
+                can_become_main_window: false,
+                is_floating_panel: true
+            }
+        })
+    }
+
+    /// Converted panels by window label. `PanelHandle` is `Send + Sync`; the
+    /// AppKit calls on it are only made on the main thread.
+    type PanelList = Vec<(&'static str, PanelHandle<tauri::Wry>)>;
+    static PANELS: OnceLock<Mutex<PanelList>> = OnceLock::new();
+
+    fn panels() -> std::sync::MutexGuard<'static, PanelList> {
+        PANELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(label: &str) -> Option<PanelHandle<tauri::Wry>> {
+        panels().iter().find(|(l, _)| *l == label).map(|(_, p)| p.clone())
+    }
+
+    fn configure(panel: &dyn Panel<tauri::Wry>, config: PanelConfig) {
+        if let Err(e) = panel.add_style_mask(NSWindowStyleMask(config.style_mask as _)) {
+            tracing::warn!(%e, label = panel.label(), "setting the non-activating panel style failed");
+        }
+        panel.set_level(config.level);
+        panel.set_collection_behavior(NSWindowCollectionBehavior(config.collection_behavior as _));
+        panel.set_becomes_key_only_if_needed(config.becomes_key_only_if_needed);
+        panel.set_hides_on_deactivate(config.hides_on_deactivate);
+        panel.set_floating_panel(true);
+        panel.set_works_when_modal(true);
+    }
+
+    /// Convert the overlay and quick windows to panels (main thread).
+    pub fn install(app: &AppHandle) {
+        let mut list = panels();
+        if let Some(w) = app.get_webview_window(OVERLAY) {
+            match DintOverlayPanel::from_window(&w) {
+                Ok(p) => {
+                    configure(&p, panel_config(PanelKind::Overlay));
+                    list.push((OVERLAY, std::sync::Arc::new(p)));
+                }
+                Err(e) => tracing::warn!(%e, "overlay: NSPanel conversion failed"),
+            }
+        }
+        if let Some(w) = app.get_webview_window(QUICK) {
+            match DintQuickPanel::from_window(&w) {
+                Ok(p) => {
+                    configure(&p, panel_config(PanelKind::Quick));
+                    list.push((QUICK, std::sync::Arc::new(p)));
+                }
+                Err(e) => tracing::warn!(%e, "quick popup: NSPanel conversion failed"),
+            }
+        }
+        tracing::info!(panels = list.len(), "overlay/quick converted to non-activating panels");
+    }
+
+    /// Order the overlay front without making it key or activating the app.
+    /// Returns false when there is no panel (caller falls back to `show`).
+    pub fn show_overlay(app: &AppHandle) -> bool {
+        let Some(panel) = get(OVERLAY) else { return false };
+        let _ = app.run_on_main_thread(move || panel.order_front_regardless());
+        true
+    }
+
+    /// Show the quick panel and make it key (keyboard input) without
+    /// activating Dint Voice, then focus its web view.
+    pub fn show_quick(app: &AppHandle) -> bool {
+        let Some(panel) = get(QUICK) else { return false };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            panel.show_and_make_key();
+            if let Some(w) = handle.get_webview_window(QUICK) {
+                // Webview focus only changes the first responder, it does not
+                // activate the app (unlike `WebviewWindow::set_focus`).
+                let webview: &tauri::Webview = w.as_ref();
+                let _ = webview.set_focus();
+            }
+        });
+        true
+    }
 }
 
 pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
@@ -512,12 +722,23 @@ pub struct ShellSettings {
     pub keep_running_in_tray: bool,
     pub autostart: bool,
     pub autostart_supported: bool,
+    /// Active quick-action shortcut; `None` = off.
     pub quick_shortcut: Option<String>,
+    pub quick_shortcut_default: String,
+    /// Why the quick shortcut is not working (e.g. Accessibility permission).
+    pub quick_shortcut_error: Option<String>,
 }
 
 #[tauri::command]
 async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
     let (autostart, autostart_supported) = crate::lifecycle::autostart_state();
+    // The Accessibility permission may have been granted since the last
+    // attempt: retry so the shortcut starts working without a restart.
+    let failed = app.state::<Windows>().quick_shortcut().error.is_some();
+    if failed && dint_shortcuts::has_permission() {
+        let handle = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || apply_quick_shortcut(&handle)).await;
+    }
     Ok(ShellSettings {
         theme: current_theme(&app),
         overlay_enabled: read_setting::<bool>(&app, OVERLAY_ENABLED_KEY).unwrap_or(true),
@@ -525,7 +746,11 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
         keep_running_in_tray: read_setting::<bool>(&app, KEEP_IN_TRAY_KEY).unwrap_or(true),
         autostart,
         autostart_supported,
-        quick_shortcut: read_setting::<String>(&app, "shortcuts.quick"),
+        quick_shortcut: quick_shortcut_from_setting(
+            read_setting::<serde_json::Value>(&app, QUICK_SHORTCUT_KEY).as_ref(),
+        ),
+        quick_shortcut_default: QUICK_SHORTCUT_DEFAULT.to_owned(),
+        quick_shortcut_error: app.state::<Windows>().quick_shortcut().error.clone(),
     })
 }
 
@@ -546,6 +771,11 @@ pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<se
         OVERLAY_ENABLED_KEY | KEEP_IN_TRAY_KEY => {
             value.as_bool().map(Value::from).ok_or_else(|| format!("{key} must be true or false"))
         }
+        QUICK_SHORTCUT_KEY => match value {
+            Value::Null => Ok(Value::from("")),
+            Value::String(s) => validate_quick_shortcut(s).map(Value::from),
+            _ => Err("the shortcut must be text".into()),
+        },
         _ => Err(format!("{key} is not a shell setting")),
     }
 }
@@ -565,6 +795,17 @@ async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value
                 let _ = w.hide();
             }
             app.state::<Windows>().overlay().visible = false;
+        }
+        QUICK_SHORTCUT_KEY => {
+            let handle = app.clone();
+            // Starting a keyboard listener can block briefly; keep it off the
+            // async workers.
+            tauri::async_runtime::spawn_blocking(move || apply_quick_shortcut(&handle))
+                .await
+                .map_err(CmdError::from)?;
+            if let Some(e) = app.state::<Windows>().quick_shortcut().error.clone() {
+                return Err(CmdError::from(e));
+            }
         }
         _ => {}
     }
@@ -698,8 +939,15 @@ fn publish_overlay(app: &AppHandle, windows: &Windows) {
     }
     if show {
         place_overlay(app, &w);
-        // `focusable(false)`: showing never makes the overlay key/foreground.
-        let _ = w.show();
+        // macOS: a non-activating panel ordered front without becoming key.
+        // Elsewhere `focusable(false)` keeps the overlay from taking focus.
+        #[cfg(target_os = "macos")]
+        let shown = panels::show_overlay(app);
+        #[cfg(not(target_os = "macos"))]
+        let shown = false;
+        if !shown {
+            let _ = w.show();
+        }
         start_ticker(app);
     } else if hide {
         let _ = w.hide();
@@ -811,8 +1059,118 @@ pub fn show_quick_at_cursor(app: &AppHandle) {
         let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
     }
     let _ = w.emit_to(QUICK, "quick-shown", ());
+    #[cfg(target_os = "macos")]
+    if panels::show_quick(app) {
+        return;
+    }
     let _ = w.show();
     let _ = w.set_focus();
+}
+
+/// Toggle the quick popup (global shortcut): hide it when visible, else
+/// show it at the cursor.
+pub fn toggle_quick(app: &AppHandle) {
+    let visible = app.get_webview_window(QUICK).and_then(|w| w.is_visible().ok()).unwrap_or(false);
+    if visible {
+        if let Some(w) = app.get_webview_window(QUICK) {
+            let _ = w.hide();
+        }
+    } else {
+        show_quick_at_cursor(app);
+    }
+}
+
+// --- quick-action shortcut ---------------------------------------------------------
+
+/// Effective quick shortcut from the stored setting: `None` (missing or
+/// not a string) = default, `""` = off.
+pub fn quick_shortcut_from_setting(stored: Option<&serde_json::Value>) -> Option<String> {
+    match stored.and_then(|v| v.as_str()) {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.trim().to_owned()),
+        None => Some(QUICK_SHORTCUT_DEFAULT.to_owned()),
+    }
+}
+
+/// Validate a quick-action shortcut and return its normalized form. It
+/// needs a regular key plus at least one modifier, so typing never opens
+/// the popup by accident. An empty value (= off) is returned as `""`.
+pub fn validate_quick_shortcut(binding: &str) -> Result<String, String> {
+    let binding = binding.trim();
+    if binding.is_empty() {
+        return Ok(String::new());
+    }
+    use dint_plugin::ShortcutSource as _;
+    dint_shortcuts::GlobalShortcutSource.validate(binding).map_err(|e| e.to_string())?;
+    let parsed = dint_shortcuts::parse_binding(binding).map_err(|e| e.to_string())?;
+    if parsed.is_modifier_only() {
+        return Err("the quick-action shortcut needs a key, not only modifiers".into());
+    }
+    if !parsed.has_modifiers() {
+        return Err("the quick-action shortcut needs at least one modifier (ctrl, alt, shift or cmd)".into());
+    }
+    Ok(parsed.to_string())
+}
+
+/// (Re)start the global quick-action shortcut from the settings. Errors
+/// (e.g. missing Accessibility permission) are kept for Settings → General.
+pub fn apply_quick_shortcut(app: &AppHandle) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    let stored = read_setting::<serde_json::Value>(app, QUICK_SHORTCUT_KEY);
+    let wanted = quick_shortcut_from_setting(stored.as_ref());
+    let mut qs = windows.quick_shortcut();
+    if qs.listener.is_some() && qs.binding == wanted {
+        return; // already listening for this binding
+    }
+    if let Some(old) = qs.listener.take()
+        && let Err(e) = old.stop()
+    {
+        tracing::debug!(%e, "stopping the quick shortcut failed");
+    }
+    qs.binding = wanted.clone();
+    qs.error = None;
+    let Some(binding) = wanted else { return };
+    let handle = app.clone();
+    let sink: dint_plugin::ShortcutSink = Box::new(move |event| {
+        if event == dint_plugin::ShortcutEvent::Pressed {
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || toggle_quick(&app));
+        }
+    });
+    use dint_plugin::ShortcutSource as _;
+    let result = validate_quick_shortcut(&binding)
+        .and_then(|b| dint_shortcuts::GlobalShortcutSource.listen(&b, sink).map_err(|e| e.to_string()));
+    match result {
+        Ok(listener) => {
+            tracing::info!(%binding, "quick-action shortcut active");
+            qs.listener = Some(listener);
+        }
+        Err(e) => {
+            tracing::warn!(%binding, error = %e, "quick-action shortcut unavailable");
+            qs.error = Some(e);
+        }
+    }
+}
+
+/// Re-apply the quick shortcut whenever `shortcuts.quick` changes, whoever
+/// wrote it (settings page, sync, control API).
+fn watch_quick_shortcut(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let rx = state.store().subscribe_settings();
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("quick-shortcut-watch".into()).spawn(move || {
+        while let Ok(changed) = rx.recv() {
+            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY) {
+                apply_quick_shortcut(&app);
+            }
+        }
+    });
+}
+
+/// Check a shortcut typed in Settings; returns the normalized binding.
+#[tauri::command]
+async fn validate_shortcut(binding: String) -> CmdResult<String> {
+    validate_quick_shortcut(&binding).map_err(CmdError::from)
 }
 
 #[tauri::command]
@@ -855,21 +1213,17 @@ async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
     Ok(QuickState { dictating, meeting: crate::meetings::is_recording(&app), has_last_dictation })
 }
 
-/// Hide our popup and give the focus back to the app the user was in.
+/// Hide our popup so the keyboard focus returns to the app the user was in.
+///
+/// On macOS the popup is a non-activating panel: the other app stayed
+/// active the whole time, so hiding the panel is enough (no `app.hide()`).
+/// Elsewhere the window manager needs a moment to refocus the previous window.
 fn release_focus(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(QUICK) {
         let _ = w.hide();
     }
-    #[cfg(target_os = "macos")]
-    {
-        let main_visible = app.get_webview_window(MAIN).and_then(|w| w.is_visible().ok()).unwrap_or(false);
-        let settings_visible =
-            app.get_webview_window(SETTINGS).and_then(|w| w.is_visible().ok()).unwrap_or(false);
-        if !main_visible && !settings_visible {
-            let _ = app.hide();
-        }
-    }
-    std::thread::sleep(Duration::from_millis(200));
+    let settle = if cfg!(target_os = "macos") { 60 } else { 200 };
+    std::thread::sleep(Duration::from_millis(settle));
 }
 
 /// Insert the last dictation into the focused app, else copy it. Returns
@@ -1049,6 +1403,7 @@ module_commands!(
     quick_state,
     quick_action,
     open_settings_window,
+    validate_shortcut,
 );
 
 #[cfg(test)]
@@ -1215,6 +1570,55 @@ mod tests {
         assert_eq!(validate_shell_setting(OVERLAY_ENABLED_KEY, &json!(false)).unwrap(), json!(false));
         assert!(validate_shell_setting("llm.api_key", &json!("x")).is_err());
         assert_eq!(normalize_theme("nonsense"), "system");
+    }
+
+    #[test]
+    fn quick_shortcut_setting_parses_and_validates() {
+        use serde_json::json;
+        assert_eq!(quick_shortcut_from_setting(None).as_deref(), Some(QUICK_SHORTCUT_DEFAULT));
+        assert_eq!(quick_shortcut_from_setting(Some(&json!(null))).as_deref(), Some(QUICK_SHORTCUT_DEFAULT));
+        assert_eq!(quick_shortcut_from_setting(Some(&json!(""))), None);
+        assert_eq!(quick_shortcut_from_setting(Some(&json!(" cmd+k "))).as_deref(), Some("cmd+k"));
+
+        assert_eq!(validate_quick_shortcut(QUICK_SHORTCUT_DEFAULT).unwrap(), "ctrl+alt+d");
+        assert_eq!(validate_quick_shortcut(" Shift + Ctrl + K ").unwrap(), "ctrl+shift+k");
+        assert_eq!(validate_quick_shortcut("").unwrap(), "");
+        assert!(validate_quick_shortcut("d").is_err(), "needs a modifier");
+        assert!(validate_quick_shortcut("ctrl+alt").is_err(), "needs a key");
+        assert!(validate_quick_shortcut("ctrl+nokey").is_err());
+
+        assert_eq!(
+            validate_shell_setting(QUICK_SHORTCUT_KEY, &json!("alt+ctrl+d")).unwrap(),
+            json!("ctrl+alt+d")
+        );
+        assert_eq!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(null)).unwrap(), json!(""));
+        assert!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(3)).is_err());
+    }
+
+    #[test]
+    fn panel_config_floats_above_full_screen_without_activating() {
+        let overlay = panel_config(PanelKind::Overlay);
+        let quick = panel_config(PanelKind::Quick);
+        for c in [overlay, quick] {
+            assert_eq!(c.style_mask & STYLE_NONACTIVATING_PANEL, STYLE_NONACTIVATING_PANEL);
+            assert_eq!(c.collection_behavior, 0b1_0101_0001);
+            assert!(!c.hides_on_deactivate);
+            // Above the menu bar / status items (NSStatusWindowLevel = 25).
+            assert!(c.level > 25);
+        }
+        assert_eq!(overlay.level, 999);
+        assert!(!overlay.can_become_key && overlay.becomes_key_only_if_needed);
+        assert_eq!(quick.level, 101);
+        assert!(quick.can_become_key);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn panel_constants_match_appkit() {
+        use objc2_app_kit::{NSWindowCollectionBehavior as B, NSWindowStyleMask};
+        assert_eq!(NSWindowStyleMask::NonactivatingPanel.0 as u64, STYLE_NONACTIVATING_PANEL);
+        let all = B::CanJoinAllSpaces | B::FullScreenAuxiliary | B::Stationary | B::IgnoresCycle;
+        assert_eq!(all.0 as u64, panel_config(PanelKind::Overlay).collection_behavior);
     }
 
     #[test]

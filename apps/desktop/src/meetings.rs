@@ -1,8 +1,10 @@
-//! Meetings (plan 07, B-features): microphone recording with a reliable
-//! capture session, accurate post-recording transcription, summary, export,
-//! crash recovery, file import and screen recording (`screen`).
+//! Meetings (plan 07, B-features): microphone + system-audio recording with a
+//! reliable capture session, live draft transcript (`live`), accurate
+//! post-recording transcription per track, summary, export, crash recovery,
+//! file import and screen recording (`screen`).
 
 pub mod export;
+pub mod live;
 pub mod screen;
 pub mod transcribe;
 
@@ -13,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dint_capture::{
-    CpalMicrophone, LevelWarning, RecordingSession, SessionConfig, SessionNotice, SharedSession, Ticker,
-    TrackSpec, spawn_ticker,
+    CpalMicrophone, LevelWarning, RecordingSession, SYSTEM_SOURCE_ID, SessionConfig, SessionNotice,
+    SessionSource, SharedSession, SystemAudioStatus, Ticker, TrackSpec, spawn_ticker,
 };
 use dint_core::{
     AudioFile, Id, Meeting, MeetingSource, MeetingStatus, MonotonicClock, RecordingState as CoreState,
@@ -43,7 +45,10 @@ pub const MIC_DEVICE_KEY: &str = "recording.mic_device";
 /// `recordings.device_id` for this desktop (one active session per device).
 pub const DEVICE_ID: &str = "desktop";
 const MIC_SOURCE_ID: &str = "io.dint.microphone/default";
-const MIC_ONLY_NOTE: &str = "System audio is not captured yet: microphone only.";
+/// Setting: record system audio as a second track (default on).
+pub const SYSTEM_AUDIO_KEY: &str = "recording.system_audio";
+/// Setting: live draft transcript while recording (default on).
+pub const LIVE_TRANSCRIPT_KEY: &str = "meetings.live_transcript";
 
 /// Live state shared by meeting and screen recordings.
 #[derive(Default)]
@@ -55,9 +60,11 @@ pub struct Meetings {
 struct Active {
     meeting: Id<Meeting>,
     recording: Id<Recording>,
-    track: Id<RecordingTrack>,
+    /// Store rows of the audio tracks, by capture track kind.
+    tracks: Vec<(CoreTrack, Id<RecordingTrack>)>,
     session: SharedSession,
     ticker: Option<Ticker>,
+    live: Option<live::LiveWorker>,
     stop_status: Arc<AtomicBool>,
     warnings: Arc<Mutex<BTreeMap<&'static str, String>>>,
 }
@@ -70,9 +77,70 @@ pub struct MeetingStatusDto {
     pub elapsed_ms: u64,
     /// Microphone level 0..1.
     pub level: f32,
+    /// Level 0..1 of every recording audio track.
+    pub levels: Vec<TrackLevelDto>,
     pub paused: bool,
     pub warnings: Vec<String>,
+    /// No system-audio track is recording.
     pub mic_only: bool,
+    /// Live draft transcript is running.
+    pub live_transcript: bool,
+}
+
+/// Level of one track in [`MeetingStatusDto`].
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackLevelDto {
+    /// `microphone` | `system`.
+    pub track: &'static str,
+    pub level: f32,
+}
+
+/// Status snapshot of a running session (shared by the status thread and
+/// the `meeting_status` command).
+fn status_dto(
+    s: &RecordingSession,
+    meeting: Id<Meeting>,
+    warnings: &BTreeMap<&'static str, String>,
+    live: bool,
+) -> MeetingStatusDto {
+    let st = s.state();
+    let levels: Vec<TrackLevelDto> = s
+        .levels()
+        .into_iter()
+        .filter(|(k, _)| s.track_status(*k) != Some(dint_capture::TrackStatus::Failed))
+        .map(|(k, l)| TrackLevelDto { track: k.as_str(), level: meter(l.rms_dbfs) })
+        .collect();
+    let level = levels.iter().find(|l| l.track == CoreTrack::Microphone.as_str()).map_or(0.0, |l| l.level);
+    MeetingStatusDto {
+        state: st.as_str().into(),
+        meeting_id: Some(meeting.to_string()),
+        elapsed_ms: s.active_duration().as_millis() as u64,
+        level,
+        mic_only: !system_recording(s.track_status(CoreTrack::System)),
+        levels,
+        paused: st == CoreState::Paused,
+        warnings: warnings.values().cloned().collect(),
+        live_transcript: live,
+    }
+}
+
+/// Whether a system track with this status is capturing (pure; tested).
+fn system_recording(status: Option<dint_capture::TrackStatus>) -> bool {
+    status.is_some_and(|s| s != dint_capture::TrackStatus::Failed && s != dint_capture::TrackStatus::Ended)
+}
+
+/// Warning shown while system audio is not recorded (pure; tested).
+fn system_audio_note(status: &SystemAudioStatus, enabled: bool) -> Option<String> {
+    if !enabled {
+        return Some("System audio recording is off: microphone only.".into());
+    }
+    match status {
+        SystemAudioStatus::Available => None,
+        SystemAudioStatus::NeedsPermission { message } | SystemAudioStatus::Unsupported { message } => {
+            Some(format!("Microphone only: {message}"))
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -146,6 +214,36 @@ pub fn mic_track(device: Option<String>) -> TrackSpec {
     TrackSpec::new(CoreTrack::Microphone, MIC_SOURCE_ID, Arc::new(CpalMicrophone)).device(device, None)
 }
 
+/// Optional system-audio track: failing to open it never stops the meeting.
+pub fn system_track(source: Arc<dyn SessionSource>) -> TrackSpec {
+    TrackSpec::new(CoreTrack::System, SYSTEM_SOURCE_ID, source).optional()
+}
+
+/// All tracks of a meeting (pure; tested): the microphone plus, when
+/// enabled and available, the system audio.
+pub fn track_specs(
+    mic: TrackSpec,
+    system: Option<Arc<dyn SessionSource>>,
+    system_enabled: bool,
+) -> Vec<TrackSpec> {
+    let mut v = vec![mic];
+    if system_enabled && let Some(src) = system {
+        v.push(system_track(src));
+    }
+    v
+}
+
+/// Store track kind for a capture track kind.
+fn store_kind(k: CoreTrack) -> TrackKind {
+    match k {
+        CoreTrack::System => TrackKind::System,
+        CoreTrack::Mixed => TrackKind::Mixed,
+        CoreTrack::Screen => TrackKind::Screen,
+        CoreTrack::Camera => TrackKind::Camera,
+        _ => TrackKind::Microphone,
+    }
+}
+
 /// Start a meeting recording; returns the meeting id.
 pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     let meetings = app.state::<Meetings>();
@@ -185,44 +283,96 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
             s.setting::<Option<String>>(MIC_DEVICE_KEY).ok().flatten().flatten(),
         )
     };
+    let system_enabled = setting::<bool>(&state, SYSTEM_AUDIO_KEY).unwrap_or(true);
+    let live_enabled = setting::<bool>(&state, LIVE_TRANSCRIPT_KEY).unwrap_or(true);
+    let system_source = if system_enabled { dint_capture::system_audio_source() } else { None };
     let cfg = session_config(&rid, media_dir, lock_path(&state), min_free, keep, lost);
-    let spec = mic_track(device.clone());
+    let live_tracks: Vec<live::LiveTrack> = [CoreTrack::Microphone, CoreTrack::System]
+        .into_iter()
+        .filter(|k| *k == CoreTrack::Microphone || system_source.is_some())
+        .filter_map(|k| {
+            Some(live::LiveTrack {
+                track: k.audio_track()?,
+                path: cfg.track_path(k),
+                sample_rate: cfg.sample_rate,
+                format: cfg.wav_format,
+            })
+        })
+        .collect();
+    let specs = track_specs(mic_track(device.clone()), system_source, system_enabled);
     let mut session =
-        RecordingSession::new(cfg, vec![spec], Arc::new(MonotonicClock::new())).map_err(|e| e.to_string())?;
+        RecordingSession::new(cfg, specs, Arc::new(MonotonicClock::new())).map_err(|e| e.to_string())?;
     session.start().map_err(|e| format!("{} ({})", e, e.code()))?;
+    let system_ok = system_recording(session.track_status(CoreTrack::System));
+    let mut tracks = vec![(CoreTrack::Microphone, Id::new())];
+    if system_ok {
+        tracks.push((CoreTrack::System, Id::new()));
+    }
     {
         let s = state.store();
         let res = s.insert_meeting(&meeting).and_then(|_| s.start_recording(&rec)).and_then(|_| {
-            s.insert_track(&RecordingTrack {
-                id: Id::new(),
-                recording: rec.id,
-                kind: TrackKind::Microphone,
-                audio_file: None,
-                video_file: None,
-                source: MIC_SOURCE_ID.into(),
-                device_id: device,
-                device_name: None,
-                start_offset_ns: 0,
-                status: TrackStatus::Active,
-            })
+            for (kind, id) in &tracks {
+                let mic = *kind == CoreTrack::Microphone;
+                s.insert_track(&RecordingTrack {
+                    id: *id,
+                    recording: rec.id,
+                    kind: store_kind(*kind),
+                    audio_file: None,
+                    video_file: None,
+                    source: if mic { MIC_SOURCE_ID.into() } else { SYSTEM_SOURCE_ID.into() },
+                    device_id: if mic { device.clone() } else { None },
+                    device_name: session.track_device(*kind).map(|d| d.name.clone()),
+                    start_offset_ns: 0,
+                    status: TrackStatus::Active,
+                })?;
+            }
+            Ok(())
         });
         if let Err(e) = res {
             let _ = session.cancel();
             return Err(format!("saving meeting: {e}"));
         }
     }
-    let track = state.store().tracks(rec.id).ok().and_then(|t| t.first().map(|t| t.id)).unwrap_or_default();
+    let mut initial = BTreeMap::new();
+    if !system_ok {
+        let status = dint_capture::system_audio_status();
+        let note = match (&status, system_enabled) {
+            (SystemAudioStatus::Available, true) => {
+                Some("System audio could not be started: microphone only.".to_owned())
+            }
+            _ => system_audio_note(&status, system_enabled),
+        };
+        if let Some(n) = note {
+            tracing::warn!("{n}");
+            initial.insert("system", n);
+        }
+    }
     let session: SharedSession = Arc::new(Mutex::new(session));
     let ticker = spawn_ticker(session.clone(), Duration::from_millis(100)).map_err(|e| e.to_string())?;
+    let live_worker = if live_enabled {
+        let tracks: Vec<_> =
+            live_tracks.into_iter().filter(|t| t.track == Track::Microphone || system_ok).collect();
+        start_live(app, &state, meeting.id, tracks)
+    } else {
+        None
+    };
     let stop_status = Arc::new(AtomicBool::new(false));
-    let warnings = Arc::new(Mutex::new(BTreeMap::from([("system", MIC_ONLY_NOTE.to_owned())])));
-    spawn_status(app.clone(), meeting.id, session.clone(), stop_status.clone(), warnings.clone());
+    let warnings = Arc::new(Mutex::new(initial));
+    spawn_status(
+        app.clone(),
+        meeting.id,
+        session.clone(),
+        stop_status.clone(),
+        warnings.clone(),
+        live_worker.is_some(),
+    );
     *active = Some(Active {
         meeting: meeting.id,
         recording: rec.id,
-        track,
+        tracks,
         session,
         ticker: Some(ticker),
+        live: live_worker,
         stop_status,
         warnings,
     });
@@ -237,6 +387,28 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     Ok(meeting.id.to_string())
 }
 
+/// Start the live draft worker; `None` (with a log line) when no engine is usable.
+fn start_live(
+    app: &AppHandle,
+    state: &AppState,
+    meeting: Id<Meeting>,
+    tracks: Vec<live::LiveTrack>,
+) -> Option<live::LiveWorker> {
+    let (_, engine, model) = match pick_engine(state) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::info!("live transcript disabled: {e}");
+            return None;
+        }
+    };
+    let languages: Vec<String> = setting(state, crate::dictation::LANGUAGES_KEY).unwrap_or_default();
+    let opts = TranscribeOptions { languages, vocabulary: Vec::new(), diarize: false };
+    let engine = live::LiveEngine { engine, model, opts };
+    live::LiveWorker::spawn(app.clone(), meeting, tracks, engine, live::LiveConfig::default())
+        .map_err(|e| tracing::warn!("live transcript worker: {e}"))
+        .ok()
+}
+
 pub fn stop_meeting(app: &AppHandle) -> Result<(), String> {
     stop_inner(app, CoreStop::User)
 }
@@ -247,6 +419,9 @@ fn stop_inner(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
         return Err("No meeting is recording".into());
     };
     active.stop_status.store(true, Ordering::SeqCst);
+    if let Some(w) = &active.live {
+        w.signal_stop();
+    }
     let finished = {
         let mut s = lock(&active.session);
         match s.finished().cloned() {
@@ -257,7 +432,11 @@ fn stop_inner(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     drop(active.ticker.take());
     let _ = app.emit(
         STATUS_EVENT,
-        MeetingStatusDto { state: "processing".into(), mic_only: true, ..Default::default() },
+        MeetingStatusDto {
+            state: "processing".into(),
+            mic_only: active.tracks.len() < 2,
+            ..Default::default()
+        },
     );
     crate::ops::notify(
         app,
@@ -307,9 +486,11 @@ fn stop_inner(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
                 sha256: dint_exec::sha256_file(&t.path).ok(),
                 created_at: dint_core::now(),
             };
-            if s.insert_audio_file(&af).is_ok() {
-                let _ = s.set_track_files(active.track, Some(af.id), None);
-                let _ = s.set_track_status(active.track, TrackStatus::Ended);
+            if s.insert_audio_file(&af).is_ok()
+                && let Some((_, row)) = active.tracks.iter().find(|(k, _)| *k == t.kind)
+            {
+                let _ = s.set_track_files(*row, Some(af.id), None);
+                let _ = s.set_track_status(*row, TrackStatus::Ended);
             }
             audio.push((track, t.path.clone()));
         }
@@ -317,9 +498,15 @@ fn stop_inner(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     }
     state.registry().emit(&Event::MeetingEnded { meeting: active.meeting });
     let (app2, id) = (app.clone(), active.meeting);
+    let live_worker = active.live.take();
     std::thread::Builder::new()
         .name("dint-meeting-process".into())
         .spawn(move || {
+            // Let the draft worker finish its chunk so it cannot write drafts
+            // after the final segments replaced them.
+            if let Some(w) = live_worker {
+                w.stop_and_join();
+            }
             let _ = process_meeting(&app2, id, &audio, None);
         })
         .map_err(|e| e.to_string())?;
@@ -448,6 +635,7 @@ fn spawn_status(
     session: SharedSession,
     stop: Arc<AtomicBool>,
     warnings: Arc<Mutex<BTreeMap<&'static str, String>>>,
+    live: bool,
 ) {
     let _ = std::thread::Builder::new().name("dint-meeting-status".into()).spawn(move || {
         let mut disk_notified = false;
@@ -472,17 +660,7 @@ fn spawn_status(
                         );
                     }
                 }
-                let st = s.state();
-                let level = s.levels().first().map(|(_, l)| meter(l.rms_dbfs)).unwrap_or(0.0);
-                let dto = MeetingStatusDto {
-                    state: st.as_str().into(),
-                    meeting_id: Some(meeting.to_string()),
-                    elapsed_ms: s.active_duration().as_millis() as u64,
-                    level,
-                    paused: st == CoreState::Paused,
-                    warnings: w.values().cloned().collect(),
-                    mic_only: true,
-                };
+                let dto = status_dto(&s, meeting, &w, live);
                 let ended = s.finished().map(|f| f.stop_reason);
                 (dto, ended)
             };
@@ -517,6 +695,17 @@ fn apply_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
         SessionNotice::DiskLow { remaining, .. } => {
             w.insert("disk", format!("Low disk space: about {} min left", remaining.as_secs() / 60));
         }
+        SessionNotice::TrackStatus { track: CoreTrack::System, status, .. } => match status {
+            dint_capture::TrackStatus::Degraded => {
+                w.insert("system-track", "System audio lost: recording silence until it returns".into());
+            }
+            dint_capture::TrackStatus::Failed => {
+                w.insert("system-track", "System audio failed: continuing with the microphone only".into());
+            }
+            _ => {
+                w.remove("system-track");
+            }
+        },
         SessionNotice::TrackStatus { status, .. } => match status {
             dint_capture::TrackStatus::Degraded => {
                 w.insert("track", "Microphone lost: recording silence until it returns".into());
@@ -605,31 +794,40 @@ fn process_inner(
     };
     let opts = TranscribeOptions { languages: languages.clone(), vocabulary: Vec::new(), diarize: false };
     tracing::info!(meeting = %id, engine = %engine_id, "transcribing meeting");
-    let mut segments = Vec::new();
-    for (track, path) in audio {
-        let samples = transcribe::load_16k(path)?;
-        let segs = transcribe::transcribe_samples(&engine, &model, &opts, &samples, |done, total| {
-            let _ = app.emit(
-                STATUS_EVENT,
-                serde_json::json!({ "state": "processing", "meetingId": id.to_string(), "progress": [done, total] }),
-            );
-        })?;
-        segments.extend(segs.into_iter().map(|s| Segment {
-            id: Id::new(),
-            meeting: id,
-            track: *track,
-            speaker: None,
-            start_ms: s.start_ms,
-            end_ms: s.end_ms,
-            text: s.text,
-            state: SegmentState::Final,
-        }));
+    // Each track separately (mic = "Me", system = "Others"), then merged by time.
+    let mut per_track = Vec::new();
+    let mut failures = Vec::new();
+    let tracks_total = audio.len();
+    for (n, (track, path)) in audio.iter().enumerate() {
+        let r = transcribe::load_16k(path).and_then(|samples| {
+            transcribe::transcribe_samples(&engine, &model, &opts, &samples, |done, total| {
+                // Overall progress across tracks.
+                let _ = app.emit(
+                    STATUS_EVENT,
+                    serde_json::json!({
+                        "state": "processing",
+                        "meetingId": id.to_string(),
+                        "progress": [n * total + done, tracks_total * total.max(1)],
+                    }),
+                );
+            })
+        });
+        match r {
+            Ok(segs) => per_track.push((*track, segs)),
+            Err(e) => {
+                tracing::warn!(meeting = %id, track = track.as_str(), "track transcription failed: {e}");
+                failures.push(e);
+            }
+        }
     }
-    segments.sort_by_key(|s| s.start_ms);
+    if per_track.is_empty() {
+        return Err(failures.pop().unwrap_or_else(|| "transcription failed".into()));
+    }
+    let segments = merge_track_segments(id, per_track);
     state.store().replace_with_final_segments(id, &segments).map_err(|e| e.to_string())?;
 
     let mut meeting = state.store().meeting(id).map_err(|e| e.to_string())?.ok_or("meeting deleted")?;
-    let text: String = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
+    let text = summary_transcript(&segments);
     if !text.trim().is_empty() {
         match summarise(app, &text, languages.first().map(String::as_str)) {
             Ok((title, notes)) => {
@@ -731,6 +929,50 @@ fn summarise(
     };
     let res = crate::ai::complete(app, "summary", req)?;
     Ok(summary_markdown(&res.text))
+}
+
+/// Merge per-track transcripts into one final transcript ordered by time
+/// (ties: earlier end first, then microphone before system).
+pub fn merge_track_segments(
+    meeting: Id<Meeting>,
+    per_track: Vec<(Track, Vec<dint_plugin::TranscribedSegment>)>,
+) -> Vec<Segment> {
+    let mut out: Vec<Segment> = per_track
+        .into_iter()
+        .flat_map(|(track, segs)| {
+            segs.into_iter().map(move |s| Segment {
+                id: Id::new(),
+                meeting,
+                track,
+                speaker: None,
+                start_ms: s.start_ms,
+                end_ms: s.end_ms,
+                text: s.text,
+                state: SegmentState::Final,
+            })
+        })
+        .collect();
+    let rank = |t: Track| match t {
+        Track::Microphone => 0,
+        Track::System => 1,
+        Track::Mixed => 2,
+    };
+    out.sort_by_key(|s| (s.start_ms, s.end_ms, rank(s.track)));
+    out
+}
+
+/// Transcript text for the summary; speaker-labelled when several tracks
+/// ("Me" / "Others") contributed.
+pub fn summary_transcript(segments: &[Segment]) -> String {
+    let multi = segments.iter().any(|s| s.track != segments[0].track);
+    segments
+        .iter()
+        .map(|s| match track_label(s.track).filter(|_| multi) {
+            Some(l) => format!("{l}: {}", s.text),
+            None => s.text.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn track_label(t: Track) -> Option<String> {
@@ -860,7 +1102,7 @@ fn attach_recovered(state: &AppState, report: &dint_capture::RecoveryReport) {
                 let _ = store.insert_audio_file(&AudioFile {
                     id: Id::new(),
                     meeting: Some(mid),
-                    track: Track::Microphone,
+                    track: recovered_track(path),
                     relative_path: rel,
                     sample_rate: info.as_ref().map_or(48_000, |i| i.sample_rate),
                     channels: 1,
@@ -881,6 +1123,17 @@ fn attach_recovered(state: &AppState, report: &dint_capture::RecoveryReport) {
         }
     }
     let _ = store.mark_recording_recovered(rid, duration);
+}
+
+/// Audio track of a recovered file from its session file name
+/// (`<recording>-<kind>.wav`, see `SessionConfig::track_path`).
+fn recovered_track(path: &Path) -> Track {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if name.ends_with(&format!("-{}.wav", CoreTrack::System.as_str())) {
+        Track::System
+    } else {
+        Track::Microphone
+    }
 }
 
 // --- commands ---------------------------------------------------------------
@@ -947,14 +1200,38 @@ fn meeting_status(meetings: State<'_, Meetings>) -> MeetingStatusDto {
         return MeetingStatusDto { state: "idle".into(), mic_only: true, ..Default::default() };
     };
     let s = lock(&a.session);
-    MeetingStatusDto {
-        state: s.state().as_str().into(),
-        meeting_id: Some(a.meeting.to_string()),
-        elapsed_ms: s.active_duration().as_millis() as u64,
-        level: s.levels().first().map(|(_, l)| meter(l.rms_dbfs)).unwrap_or(0.0),
-        paused: s.state() == CoreState::Paused,
-        warnings: lock(&a.warnings).values().cloned().collect(),
-        mic_only: true,
+    status_dto(&s, a.meeting, &lock(&a.warnings), a.live.is_some())
+}
+
+/// System-audio availability plus whether recording it is enabled.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemAudioStatusDto {
+    #[serde(flatten)]
+    pub status: SystemAudioStatus,
+    pub enabled: bool,
+}
+
+#[tauri::command]
+async fn system_audio_status(state: State<'_, AppState>) -> CmdResult<SystemAudioStatusDto> {
+    Ok(SystemAudioStatusDto {
+        status: dint_capture::system_audio_status(),
+        enabled: setting::<bool>(&state, SYSTEM_AUDIO_KEY).unwrap_or(true),
+    })
+}
+
+/// Run a native file dialog without blocking an async command thread: the
+/// dialog API's callback form completes a oneshot channel that we await.
+async fn dialog_path(
+    show: impl FnOnce(Box<dyn FnOnce(Option<tauri_plugin_dialog::FilePath>) + Send>),
+) -> CmdResult<Option<PathBuf>> {
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    show(Box::new(move |p| {
+        let _ = tx.try_send(p);
+    }));
+    match rx.recv().await.flatten() {
+        Some(p) => Ok(Some(p.into_path()?)),
+        None => Ok(None),
     }
 }
 
@@ -1043,19 +1320,14 @@ async fn import_audio(app: AppHandle, path: Option<String>) -> CmdResult<Option<
     let path = match path {
         Some(p) => PathBuf::from(p),
         None => {
-            let Some(picked) = app
-                .dialog()
-                .file()
-                .set_title("Import audio")
-                .add_filter(
-                    "Audio and video",
-                    &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "webm", "mkv"],
-                )
-                .blocking_pick_file()
-            else {
-                return Ok(None);
-            };
-            picked.into_path()?
+            let dialog = app.dialog().file().set_title("Import audio").add_filter(
+                "Audio and video",
+                &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "webm", "mkv"],
+            );
+            match dialog_path(|done| dialog.pick_file(done)).await? {
+                Some(p) => p,
+                None => return Ok(None),
+            }
         }
     };
     let id = create_import_meeting(&app, &path)?;
@@ -1101,17 +1373,15 @@ async fn export_meeting(app: AppHandle, id: String, format: String) -> CmdResult
         .chars()
         .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
         .collect();
-    let Some(picked) = app
+    let dialog = app
         .dialog()
         .file()
         .set_title("Export transcript")
         .set_file_name(format!("{}.{}", name.trim(), fmt.extension()))
-        .add_filter(fmt.extension().to_uppercase(), &[fmt.extension()])
-        .blocking_save_file()
-    else {
+        .add_filter(fmt.extension().to_uppercase(), &[fmt.extension()]);
+    let Some(path) = dialog_path(|done| dialog.save_file(done)).await? else {
         return Ok(None);
     };
-    let path = picked.into_path()?;
     std::fs::write(&path, content.as_bytes())?;
     Ok(Some(path.display().to_string()))
 }
@@ -1136,16 +1406,14 @@ pub struct RecordingInfoDto {
 
 #[tauri::command]
 async fn recording_info(state: State<'_, AppState>) -> CmdResult<RecordingInfoDto> {
-    use dint_plugin::AudioSource as _;
-    let mic_devices = CpalMicrophone
-        .devices()
+    let mic_devices = dint_plugin::AudioSource::devices(&CpalMicrophone)
         .unwrap_or_default()
         .into_iter()
         .map(|d| DeviceDto { id: d.id, name: d.name, is_default: d.is_default })
         .collect();
     Ok(RecordingInfoDto {
         mic_devices,
-        system_audio: false,
+        system_audio: matches!(dint_capture::system_audio_status(), SystemAudioStatus::Available),
         ffmpeg: dint_exec::find_on_path("ffmpeg").map(|p| p.display().to_string()),
         screen_supported: screen::SUPPORTED,
         video_dir: video_dir(&state).display().to_string(),
@@ -1164,6 +1432,7 @@ module_commands!(
     recover_meeting,
     export_meeting,
     recording_info,
+    system_audio_status,
     screen_targets,
     screen_start,
     screen_stop,
@@ -1198,6 +1467,99 @@ mod tests {
         assert_eq!(t.kind, CoreTrack::Microphone);
         let t = mic_track(Some("coreaudio:abc".into()));
         assert_eq!(t.device_id.as_deref(), Some("coreaudio:abc"));
+    }
+
+    #[test]
+    fn track_specs_with_and_without_system_source() {
+        use dint_capture::testing::ScriptedSource;
+        let sys: Arc<dyn SessionSource> = Arc::new(ScriptedSource::new(Track::System, &[("out", true)]));
+        let specs = track_specs(mic_track(None), Some(sys.clone()), true);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].kind, CoreTrack::Microphone);
+        assert!(specs[0].required);
+        assert_eq!(specs[1].kind, CoreTrack::System);
+        assert_eq!(specs[1].source_id, SYSTEM_SOURCE_ID);
+        assert!(!specs[1].required, "system audio must never block the meeting");
+        assert_eq!(track_specs(mic_track(None), Some(sys), false).len(), 1, "disabled in settings");
+        assert_eq!(track_specs(mic_track(None), None, true).len(), 1, "unsupported platform");
+        assert_eq!(store_kind(CoreTrack::System), TrackKind::System);
+        assert_eq!(store_kind(CoreTrack::Microphone), TrackKind::Microphone);
+    }
+
+    #[test]
+    fn system_audio_notes() {
+        assert_eq!(system_audio_note(&SystemAudioStatus::Available, true), None);
+        assert!(system_audio_note(&SystemAudioStatus::Available, false).unwrap().contains("off"));
+        let n = system_audio_note(&SystemAudioStatus::NeedsPermission { message: "Allow it".into() }, true);
+        assert_eq!(n.as_deref(), Some("Microphone only: Allow it"));
+        assert!(!system_recording(None));
+        assert!(!system_recording(Some(dint_capture::TrackStatus::Failed)));
+        assert!(system_recording(Some(dint_capture::TrackStatus::Active)));
+        assert!(system_recording(Some(dint_capture::TrackStatus::Degraded)));
+    }
+
+    #[test]
+    fn merge_segments_by_time_with_speakers() {
+        let seg = |a, b, t: &str| dint_plugin::TranscribedSegment {
+            start_ms: a,
+            end_ms: b,
+            text: t.into(),
+            speaker: None,
+        };
+        let mid: Id<Meeting> = Id::new();
+        let merged = merge_track_segments(
+            mid,
+            vec![
+                (Track::Microphone, vec![seg(0, 2_000, "hi"), seg(5_000, 6_000, "fine")]),
+                (Track::System, vec![seg(2_500, 4_000, "how are you"), seg(5_000, 5_500, "ok")]),
+            ],
+        );
+        let order: Vec<_> = merged.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(order, ["hi", "how are you", "ok", "fine"]);
+        assert!(merged.iter().all(|s| s.state == SegmentState::Final && s.meeting == mid));
+        let labels: Vec<_> = merged.iter().map(|s| track_label(s.track)).collect();
+        assert_eq!(labels[0].as_deref(), Some("Me"));
+        assert_eq!(labels[1].as_deref(), Some("Others"));
+        assert_eq!(summary_transcript(&merged), "Me: hi\nOthers: how are you\nOthers: ok\nMe: fine");
+        let mic_only =
+            merge_track_segments(mid, vec![(Track::Microphone, vec![seg(0, 1, "a"), seg(1, 2, "b")])]);
+        assert_eq!(summary_transcript(&mic_only), "a\nb");
+        assert_eq!(summary_transcript(&[]), "");
+    }
+
+    #[test]
+    fn recovered_track_from_name() {
+        assert_eq!(recovered_track(Path::new("/a/rid-system.wav")), Track::System);
+        assert_eq!(recovered_track(Path::new("/a/rid-microphone.wav")), Track::Microphone);
+    }
+
+    #[test]
+    fn status_payload_serialization() {
+        let dto = MeetingStatusDto {
+            state: "recording".into(),
+            meeting_id: Some("m".into()),
+            elapsed_ms: 5,
+            level: 0.5,
+            levels: vec![
+                TrackLevelDto { track: "microphone", level: 0.5 },
+                TrackLevelDto { track: "system", level: 0.25 },
+            ],
+            paused: false,
+            warnings: vec![],
+            mic_only: false,
+            live_transcript: true,
+        };
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["levels"][1]["track"], "system");
+        assert_eq!(v["levels"][1]["level"], 0.25);
+        assert_eq!(v["micOnly"], false);
+        assert_eq!(v["liveTranscript"], true);
+        let s = serde_json::to_value(SystemAudioStatusDto {
+            status: SystemAudioStatus::Unsupported { message: "no".into() },
+            enabled: true,
+        })
+        .unwrap();
+        assert_eq!(s, serde_json::json!({ "state": "unsupported", "message": "no", "enabled": true }));
     }
 
     #[test]

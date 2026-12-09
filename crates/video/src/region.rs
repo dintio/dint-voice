@@ -34,11 +34,22 @@ pub struct DisplayGeometry {
     pub height_pt: f64,
     /// Pixels per point (1.0, 2.0 on Retina, 1.25/1.5 on Windows).
     pub scale: f64,
+    /// Top-left corner in global desktop points (0,0 for the main display).
+    #[serde(default)]
+    pub origin_x: f64,
+    #[serde(default)]
+    pub origin_y: f64,
 }
 
 impl DisplayGeometry {
     pub fn new(width_pt: f64, height_pt: f64, scale: f64) -> Self {
-        Self { width_pt, height_pt, scale }
+        Self { width_pt, height_pt, scale, origin_x: 0.0, origin_y: 0.0 }
+    }
+
+    /// Same display placed at `(x, y)` in global desktop points.
+    pub fn with_origin(mut self, x: f64, y: f64) -> Self {
+        (self.origin_x, self.origin_y) = (x, y);
+        self
     }
 
     pub fn bounds(&self) -> Region {
@@ -148,6 +159,46 @@ impl PixelRect {
     }
 }
 
+/// Result of the region picker, ready for capture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedRegion {
+    /// Region in display points, relative to the display's top-left corner.
+    pub region: Region,
+    /// The same area in display pixels (even, clamped, inside the display).
+    pub pixels: PixelRect,
+}
+
+/// Convert a rectangle drawn in the picker window to a capture region.
+///
+/// `rect` is in logical points relative to the picker window, whose top-left
+/// corner sits at `window_origin` (global desktop points). The window normally
+/// covers `display` exactly, but may be offset (menu bar, notch, rounding),
+/// so the rectangle is moved into display coordinates, clamped to the display
+/// and converted to pixels with the display's scale factor.
+pub fn pick_to_display(
+    rect: Region,
+    window_origin: (f64, f64),
+    display: &DisplayGeometry,
+    min_px: u32,
+) -> VideoResult<PickedRegion> {
+    if !rect.normalized().is_valid() {
+        return Err(VideoError::InvalidRegion(format!("{rect:?} is empty")));
+    }
+    let r = rect.normalized();
+    let moved = Region::new(
+        r.x + window_origin.0 - display.origin_x,
+        r.y + window_origin.1 - display.origin_y,
+        r.width,
+        r.height,
+    );
+    let region = moved
+        .clamp_to(display)
+        .ok_or_else(|| VideoError::InvalidRegion(format!("{moved:?} is not on the display")))?;
+    let pixels = region.pixel_rect_on(display, min_px)?;
+    Ok(PickedRegion { region, pixels })
+}
+
 /// Largest even size with the aspect ratio of `width`×`height` that fits in
 /// `max_w`×`max_h` (never upscales). For output caps like 1080p.
 pub fn scale_to_fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -165,7 +216,27 @@ pub fn scale_to_fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u3
 mod tests {
     use super::*;
 
-    const RETINA: DisplayGeometry = DisplayGeometry { width_pt: 1512.0, height_pt: 982.0, scale: 2.0 };
+    const RETINA: DisplayGeometry =
+        DisplayGeometry { width_pt: 1512.0, height_pt: 982.0, scale: 2.0, origin_x: 0.0, origin_y: 0.0 };
+
+    #[test]
+    fn picker_rect_to_display_region() {
+        // Window exactly on a Retina main display.
+        let p = pick_to_display(Region::new(10.0, 20.0, 100.0, 50.0), (0.0, 0.0), &RETINA, 16).unwrap();
+        assert_eq!(p.region, Region::new(10.0, 20.0, 100.0, 50.0));
+        assert_eq!(p.pixels, PixelRect { x: 20, y: 40, width: 200, height: 100 });
+        // Second display at 1.5x, left of the main one; window 25 pt below its top.
+        let side = DisplayGeometry::new(1280.0, 800.0, 1.5).with_origin(-1280.0, -100.0);
+        let p =
+            pick_to_display(Region::new(110.0, 80.0, -100.0, -60.0), (-1280.0, -75.0), &side, 16).unwrap();
+        assert_eq!(p.region, Region::new(10.0, 45.0, 100.0, 60.0));
+        assert_eq!(p.pixels, PixelRect { x: 14, y: 66, width: 150, height: 92 });
+        // Spills off the display: clamped.
+        let p = pick_to_display(Region::new(1400.0, 900.0, 300.0, 300.0), (0.0, 0.0), &RETINA, 16).unwrap();
+        assert_eq!(p.region, Region::new(1400.0, 900.0, 112.0, 82.0));
+        assert!(pick_to_display(Region::new(0.0, 0.0, 0.0, 10.0), (0.0, 0.0), &RETINA, 16).is_err());
+        assert!(pick_to_display(Region::new(0.0, 0.0, 4.0, 4.0), (0.0, 0.0), &RETINA, 16).is_err());
+    }
 
     #[test]
     fn retina_scaling_and_even_alignment() {

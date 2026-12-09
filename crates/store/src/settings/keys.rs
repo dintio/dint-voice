@@ -331,6 +331,10 @@ pub static RECORDING_AFTER_WAKE: SettingKey<AfterWake> =
     SettingKey::user("recording.after_wake", AfterWake::default);
 pub static RECORDING_PAUSE_KEEP_SOURCES_S: SettingKey<u32> =
     SettingKey::user("recording.pause_keep_sources_s", || 300);
+/// Record the system-audio track ("Others") in meetings when available.
+pub static RECORDING_SYSTEM_AUDIO: SettingKey<bool> = SettingKey::device("recording.system_audio", yes);
+/// Draft transcript while a meeting records.
+pub static MEETINGS_LIVE_TRANSCRIPT: SettingKey<bool> = SettingKey::device("meetings.live_transcript", yes);
 pub static RECORDING_MIN_FREE_MB_AUDIO: SettingKey<u64> =
     SettingKey::device("recording.min_free_mb_audio", || 200);
 pub static RECORDING_MIN_FREE_MB_VIDEO: SettingKey<u64> =
@@ -453,6 +457,8 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &VIDEO_MACOS_SYSTEM_AUDIO_VIA_SCK,
     &RECORDING_AFTER_WAKE,
     &RECORDING_PAUSE_KEEP_SOURCES_S,
+    &RECORDING_SYSTEM_AUDIO,
+    &MEETINGS_LIVE_TRANSCRIPT,
     &RECORDING_MIN_FREE_MB_AUDIO,
     &RECORDING_MIN_FREE_MB_VIDEO,
     &RECORDING_SILENCE_WARNING_S,

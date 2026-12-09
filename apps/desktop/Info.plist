@@ -4,5 +4,9 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Dint Voice gebruikt de microfoon om je spraak om te zetten in tekst. Dint Voice uses the microphone to turn your speech into text, on this Mac.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Dint Voice gebruikt de camera alleen als je een camera-opname start. Dint Voice uses the camera only when you start a camera recording.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Dint Voice neemt je scherm of systeemgeluid alleen op als je daarom vraagt. Dint Voice records your screen or system audio only when you ask it to.</string>
 </dict>
 </plist>

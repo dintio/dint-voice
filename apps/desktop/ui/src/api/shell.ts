@@ -12,7 +12,11 @@ export interface ShellSettings {
   keepRunningInTray: boolean;
   autostart: boolean;
   autostartSupported: boolean;
+  /** Active quick-action shortcut; null = off. */
   quickShortcut: string | null;
+  quickShortcutDefault: string;
+  /** Why the quick shortcut does not work (e.g. Accessibility permission). */
+  quickShortcutError: string | null;
 }
 
 export type OverlayStateName =
@@ -63,8 +67,12 @@ export interface QuickState {
 
 export const shellApi = {
   settings: () => invoke<ShellSettings>("shell_settings"),
-  setSetting: (key: "ui.theme" | "overlay.enabled" | "overlay.anchor" | "app.keep_running_in_tray", value: unknown) =>
-    invoke<void>("set_shell_setting", { key, value }),
+  setSetting: (
+    key: "ui.theme" | "overlay.enabled" | "overlay.anchor" | "app.keep_running_in_tray" | "shortcuts.quick",
+    value: unknown,
+  ) => invoke<void>("set_shell_setting", { key, value }),
+  /** Validate a shortcut; resolves to the normalized binding ("" = off). */
+  validateShortcut: (binding: string) => invoke<string>("validate_shortcut", { binding }),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   overlayView: () => invoke<OverlayView>("overlay_view"),
@@ -108,4 +116,63 @@ export function subscribe<T>(event: string, handler: (payload: T) => void): () =
     disposed = true;
     unlisten?.();
   };
+}
+
+const MODIFIER_KEYS: Record<string, string> = { Control: "ctrl", Alt: "alt", Shift: "shift", Meta: "cmd" };
+
+/**
+ * Turn a keydown into a binding string like "ctrl+alt+d". Returns null while
+ * only modifiers are held (the user is still composing the shortcut).
+ */
+export function bindingFromKeyEvent(e: {
+  key: string;
+  code: string;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}): string | null {
+  if (e.key in MODIFIER_KEYS) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("ctrl");
+  if (e.altKey) parts.push("alt");
+  if (e.shiftKey) parts.push("shift");
+  if (e.metaKey) parts.push("cmd");
+  // Use the physical key so alt/shift combinations do not produce symbols.
+  let key: string;
+  if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3).toLowerCase();
+  else if (/^Digit[0-9]$/.test(e.code)) key = e.code.slice(5);
+  else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) key = e.code.toLowerCase();
+  else {
+    const named: Record<string, string> = {
+      Space: "space",
+      Enter: "return",
+      Tab: "tab",
+      Escape: "escape",
+      Backspace: "delete",
+      Delete: "forwarddelete",
+      Home: "home",
+      End: "end",
+      PageUp: "pageup",
+      PageDown: "pagedown",
+      ArrowLeft: "left",
+      ArrowRight: "right",
+      ArrowUp: "up",
+      ArrowDown: "down",
+      Minus: "minus",
+      Equal: "equal",
+      BracketLeft: "leftbracket",
+      BracketRight: "rightbracket",
+      Backslash: "backslash",
+      Semicolon: "semicolon",
+      Quote: "quote",
+      Comma: "comma",
+      Period: "period",
+      Slash: "slash",
+      Backquote: "grave",
+    };
+    key = named[e.code] ?? e.key.toLowerCase();
+  }
+  parts.push(key);
+  return parts.join("+");
 }

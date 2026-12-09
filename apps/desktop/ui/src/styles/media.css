@@ -56,3 +56,85 @@
   background: var(--ok);
   transition: width 120ms linear;
 }
+
+/* region picker window (transparent, fullscreen over one display) */
+:root[data-window="region"],
+:root[data-window="region"] body,
+:root[data-window="region"] #root {
+  background: transparent !important;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.region-picker {
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.region-dim {
+  position: absolute;
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+.region-box {
+  position: absolute;
+  outline: 2px solid var(--accent, #3b82f6);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.6) inset;
+  pointer-events: none;
+}
+.region-box.invalid {
+  outline-color: #ef4444;
+}
+.region-size {
+  position: absolute;
+  left: 0;
+  top: -26px;
+  padding: 2px 8px;
+  font: 12px/18px system-ui, sans-serif;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.75);
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.region-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 14px;
+  font: 13px/18px system-ui, sans-serif;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.75);
+  border-radius: 8px;
+  cursor: default;
+}
+.region-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* recordings: camera panel, region chip, waveform states */
+.camera-controls,
+.screen-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.region-chip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--hover);
+  font-size: 12px;
+}
+.waveform-status {
+  min-height: 24px;
+}

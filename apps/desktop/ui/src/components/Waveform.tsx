@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText } from "../api";
-import { mediaApi, type Waveform as WaveformData } from "../api/media";
+import { isFfmpegMissing, mediaApi, stripCode, type Waveform as WaveformData } from "../api/media";
 
-/** Canvas waveform with progress and click-to-seek. `path` is a media path (`audio/...wav`). */
+/**
+ * Canvas waveform with progress and click-to-seek. `path` is a media path
+ * (`audio/…` or `video/…`, any format; non-WAV files are decoded by ffmpeg).
+ */
 export function Waveform(props: { path: string; currentMs: number; durationMs: number; onSeek: (ms: number) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [data, setData] = useState<WaveformData | null>(null);
@@ -51,7 +54,13 @@ export function Waveform(props: { path: string; currentMs: number; durationMs: n
     });
   }, [data, props.currentMs, duration]);
 
-  if (error) return <div className="muted small">Waveform unavailable: {error}</div>;
+  if (error)
+    return (
+      <div className="muted small waveform-status">
+        {isFfmpegMissing(error) ? stripCode(error) : `Waveform unavailable: ${error}`}
+      </div>
+    );
+  if (!data) return <div className="muted small waveform-status">Loading waveform…</div>;
 
   return (
     <canvas

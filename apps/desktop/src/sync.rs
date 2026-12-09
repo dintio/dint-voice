@@ -598,7 +598,8 @@ pub async fn set_sync_settings(app: AppHandle, settings: SyncSettingsDto) -> Cmd
 #[tauri::command]
 pub async fn pick_sync_folder(app: AppHandle) -> CmdResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt as _;
-    let Some(picked) = app.dialog().file().set_title("Choose a sync folder").blocking_pick_folder() else {
+    let dialog = app.dialog().file().set_title("Choose a sync folder");
+    let Some(picked) = crate::commands::dialog_answer(|done| dialog.pick_folder(done)).await.flatten() else {
         return Ok(None);
     };
     let path = picked.into_path()?;
@@ -720,8 +721,14 @@ mod tests {
         assert_eq!(meeting_id_from_payload(&format!("{{\"meetingId\":\"{id}\"}}")), Some(id));
         assert_eq!(meeting_id_from_payload("\"../etc\""), None);
         assert_eq!(meeting_id_from_payload("null"), None);
-        assert_eq!(meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","state":"processing"}"#), None);
-        assert_eq!(meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","error":"x"}"#), None);
+        assert_eq!(
+            meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","state":"processing"}"#),
+            None
+        );
+        assert_eq!(
+            meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","error":"x"}"#),
+            None
+        );
     }
 
     #[test]
