@@ -302,7 +302,9 @@ fn no_global_state_between_jobs() {
 
 // ---------- resolver ----------
 
-fn counting() -> (Resolver, Arc<AtomicUsize>, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+type Built = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+fn counting() -> (Resolver, Arc<AtomicUsize>, Built) {
     let n = Arc::new(AtomicUsize::new(0));
     let built = Arc::new(Mutex::new(vec![]));
     let (n2, b2) = (n.clone(), built.clone());
