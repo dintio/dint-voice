@@ -35,7 +35,7 @@
     "category": "Productivity",
     "shortDescription": "Live dictation and meeting transcription",
     "longDescription": "Dint Voice: private, local live dictation and meeting transcription.",
-    "copyright": "\u00a9 Dint",
+    "copyright": "© Dint",
     "license": "MIT",
     "icon": [
       "icons/32x32.png",
@@ -45,7 +45,8 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "13.0"
+      "minimumSystemVersion": "13.0",
+      "entitlements": "Entitlements.plist"
     }
   },
   "plugins": {
