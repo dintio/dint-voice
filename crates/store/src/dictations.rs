@@ -6,13 +6,13 @@ use crate::convert::{from_ts, get_id, get_opt_id, key, opt_key, ts};
 use crate::history::TextSource;
 use crate::{Error, Result};
 
-const COLUMNS: &str =
-    "id, created_at, raw_text, final_text, language, target_app, insert_method, duration_ms, model, audio_id";
+const COLUMNS: &str = "id, created_at, raw_text, final_text, language, target_app, insert_method, duration_ms, \
+     model, audio_id, voice_mode, engine";
 
 impl Store {
     pub fn insert_dictation(&self, d: &Dictation) -> Result<()> {
         self.conn.execute(
-            &format!("INSERT INTO dictations ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            &format!("INSERT INTO dictations ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
             params![
                 key(d.id),
                 ts(d.created_at),
@@ -24,6 +24,8 @@ impl Store {
                 d.duration_ms,
                 d.model,
                 opt_key(d.audio),
+                d.voice_mode,
+                d.engine,
             ],
         )?;
         Ok(())
@@ -91,6 +93,15 @@ impl Store {
         Ok(())
     }
 
+    /// Voice mode id recorded for a dictation (`None` if unknown or not set).
+    pub fn dictation_voice_mode(&self, id: Id<Dictation>) -> Result<Option<String>> {
+        let mode: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT voice_mode FROM dictations WHERE id = ?1", [key(id)], |r| r.get(0))
+            .optional()?;
+        Ok(mode.flatten())
+    }
+
     pub fn dictation(&self, id: Id<Dictation>) -> Result<Option<Dictation>> {
         self.conn
             .query_row(&format!("SELECT {COLUMNS} FROM dictations WHERE id = ?1"), [key(id)], read)
@@ -125,6 +136,8 @@ pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Dictation> {
         duration_ms: row.get(7)?,
         model: row.get(8)?,
         audio: get_opt_id(row, 9)?,
+        voice_mode: row.get(10)?,
+        engine: row.get(11)?,
     })
 }
 
@@ -144,6 +157,8 @@ mod tests {
             duration_ms: 1200,
             model: Some("nemotron-streaming".into()),
             audio: None,
+            voice_mode: None,
+            engine: None,
         }
     }
 
@@ -163,6 +178,24 @@ mod tests {
 
         s.delete_dictation(d.id).unwrap();
         assert!(s.dictation(d.id).unwrap().is_none());
+        assert_eq!(s.dictation_voice_mode(d.id).unwrap(), None);
+    }
+
+    #[test]
+    fn voice_mode_and_engine_are_stored_with_the_dictation() {
+        let s = Store::open_in_memory().unwrap();
+        let d = Dictation {
+            voice_mode: Some("email".into()),
+            engine: Some("io.dint.transcribe-cpp/local".into()),
+            ..sample("hallo")
+        };
+        s.insert_dictation(&d).unwrap();
+        assert_eq!(s.dictation_voice_mode(d.id).unwrap().as_deref(), Some("email"));
+        let got = s.dictation(d.id).unwrap().unwrap();
+        assert_eq!(got.engine.as_deref(), Some("io.dint.transcribe-cpp/local"));
+        s.set_dictation_meta(d.id, Some("code"), None).unwrap();
+        assert_eq!(s.dictation_voice_mode(d.id).unwrap().as_deref(), Some("code"));
+        assert_eq!(s.dictation_voice_mode(Id::new()).unwrap(), None);
     }
 
     #[test]

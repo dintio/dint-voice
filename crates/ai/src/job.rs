@@ -243,9 +243,11 @@ fn run_pass(
     })
 }
 
+/// Off only when the cleanup plugin is loaded and switched off (hosts that
+/// do not load it, like tests and the CLI, keep the cleanup).
 fn cleanup_enabled(reg: &RwLock<Registry>) -> bool {
     let reg = reg.read().unwrap_or_else(|e| e.into_inner());
-    reg.plugins().any(|p| p.manifest.id == CLEANUP_PLUGIN_ID && p.enabled)
+    !reg.plugins().any(|p| p.manifest.id == CLEANUP_PLUGIN_ID && !p.enabled)
 }
 
 /// Whether a voice mode lets processor `p` run.

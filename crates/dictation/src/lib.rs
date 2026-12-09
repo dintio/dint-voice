@@ -10,6 +10,9 @@
 //!   streaming engine, committed text is inserted while the user speaks
 //!   (A2); otherwise the full recording is transcribed and inserted after
 //!   release (A3).
+//! * Text goes through one [`dint_ai::TextJob`] (pipeline, then the voice
+//!   mode's LLM cleanup via the host's [`dint_ai::TextEnv`]); the LLM call
+//!   never runs while the registry lock is held.
 //! * [`ShortcutController`] maps a global shortcut (hold or toggle, A1) to
 //!   [`Dictator::start`] / [`Dictator::stop`].
 
@@ -42,6 +45,9 @@ pub struct DictationConfig {
     /// Insert the result into the focused app. `false` keeps it in the
     /// history only (voice mode `insert = none` / `clipboard`).
     pub insert: bool,
+    /// Voice mode of the session (set by the session hook). Selects the text
+    /// processors and the LLM cleanup prompt; its id is stored with the dictation.
+    pub voice_mode: Option<dint_modes::VoiceMode>,
 }
 
 impl Default for DictationConfig {
@@ -54,6 +60,7 @@ impl Default for DictationConfig {
             sample_rate: 16_000,
             audio_device: None,
             insert: true,
+            voice_mode: None,
         }
     }
 }

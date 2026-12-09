@@ -1375,7 +1375,9 @@ dependencies = [
 name = "dint-dictation"
 version = "0.1.0"
 dependencies = [
+ "dint-ai",
  "dint-core",
+ "dint-modes",
  "dint-plugin",
  "serde",
  "serde_json",

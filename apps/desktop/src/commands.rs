@@ -1261,6 +1261,8 @@ mod tests {
             duration_ms: 5,
             model: None,
             audio: None,
+            voice_mode: None,
+            engine: None,
         };
         let v = serde_json::to_value(DictationDto::from(d)).unwrap();
         assert_eq!(v["finalText"], "b");
@@ -1290,6 +1292,8 @@ mod tests {
             duration_ms: 1200,
             model: Some("m".into()),
             audio: None,
+            voice_mode: None,
+            engine: None,
         }
     }
 
