@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "../api";
-import { followTheme, shellApi, subscribe, type QuickAction, type QuickState } from "../api/shell";
+import { followTheme, shellApi, type QuickAction, type QuickState } from "../api/shell";
+import { errorText } from "../utils";
+import { useTauriEvent } from "../hooks";
 
 interface Item {
   action: QuickAction;
@@ -28,20 +29,16 @@ export function QuickWindow() {
   useEffect(() => followTheme(), []);
   useEffect(() => {
     reload();
-    const offShown = subscribe<unknown>("quick-shown", reload);
-    const offStatus = subscribe<unknown>("dictation-status", () => {
-      shellApi
-        .quickState()
-        .then(setState)
-        .catch(() => {});
-    });
     window.addEventListener("focus", reload);
-    return () => {
-      offShown();
-      offStatus();
-      window.removeEventListener("focus", reload);
-    };
+    return () => window.removeEventListener("focus", reload);
   }, [reload]);
+  useTauriEvent("quick-shown", reload);
+  useTauriEvent("dictation-status", () => {
+    shellApi
+      .quickState()
+      .then(setState)
+      .catch(() => {});
+  });
 
   const items: Item[] = [
     { action: "toggle_dictation", label: state?.dictating ? "Stop dictation" : "Start dictation" },

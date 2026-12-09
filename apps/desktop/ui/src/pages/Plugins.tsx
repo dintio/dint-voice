@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type Plugins } from "../api";
+import { api, type Plugins } from "../api";
+import { errorText } from "../utils";
 
 /** Built-in and installed plugins, their permissions, on/off. */
 export function PluginsPage() {

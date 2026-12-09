@@ -1,46 +1,8 @@
 // Typed wrappers around the sync commands (apps/desktop/src/sync.rs).
-import { invoke } from "@tauri-apps/api/core";
+import type { SyncSettings, SyncStatus } from "../gen/types";
+import { invoke } from "../ipc";
 
-export const SYNC_STATUS_EVENT = "sync-status";
-
-export type SyncTarget = "folder" | "http";
-
-export interface SyncSettings {
-  enabled: boolean;
-  target: SyncTarget | null;
-  folder: string | null;
-  url: string | null;
-  items: Record<string, boolean>;
-  hasToken: boolean;
-}
-
-export interface SyncReport {
-  uploaded: number;
-  deduplicated: number;
-  retrying: number;
-  failed: number;
-  bytesSent: number;
-}
-
-export interface SyncEntry {
-  id: string;
-  name: string;
-  size: number;
-  offset: number;
-  status: "pending" | "uploading" | "done" | "failed" | "cancelled";
-  attempts: number;
-  lastError: string | null;
-}
-
-export interface SyncStatus {
-  enabled: boolean;
-  configured: boolean;
-  running: boolean;
-  lastRun: string | null;
-  lastReport: SyncReport | null;
-  lastError: string | null;
-  open: SyncEntry[];
-}
+export type { SyncEntry, SyncReport, SyncSettings, SyncStatus } from "../gen/types";
 
 export const SYNC_ITEMS: { key: string; label: string; hint: string }[] = [
   { key: "dictations", label: "Dictations", hint: "Text only." },

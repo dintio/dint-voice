@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { api, errorText, type DictationSetup, type DownloadProgress } from "../api";
+import { api, type DictationSetup } from "../api";
+import { useModelDownload } from "../hooks";
 import { LANGUAGE_NAMES, LANGUAGES, modeName, modesApi, type ModesState } from "../api/ai";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "./UpdateBanner";
+import { errorText } from "../utils";
 
 const SHORTCUTS: { value: string; label: string }[] = [
   { value: "right_option", label: "Right Option (⌥)" },
@@ -18,7 +19,6 @@ const gb = (n: number) => `${(n / 1e9).toFixed(2)} GB`;
 /** Settings → Dictation: permission, speech model, shortcut, live typing. */
 export function DictationSettings() {
   const [setup, setSetup] = useState<DictationSetup | null>(null);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [modes, setModes] = useState<ModesState | null>(null);
   const [languages, setLanguages] = useState<string[]>([]);
@@ -42,23 +42,12 @@ export function DictationSettings() {
     return () => window.removeEventListener("focus", reload);
   }, [reload]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<DownloadProgress>("model-download", (e) => {
-      if (e.payload.done) {
-        setProgress(null);
-        if (e.payload.error) setError(`Download failed: ${e.payload.error}`);
-        reload();
-      } else {
-        setProgress(e.payload);
-      }
-    }).then((u) => (disposed ? u() : (unlisten = u)));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [reload]);
+  const { progress, start } = useModelDownload({
+    onDone: (p) => {
+      if (p.error) setError(`Download failed: ${p.error}`);
+      reload();
+    },
+  });
 
   const save = async (key: string, value: unknown) => {
     try {
@@ -71,14 +60,9 @@ export function DictationSettings() {
   };
 
   const download = async (model: string) => {
-    try {
-      setError(null);
-      setProgress({ model, downloaded: 0, total: null, done: false, error: null });
-      await api.downloadModel(model);
-    } catch (e) {
-      setProgress(null);
-      setError(errorText(e));
-    }
+    setError(null);
+    const failed = await start(model);
+    if (failed) setError(failed);
   };
 
   if (!setup) return <div className="muted">{error ?? "Loading…"}</div>;

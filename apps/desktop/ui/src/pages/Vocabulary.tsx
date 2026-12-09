@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { errorText } from "../api";
 import { vocabularyApi, type DictionaryEntry, type Snippet, type Vocabulary } from "../api/ai";
+import { errorText } from "../utils";
 
 /** Dictionary terms (with spoken variants) and text snippets. */
 export function VocabularyPage() {

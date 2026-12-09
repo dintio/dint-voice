@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { errorText } from "../api";
-import { isFfmpegMissing, mediaApi, stripCode, type Waveform as WaveformData } from "../api/media";
+import { isFfmpegMissing, mediaApi, type Waveform as WaveformData } from "../api/media";
+import { errorText, stripCode } from "../utils";
 
 /**
  * Canvas waveform with progress and click-to-seek. `path` is a media path

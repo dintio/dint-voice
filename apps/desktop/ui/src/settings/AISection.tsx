@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "../api";
+import { useAction } from "../hooks";
 import {
   aiApi,
   TASKS,
@@ -10,6 +10,7 @@ import {
   type ModelInfo,
 } from "../api/ai";
 import { Switch } from "../pages/Plugins";
+import { errorText } from "../utils";
 
 const LOGIN_PROVIDERS: { id: LoginProvider; label: string }[] = [
   { id: "claude", label: "Claude" },
@@ -32,9 +33,10 @@ export function AISection() {
   const [draft, setDraft] = useState<AiSettings | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
-  const [busy, setBusy] = useState(false);
 
   const fail = (e: unknown) => setMessage({ text: errorText(e), error: true });
+  const action = useAction({ onError: fail, onSuccess: () => {} });
+  const busy = action.busy;
 
   const load = useCallback(() => {
     aiApi
@@ -59,17 +61,11 @@ export function AISection() {
     }
   };
 
-  const run = async (f: () => Promise<string | void>) => {
-    setBusy(true);
-    try {
+  const run = (f: () => Promise<string | void>) =>
+    action.run(async () => {
       const text = await f();
       if (text) setMessage({ text, error: false });
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   if (!state || !draft) {
     return (
