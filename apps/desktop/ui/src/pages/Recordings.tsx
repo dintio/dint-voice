@@ -122,7 +122,7 @@ export function RecordingsPage() {
           </button>
         </div>
       )}
-      {error && <div className="error">{error}</div>}
+      {error && <ErrorNote text={error} />}
       {info && <div className="muted small">{info}</div>}
       <div className="card screen-controls">
         <strong>Record screen</strong>
