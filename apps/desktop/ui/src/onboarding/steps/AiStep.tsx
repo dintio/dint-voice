@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { aiApi, type AiState } from "../../api/ai";
+import { KeyInput, keyStored, providerKind, ProviderPicker } from "../../components/AiConfig";
+import { useAction } from "../../hooks";
 import { useI18n, type StringKey } from "../i18n";
 import { useError, ErrorLine } from "./common";
 
 type AiChoice = "none" | "key" | "local";
-const KEY_PROVIDERS = ["openai", "anthropic", "openrouter", "groq"];
-const LOCAL_PROVIDERS = ["ollama", "lmstudio"];
 
 export function AiStep() {
   const { t } = useI18n();
@@ -16,8 +16,11 @@ export function AiStep() {
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
-  const [busy, setBusy] = useState(false);
   const { error, setError, report } = useError();
+  const { busy, run: runAction } = useAction({ onError: report });
+
+  const all = ai?.providers ?? [];
+  const ofKind = (kind: AiChoice) => all.filter((p) => providerKind(p) === kind).map((p) => p.id);
 
   useEffect(() => {
     aiApi
@@ -25,23 +28,24 @@ export function AiStep() {
       .then((s) => {
         setAi(s);
         const p = s.settings.provider;
-        setChoice(p === "none" ? "none" : LOCAL_PROVIDERS.includes(p) ? "local" : "key");
+        const meta = s.providers.find((x) => x.id === p);
+        setChoice(p === "none" ? "none" : meta && providerKind(meta) === "local" ? "local" : "key");
         if (p !== "none") setProvider(p);
         setModel(s.settings.model);
       })
       .catch(report);
   }, [report]);
 
-  const providers = (ai?.providers ?? []).filter((p) =>
-    choice === "local" ? LOCAL_PROVIDERS.includes(p.id) : KEY_PROVIDERS.includes(p.id),
-  );
+  const providers = all.filter((p) => providerKind(p) === (choice === "local" ? "local" : "key"));
 
   const pick = (c: AiChoice) => {
     setChoice(c);
     setResult(null);
     setModels([]);
-    if (c === "key" && !KEY_PROVIDERS.includes(provider)) setProvider("openai");
-    if (c === "local" && !LOCAL_PROVIDERS.includes(provider)) setProvider("ollama");
+    if (c !== "none") {
+      const ids = ofKind(c);
+      if (!ids.includes(provider) && ids[0]) setProvider(ids[0]);
+    }
     if (c === "none" && ai) void persist("none", "");
   };
 
@@ -51,21 +55,14 @@ export function AiStep() {
     setAi(next);
   };
 
-  const run = async (fn: () => Promise<void>) => {
-    setBusy(true);
+  const run = (fn: () => Promise<void>) => {
     setError(null);
-    try {
-      await fn();
-    } catch (e) {
-      report(e);
-    } finally {
-      setBusy(false);
-    }
+    return runAction(fn);
   };
 
   const detect = () =>
     run(async () => {
-      for (const p of LOCAL_PROVIDERS) {
+      for (const p of ofKind("local")) {
         const r = await aiApi.test(p);
         if (r.ok) {
           setProvider(p);
@@ -119,26 +116,19 @@ export function AiStep() {
         <div className="card">
           <label className="setting-row">
             <span>{t("ai.provider")}</span>
-            <select value={provider} onChange={(e) => setProvider(e.target.value)}>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <ProviderPicker providers={providers} value={provider} onChange={setProvider} />
           </label>
           {choice === "key" && (
             <label className="setting-row">
               <span>
-                {t("ai.apiKey")} {ai.keys[provider] && <span className="tag">✓</span>}
+                {t("ai.apiKey")} {keyStored(ai, "llm", provider) && <span className="tag">✓</span>}
               </span>
-              <input
-                type="password"
+              <KeyInput
                 className="selectable"
-                autoComplete="off"
                 value={key}
-                placeholder={ai.keys[provider] ? "••••••••" : "sk-…"}
-                onChange={(e) => setKey(e.target.value)}
+                onChange={setKey}
+                stored={keyStored(ai, "llm", provider)}
+                emptyPlaceholder="sk-…"
               />
             </label>
           )}
