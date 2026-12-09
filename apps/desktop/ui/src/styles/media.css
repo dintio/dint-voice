@@ -138,3 +138,36 @@
 .waveform-status {
   min-height: 24px;
 }
+
+/* recordings: capture rows wrap instead of pushing buttons off the card */
+.capture-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.capture-selects {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.capture-row select.capture-target {
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 420px;
+}
+.capture-actions {
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.error-note {
+  color: var(--danger);
+  background: rgba(215, 0, 21, 0.06);
+  border: 1px solid rgba(215, 0, 21, 0.2);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.error-note code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(215, 0, 21, 0.1);
+}

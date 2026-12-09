@@ -11,6 +11,7 @@ import {
 } from "../api/meetings";
 import { formatBytes, mediaApi, timecode, type PickedRegion } from "../api/media";
 import { CameraPanel } from "../components/CameraPanel";
+import { ErrorNote } from "../components/ErrorNote";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player } from "../components/Player";
 
@@ -124,6 +125,7 @@ export function RecordingsPage() {
       {error && <div className="error">{error}</div>}
       {info && <div className="muted small">{info}</div>}
       <div className="card screen-controls">
+        <strong>Record screen</strong>
         {live ? (
           <div className="meeting-live-row">
             <span className={`rec-dot${status.paused ? " paused" : ""}`} />
@@ -143,8 +145,9 @@ export function RecordingsPage() {
             )}
           </div>
         ) : (
-          <div className="setting-row">
+          <div className="capture-row">
             <select
+              className="capture-target"
               value={target}
               onChange={(e) => {
                 setTarget(e.target.value);
@@ -172,7 +175,7 @@ export function RecordingsPage() {
                 </optgroup>
               )}
             </select>
-            <div className="btn-row">
+            <div className="btn-row capture-actions">
               <button className="btn ghost" onClick={loadTargets}>
                 Refresh
               </button>
@@ -200,7 +203,7 @@ export function RecordingsPage() {
             </span>
           </div>
         )}
-        {status.error && <div className="error-text small">{status.error}</div>}
+        {status.error && <ErrorNote text={status.error} />}
         <div className="muted small">The screen is recorded with your microphone. System audio is not captured yet.</div>
       </div>
       <CameraPanel screenBusy={live} onFinished={reload} />
