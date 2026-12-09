@@ -152,6 +152,18 @@
   color: var(--accent-fg);
 }
 
+/* App language: device languages as quick buttons + a picker with every language */
+.onb-lang-row {
+  align-items: flex-start;
+}
+.onb-lang-picker {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Permissions */
 .onb-perms {
   display: flex;

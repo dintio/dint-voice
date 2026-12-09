@@ -189,6 +189,25 @@ impl SystemProfile {
     }
 }
 
+/// The user's preferred languages from the OS (most preferred first), as
+/// lower-case base codes (`nl-NL`, `nl_BE` → `nl`), without duplicates.
+pub fn preferred_languages() -> Vec<String> {
+    base_languages(sys_locale::get_locales())
+}
+
+/// Base language codes of BCP-47-ish locales, order kept, duplicates and junk dropped. Pure.
+pub fn base_languages(locales: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in locales {
+        let base = l.trim().split(['-', '_', '.', '@']).next().unwrap_or_default().to_ascii_lowercase();
+        let valid = (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_lowercase());
+        if valid && base != "c" && !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    out
+}
+
 /// Probes the running system. Never prompts, never blocks on GPU or D-Bus.
 pub fn probe() -> SystemProfile {
     let info = os_info::get();
@@ -247,6 +266,13 @@ mod tests {
         assert_eq!(OsVersion::parse("24.04 LTS"), Some(OsVersion::new(24, 4, 0)));
         assert_eq!(OsVersion::parse("rolling"), None);
         assert!(OsVersion::new(14, 2, 0) > OsVersion::new(14, 1, 9));
+    }
+
+    #[test]
+    fn base_languages_normalizes() {
+        let l = |v: &[&str]| base_languages(v.iter().map(|s| s.to_string()));
+        assert_eq!(l(&["nl-NL", "en_US.UTF-8", "nl-BE", "de"]), ["nl", "en", "de"]);
+        assert_eq!(l(&["C", "", "POSIX", "zh-Hant-TW", "fil-PH"]), ["zh", "fil"]);
     }
 
     #[test]
