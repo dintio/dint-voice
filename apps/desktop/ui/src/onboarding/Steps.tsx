@@ -281,9 +281,23 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
   const [rec, setRec] = useState<RecommendedSetup | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const { error, setError, report } = useError();
-  const pendingUse = useRef<string | null>(null);
 
-  const reload = useCallback(() => api.dictationSetup().then(setSetup).catch(report), [report]);
+  const reload = useCallback(
+    () =>
+      api
+        .dictationSetup()
+        .then((s) => {
+          setSetup(s);
+          // Coming back to this step while a download runs in the background.
+          setProgress((cur) =>
+            s.downloadingModel
+              ? (cur ?? { model: s.downloadingModel, downloaded: 0, total: null, done: false, error: null })
+              : null,
+          );
+        })
+        .catch(report),
+    [report],
+  );
 
   const use = useCallback(
     async (model: string) => {
@@ -312,12 +326,11 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
       subscribe<DownloadProgress>("model-download", (p) => {
         if (!p.done) return setProgress(p);
         setProgress(null);
+        // The backend selects the model itself (`select`), so this also works after leaving the step.
         if (p.error) setError(t("models.failed", { e: p.error }));
-        else if (pendingUse.current === p.model) void use(p.model);
-        pendingUse.current = null;
         reload();
       }),
-    [reload, setError, t, use],
+    [reload, setError, t],
   );
 
   // A recommended model that is already installed becomes the dictation model.
@@ -329,17 +342,18 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
     if (installed) void use(installed);
   }, [setup, rec, use]);
 
-  useEffect(() => setCanNext(!!setup?.modelInstalled), [setup, setCanNext]);
+  // A running download finishes in the background, so the user can go on.
+  const isSpeech = (id: string | null | undefined) => !!id && !!setup?.models.some((m) => m.id === id);
+  const downloading = isSpeech(progress?.model) || isSpeech(setup?.downloadingModel);
+  useEffect(() => setCanNext(!!setup?.modelInstalled || downloading), [setup, downloading, setCanNext]);
 
   const download = async (id: string) => {
     setError(null);
-    pendingUse.current = id;
     setProgress({ model: id, downloaded: 0, total: null, done: false, error: null });
     try {
-      await api.downloadModel(id);
+      await api.downloadModel(id, true);
     } catch (e) {
       setProgress(null);
-      pendingUse.current = null;
       report(e);
     }
   };
@@ -418,7 +432,8 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
         <summary>{t("models.others")}</summary>
         <div className="onb-model-list">{others.map((m) => row(m))}</div>
       </details>
-      {!setup.modelInstalled && (
+      {downloading && <div className="small muted">{t("models.background")}</div>}
+      {!setup.modelInstalled && !downloading && (
         <div className="small muted">
           {t("models.needModel")}{" "}
           <button type="button" className="link" onClick={next}>
@@ -428,6 +443,58 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
       )}
       <ErrorLine error={error} />
     </section>
+  );
+}
+
+/** Footer line on the later steps while a model download continues in the background. */
+export function BackgroundDownload() {
+  const { t } = useI18n();
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    let gotEvent = false;
+    let speech: Set<string> | null = null;
+    const pending: DownloadProgress[] = [];
+    // Only speech models (diarization downloads share the event).
+    const onEvent = (p: DownloadProgress) => {
+      if (!speech?.has(p.model)) return;
+      if (!p.done) return setProgress(p);
+      setProgress(null);
+      if (p.error) setFailed(p.error);
+    };
+    const off = subscribe<DownloadProgress>("model-download", (p) => {
+      gotEvent = true;
+      if (speech) onEvent(p);
+      else pending.push(p);
+    });
+    api
+      .dictationSetup()
+      .then((s) => {
+        if (!live) return;
+        speech = new Set(s.models.map((m) => m.id));
+        // An event already arrived: it is newer than this snapshot.
+        if (!gotEvent && s.downloadingModel && speech.has(s.downloadingModel))
+          setProgress({ model: s.downloadingModel, downloaded: 0, total: null, done: false, error: null });
+        pending.splice(0).forEach(onEvent);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
+
+  if (failed) return <span className="small error-text onb-bg-download">{t("models.failed", { e: failed })}</span>;
+  if (!progress) return null;
+  const pct = progress.total ? Math.round((progress.downloaded / progress.total) * 100) : null;
+  return (
+    <span className="small muted onb-bg-download" role="status">
+      <progress max={100} value={pct ?? undefined} />
+      {t("models.backgroundShort")}
+      {pct !== null ? ` · ${pct}%` : ""}
+    </span>
   );
 }
 

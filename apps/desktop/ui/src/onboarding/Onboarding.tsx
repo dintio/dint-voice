@@ -7,6 +7,7 @@ import { defaultUiLanguage, ONBOARDING_RESET_EVENT, onboardingApi, type Onboardi
 import { I18n, translator, type StringKey } from "./i18n";
 import {
   AiStep,
+  BackgroundDownload,
   DictationStep,
   DoneStep,
   LanguagesStep,
@@ -146,6 +147,7 @@ function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: Onb
           <button type="button" className="btn" disabled={step === 0} onClick={() => go(step - 1)}>
             {t("back")}
           </button>
+          {def.Component !== ModelsStep && <BackgroundDownload />}
           <div className="onb-foot-right">
             {!last && def.optional && (
               <button type="button" className="btn ghost" onClick={() => go(step + 1)}>
