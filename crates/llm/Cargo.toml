@@ -16,3 +16,6 @@ dint-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+getrandom = "0.4"
+sha2 = "0.10"
+url = "2.5"

@@ -1,10 +1,13 @@
 //! AI settings (no secrets), provider construction and the resolved,
 //! shared configuration used by the cleanup processor and `ai::complete`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
-use dint_llm::{Anthropic, CliProxy, OpenAiCompatible, OpenAiStt, Preset};
+use dint_llm::{
+    Anthropic, CliProxy, OAuthTokens, OpenAiCompatible, OpenAiStt, PendingLogin, Preset, Subscription,
+    SubscriptionAuth, SubscriptionProvider, TokenStore,
+};
 use dint_modes::VoiceMode;
 use dint_net::NetConfig;
 use dint_plugin::LlmProvider;
@@ -26,6 +29,8 @@ pub const LLM_PROVIDERS: &[&str] = &[
     "custom",
     "anthropic",
     "cliproxy",
+    "claude-subscription",
+    "codex-subscription",
 ];
 /// Cloud STT providers.
 pub const STT_PROVIDERS: &[&str] = &["openai", "groq", "custom"];
@@ -321,6 +326,59 @@ pub fn build_provider(
     }
 }
 
+/// Subscription login kept in the key store (`llm.<kind>`), rotated on refresh.
+struct KeychainTokens {
+    secrets: Arc<dyn SecretStore>,
+    kind: &'static str,
+}
+
+impl TokenStore for KeychainTokens {
+    fn load(&self) -> Option<OAuthTokens> {
+        read_key(Some(self.secrets.as_ref()), "llm", self.kind).and_then(|s| OAuthTokens::from_json(&s))
+    }
+    fn save(&self, tokens: &OAuthTokens) {
+        if let Err(e) = write_key(self.secrets.as_ref(), "llm", self.kind, &tokens.to_json()) {
+            tracing::warn!(%e, kind = self.kind, "saving refreshed subscription login failed");
+        }
+    }
+}
+
+/// Stored subscription login (for the account shown in Settings).
+pub fn subscription_tokens(secrets: Option<&dyn SecretStore>, sub: Subscription) -> Option<OAuthTokens> {
+    read_key(secrets, "llm", sub.provider_id()).and_then(|s| OAuthTokens::from_json(&s))
+}
+
+pub fn save_subscription(
+    secrets: &dyn SecretStore,
+    sub: Subscription,
+    t: &OAuthTokens,
+) -> Result<(), String> {
+    write_key(secrets, "llm", sub.provider_id(), &t.to_json())
+}
+
+/// Build an LLM provider of `kind`, reading its key (or subscription login) from `secrets`.
+pub fn build_llm(
+    kind: &str,
+    base_url: Option<&str>,
+    secrets: Option<&Arc<dyn SecretStore>>,
+    net: &NetConfig,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    if let Some(sub) = Subscription::from_provider_id(kind) {
+        if net.local_only {
+            return Err("Local-only mode is on: this provider is not on this computer".into());
+        }
+        let secrets = secrets.ok_or("The secure key store is not available")?;
+        if subscription_tokens(Some(secrets.as_ref()), sub).is_none() {
+            return Err(format!("{}: not signed in", sub.display_name()));
+        }
+        let store = Arc::new(KeychainTokens { secrets: secrets.clone(), kind: sub.provider_id() });
+        let auth = Arc::new(SubscriptionAuth::new(sub, store, net));
+        return Ok(SubscriptionProvider::new(auth, net).provider());
+    }
+    let key = if kind == "none" { None } else { read_key(secrets.map(|s| s.as_ref()), "llm", kind) };
+    build_provider(kind, base_url, key, net)
+}
+
 /// Cloud STT plugin, if enabled, consented and allowed.
 pub fn build_stt(s: &AiSettings, secrets: Option<&dyn SecretStore>) -> Result<Option<OpenAiStt>, String> {
     if s.stt_engine != "cloud" {
@@ -370,15 +428,14 @@ pub struct AiConfig {
 }
 
 impl AiConfig {
-    pub fn build(settings: AiSettings, secrets: Option<&dyn SecretStore>) -> Self {
+    pub fn build(settings: AiSettings, secrets: Option<&Arc<dyn SecretStore>>) -> Self {
         let net = settings.net();
         let mut tasks = BTreeMap::new();
         let mut errors = BTreeMap::new();
         for t in TASKS {
             let (kind, model) = settings.task_choice(t);
             let base = settings.base_url_for(&kind);
-            let key = if kind == "none" { None } else { read_key(secrets, "llm", &kind) };
-            match build_provider(&kind, base.as_deref(), key, &net) {
+            match build_llm(&kind, base.as_deref(), secrets, &net) {
                 Ok(provider) => {
                     tasks.insert((*t).to_owned(), Resolved { provider, kind, model });
                 }
@@ -408,6 +465,8 @@ pub struct AiShared {
     pub mode_override: Mutex<Option<String>>,
     pub vocabulary: Arc<RwLock<VocabularyData>>,
     pub secrets: RwLock<Option<Arc<dyn SecretStore>>>,
+    /// Subscription logins waiting for the pasted redirect URL, by OAuth state.
+    pub pending_logins: Mutex<HashMap<String, (PendingLogin, std::time::Instant)>>,
 }
 
 impl AiShared {
@@ -419,6 +478,7 @@ impl AiShared {
             mode_override: Mutex::new(None),
             vocabulary,
             secrets: RwLock::new(None),
+            pending_logins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -437,7 +497,7 @@ impl AiShared {
     /// Rebuild providers from the stored settings and keys.
     pub fn refresh(&self, store: &Store) -> AiConfig {
         let secrets = self.secrets();
-        let cfg = AiConfig::build(AiSettings::load(store), secrets.as_deref());
+        let cfg = AiConfig::build(AiSettings::load(store), secrets.as_ref());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
         cfg
     }

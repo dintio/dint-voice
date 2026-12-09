@@ -164,6 +164,17 @@ export interface CsvImport {
 
 export type LoginProvider = "claude" | "codex" | "gemini" | "antigravity" | "copilot" | "xai" | "kimi";
 export type AuthStatus = "pending" | "ok" | { error: string };
+export type Subscription = "claude" | "codex";
+export interface SubscriptionAccount {
+  subscription: Subscription;
+  name: string;
+  email: string | null;
+}
+export interface SubscriptionLogin {
+  state: string;
+  url: string;
+  redirectPrefix: string;
+}
 
 export const aiApi = {
   get: () => invoke<AiState>("ai_settings_get"),
@@ -181,6 +192,12 @@ export const aiApi = {
   cliproxyAccounts: () =>
     invoke<{ name: string; provider: string | null; email: string | null; disabled: boolean }[]>("cliproxy_accounts"),
   cliproxyRemove: (name: string) => invoke<void>("cliproxy_remove", { name }),
+  subscriptionLoginStart: (subscription: Subscription) =>
+    invoke<SubscriptionLogin>("subscription_login_start", { subscription }),
+  subscriptionLoginFinish: (login: string, pasted: string) =>
+    invoke<SubscriptionAccount>("subscription_login_finish", { login, pasted }),
+  subscriptionAccounts: () => invoke<SubscriptionAccount[]>("subscription_accounts"),
+  subscriptionLogout: (subscription: Subscription) => invoke<boolean>("subscription_logout", { subscription }),
 };
 
 export const modesApi = {

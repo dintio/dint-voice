@@ -16,7 +16,7 @@ use dint_plugin::{
     TextContext, TextProcessor,
 };
 
-use super::config::{AiShared, Resolved, build_provider, read_key};
+use super::config::{AiShared, Resolved, build_llm};
 
 pub const PLUGIN_ID: &str = "io.dint.llm-cleanup";
 
@@ -85,9 +85,8 @@ pub fn resolve_for_mode(shared: &AiShared, mode: &VoiceMode) -> Result<Resolved,
     let mut resolved = match llm.provider.as_deref().filter(|p| !p.is_empty()) {
         Some(kind) if cfg.tasks.get("cleanup").is_none_or(|r| r.kind != kind) => {
             let secrets = shared.secrets();
-            let key = read_key(secrets.as_deref(), "llm", kind);
             let base = cfg.settings.base_url_for(kind);
-            let provider = build_provider(kind, base.as_deref(), key, &cfg.settings.net())?;
+            let provider = build_llm(kind, base.as_deref(), secrets.as_ref(), &cfg.settings.net())?;
             Resolved { provider, kind: kind.to_owned(), model: String::new() }
         }
         _ => cfg.task("cleanup")?.clone(),

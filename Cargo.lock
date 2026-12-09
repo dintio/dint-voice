@@ -1435,9 +1435,12 @@ version = "0.1.0"
 dependencies = [
  "dint-net",
  "dint-plugin",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tracing",
+ "url",
 ]
 
 [[package]]

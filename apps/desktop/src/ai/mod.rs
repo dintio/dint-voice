@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dint_dictation::Dictator;
-use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, prompts};
+use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, Subscription, prompts};
 use dint_modes::{AppRule, VoiceMode};
 use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role, TextContext};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,10 @@ module_commands!(
     cliproxy_login_status,
     cliproxy_accounts,
     cliproxy_remove,
+    subscription_login_start,
+    subscription_login_finish,
+    subscription_accounts,
+    subscription_logout,
     list_modes,
     save_mode,
     delete_mode,
@@ -212,6 +216,14 @@ fn provider_dtos() -> Vec<ProviderDto> {
                     local: false,
                     experimental: false,
                 },
+                "claude-subscription" | "codex-subscription" => ProviderDto {
+                    id,
+                    name: Subscription::from_provider_id(id).map(Subscription::display_name).unwrap_or(id),
+                    default_base_url: "",
+                    needs_key: false,
+                    local: false,
+                    experimental: true,
+                },
                 "cliproxy" => ProviderDto {
                     id,
                     name: "CLIProxyAPI (subscription)",
@@ -303,6 +315,9 @@ pub async fn set_api_key(
     provider: String,
     key: String,
 ) -> CmdResult<()> {
+    if Subscription::from_provider_id(&provider).is_some() {
+        return Err(CmdError::from("Sign in to a subscription with “Sign in”, not with a key"));
+    }
     config::write_key(secrets(&state)?.as_ref(), &scope, &provider, &key).map_err(CmdError::from)?;
     tracing::info!(account = %format!("{scope}.{provider}"), "API key stored");
     refresh(&state);
@@ -351,8 +366,7 @@ fn provider_for(
         .map(|u| u.trim().to_owned())
         .or_else(|| cfg.settings.base_url_for(&kind));
     let secrets = shared.secrets();
-    let key = config::read_key(secrets.as_deref(), "llm", &kind);
-    let p = config::build_provider(&kind, base.as_deref(), key, &cfg.settings.net())?;
+    let p = config::build_llm(&kind, base.as_deref(), secrets.as_ref(), &cfg.settings.net())?;
     Ok((p, kind))
 }
 
@@ -519,6 +533,113 @@ pub async fn cliproxy_accounts(state: State<'_, AppState>) -> CmdResult<Vec<dint
 pub async fn cliproxy_remove(state: State<'_, AppState>, name: String) -> CmdResult<()> {
     let shared = state.ai.clone();
     blocking(move || management(&shared)?.delete_auth_file(&name).map_err(|e| e.to_string())).await
+}
+
+// ---------- subscription login (direct OAuth, experimental) ----------
+
+/// Pending logins expire after this long.
+const LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionLoginDto {
+    pub state: String,
+    pub url: String,
+    /// What the browser address bar starts with after login.
+    pub redirect_prefix: String,
+}
+
+/// Build the login URL and open it in the browser. The user signs in, copies
+/// the URL the browser lands on (a localhost page that does not load) and
+/// pastes it into [`subscription_login_finish`].
+#[tauri::command]
+pub async fn subscription_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    subscription: Subscription,
+) -> CmdResult<SubscriptionLoginDto> {
+    let pending = dint_llm::start_login(subscription).map_err(|e| CmdError::from(e.to_string()))?;
+    let dto = SubscriptionLoginDto {
+        state: pending.state.clone(),
+        url: pending.url.clone(),
+        redirect_prefix: subscription.redirect_uri().to_owned(),
+    };
+    {
+        let mut logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins.retain(|_, (_, at)| at.elapsed() < LOGIN_TTL);
+        logins.insert(pending.state.clone(), (pending, std::time::Instant::now()));
+    }
+    use tauri_plugin_opener::OpenerExt;
+    if let Err(e) = app.opener().open_url(&dto.url, None::<&str>) {
+        tracing::warn!(%e, "opening the login page failed; the user can copy the link");
+    }
+    Ok(dto)
+}
+
+/// Exchange the pasted redirect URL (or code) for tokens and store them.
+#[tauri::command]
+pub async fn subscription_login_finish(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    login: String,
+    pasted: String,
+) -> CmdResult<SubscriptionAccountDto> {
+    let pending = {
+        let logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins
+            .get(&login)
+            .filter(|(_, at)| at.elapsed() < LOGIN_TTL)
+            .map(|(p, _)| p.clone())
+            .ok_or_else(|| CmdError::from("This login expired. Click “Sign in” again."))?
+    };
+    let secrets = secrets(&state)?;
+    let net = state.ai.config().settings.net();
+    let sub = pending.subscription;
+    let tokens = blocking({
+        let pending = pending.clone();
+        move || dint_llm::finish_login(&pending, &pasted, &net).map_err(|e| e.to_string())
+    })
+    .await?;
+    config::save_subscription(secrets.as_ref(), sub, &tokens).map_err(CmdError::from)?;
+    state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner()).remove(&login);
+    tracing::info!(subscription = ?sub, "subscription signed in");
+    refresh(&state);
+    changed(&app);
+    Ok(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email: tokens.email })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAccountDto {
+    pub subscription: Subscription,
+    pub name: &'static str,
+    pub email: Option<String>,
+}
+
+/// Signed-in subscriptions (never the tokens).
+#[tauri::command]
+pub async fn subscription_accounts(state: State<'_, AppState>) -> CmdResult<Vec<SubscriptionAccountDto>> {
+    let secrets = state.ai.secrets();
+    Ok(Subscription::ALL
+        .into_iter()
+        .filter_map(|sub| {
+            let t = config::subscription_tokens(secrets.as_deref(), sub)?;
+            Some(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email: t.email })
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn subscription_logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    subscription: Subscription,
+) -> CmdResult<bool> {
+    let r = config::secret_ref("llm", subscription.provider_id()).map_err(CmdError::from)?;
+    let removed = secrets(&state)?.delete(&r)?;
+    refresh(&state);
+    changed(&app);
+    Ok(removed)
 }
 
 // ---------- voice modes ----------
@@ -790,14 +911,15 @@ mod tests {
 
     #[test]
     fn providers_are_built_from_settings_and_keys() {
-        let secrets = MemoryStore::new();
+        let secrets = Arc::new(MemoryStore::new());
+        let store_arc: Arc<dyn SecretStore> = secrets.clone();
         let mut s =
             AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(s.clone(), Some(&store_arc));
         assert!(cfg.task("cleanup").unwrap_err().contains("key missing"));
 
-        config::write_key(&secrets, "llm", "openai", "sk-xyz").unwrap();
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        config::write_key(secrets.as_ref(), "llm", "openai", "sk-xyz").unwrap();
+        let cfg = AiConfig::build(s.clone(), Some(&store_arc));
         let r = cfg.task("cleanup").unwrap();
         assert_eq!((r.kind.as_str(), r.model.as_str()), ("openai", "gpt-4o-mini"));
         assert_eq!(r.provider.name(), "OpenAI");
@@ -806,16 +928,35 @@ mod tests {
             "summary".into(),
             config::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
         );
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(s.clone(), Some(&store_arc));
         assert_eq!(cfg.task("summary").unwrap().model, "llama3");
         assert_eq!(cfg.task("summary").unwrap().kind, "ollama");
 
         s.local_only = true;
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(s.clone(), Some(&store_arc));
         assert!(cfg.task("cleanup").unwrap_err().contains("Local-only"));
         assert!(cfg.task("summary").is_ok(), "ollama is local");
 
-        let none = AiConfig::build(AiSettings::default(), Some(&secrets));
+        let none = AiConfig::build(AiSettings::default(), Some(&store_arc));
+        let sub = AiSettings {
+            provider: "claude-subscription".into(),
+            model: "claude-x".into(),
+            ..Default::default()
+        };
+        let cfg = AiConfig::build(sub.clone(), Some(&store_arc));
+        assert!(cfg.task("cleanup").unwrap_err().contains("not signed in"));
+        let tokens = dint_llm::OAuthTokens {
+            access: "a".into(),
+            refresh: "r".into(),
+            expires_at: u64::MAX / 2,
+            account_id: None,
+            email: Some("me@x.y".into()),
+        };
+        config::save_subscription(secrets.as_ref(), Subscription::Claude, &tokens).unwrap();
+        let cfg = AiConfig::build(sub.clone(), Some(&store_arc));
+        assert_eq!(cfg.task("cleanup").unwrap().provider.name(), "Claude subscription (Pro/Max)");
+        let local = AiConfig::build(AiSettings { local_only: true, ..sub }, Some(&store_arc));
+        assert!(local.task("cleanup").unwrap_err().contains("Local-only"));
         assert!(none.task("cleanup").is_err());
         assert!(
             config::is_loopback("http://127.0.0.1:11434/v1") && config::is_loopback("http://localhost/x")
