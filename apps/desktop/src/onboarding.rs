@@ -21,6 +21,7 @@ module_commands!(
     onboarding_finish,
     onboarding_reset,
     onboarding_set_language,
+    device_languages,
     permissions_status,
     request_permission,
     open_permission_settings,
@@ -33,8 +34,11 @@ pub const WIZARD_VERSION: u32 = 1;
 pub const STEP_COUNT: u32 = 8;
 pub const COMPLETED_KEY: &str = "onboarding.completed";
 pub const LANGUAGE_KEY: &str = "ui.language";
-/// UI languages the wizard has strings for.
-pub const UI_LANGUAGES: &[&str] = &["en", "nl"];
+/// Whether `code` is a plain ISO 639 language code (`nl`, `fil`). Any such
+/// code can be the UI language; untranslated ones show English text.
+pub fn valid_language(code: &str) -> bool {
+    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase())
+}
 /// Emitted after [`onboarding_reset`] so the main window shows the wizard again.
 pub const RESET_EVENT: &str = "onboarding-reset";
 
@@ -61,12 +65,12 @@ pub struct OnboardingState {
     pub completed_step: u32,
     pub completed: bool,
     pub version: u32,
-    /// `ui.language` when chosen (`en`/`nl`), else `None` (UI picks from the OS locale).
+    /// `ui.language` when chosen (ISO 639 code), else `None` (UI picks from the OS languages).
     pub language: Option<String>,
 }
 
 fn read_state(store: &Store) -> dint_store::Result<OnboardingState> {
-    let language = store.setting::<String>(LANGUAGE_KEY)?.filter(|l| UI_LANGUAGES.contains(&l.as_str()));
+    let language = store.setting::<String>(LANGUAGE_KEY)?.filter(|l| valid_language(l));
     Ok(OnboardingState {
         completed_step: store.get(&dint_store::keys::ONBOARDING_COMPLETED_STEP)?.min(STEP_COUNT),
         completed: store.setting::<bool>(COMPLETED_KEY)?.unwrap_or(false),
@@ -129,12 +133,19 @@ async fn onboarding_reset(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 
 #[tauri::command]
 async fn onboarding_set_language(state: State<'_, AppState>, language: String) -> CmdResult<OnboardingState> {
-    if !UI_LANGUAGES.contains(&language.as_str()) {
+    let language = language.trim().to_ascii_lowercase();
+    if !valid_language(&language) {
         return Err(CmdError::from(format!("unsupported language {language:?}")));
     }
     let store = state.store();
     store.set_setting(LANGUAGE_KEY, &language)?;
     Ok(read_state(&store)?)
+}
+
+/// The OS's preferred languages (base codes, most preferred first).
+#[tauri::command]
+async fn device_languages() -> CmdResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(dint_probe::preferred_languages).await.map_err(CmdError::from)
 }
 
 // ---------- permissions ----------
@@ -221,6 +232,7 @@ pub struct PermissionStatus {
 }
 
 /// `AVAuthorizationStatus` → state (0 not determined, 1 restricted, 2 denied, 3 authorized).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // pure, tested everywhere
 pub fn av_state(status: isize) -> PermState {
     match status {
         0 => PermState::NotDetermined,
@@ -626,6 +638,16 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(PermId::Microphone.settings_url().unwrap().ends_with("Privacy_Microphone"));
             assert!(PermId::Accessibility.needs_restart());
+        }
+    }
+
+    #[test]
+    fn language_codes() {
+        for ok in ["en", "nl", "fil", "zh"] {
+            assert!(valid_language(ok), "{ok}");
+        }
+        for bad in ["", "e", "EN", "nl-NL", "engl", "1a", "../x"] {
+            assert!(!valid_language(bad), "{bad}");
         }
     }
 

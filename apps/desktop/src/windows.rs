@@ -12,6 +12,8 @@
 //! - **quick**: small frameless popup at the mouse cursor (`show_quick`),
 //!   hidden on blur/Escape; actions run through `quick_action`. A global
 //!   shortcut (`shortcuts.quick`, default `ctrl+alt+d`, empty = off) opens it.
+//!   A second global shortcut (`shortcuts.meeting`, off by default) starts
+//!   or stops a meeting recording directly.
 //!
 //! On macOS both the overlay and the quick popup are converted to a
 //! non-activating `NSPanel` (see [`panel_config`]): they float above
@@ -67,6 +69,10 @@ pub const QUICK_SHORTCUT_KEY: &str = "shortcuts.quick";
 /// Default for [`QUICK_SHORTCUT_KEY`]; avoids Spotlight (cmd+space) and the
 /// input-source switcher (ctrl+space) on every platform.
 pub const QUICK_SHORTCUT_DEFAULT: &str = "ctrl+alt+d";
+/// Global shortcut that starts or stops a meeting (missing or empty = off).
+pub const MEETING_SHORTCUT_KEY: &str = "shortcuts.meeting";
+/// Suggested value for [`MEETING_SHORTCUT_KEY`] (the "Default" button).
+pub const MEETING_SHORTCUT_SUGGESTED: &str = "ctrl+alt+m";
 
 /// Pill size in logical pixels.
 const OVERLAY_SIZE: Size = Size::new(300.0, 56.0);
@@ -86,12 +92,13 @@ pub struct Windows {
     overlay: Mutex<OverlayRuntime>,
     ticker_running: AtomicBool,
     saver: Mutex<Option<mpsc::Sender<String>>>,
-    quick_shortcut: Mutex<QuickShortcut>,
+    quick_shortcut: Mutex<GlobalShortcut>,
+    meeting_shortcut: Mutex<GlobalShortcut>,
 }
 
-/// The running quick-action shortcut listener and its last error.
+/// A running global shortcut listener (quick actions, meeting) and its last error.
 #[derive(Default)]
-struct QuickShortcut {
+struct GlobalShortcut {
     listener: Option<Box<dyn dint_plugin::ShortcutListener>>,
     binding: Option<String>,
     error: Option<String>,
@@ -120,12 +127,21 @@ impl Windows {
             }),
             ticker_running: AtomicBool::new(false),
             saver: Mutex::new(None),
-            quick_shortcut: Mutex::new(QuickShortcut::default()),
+            quick_shortcut: Mutex::new(GlobalShortcut::default()),
+            meeting_shortcut: Mutex::new(GlobalShortcut::default()),
         }
     }
 
-    fn quick_shortcut(&self) -> std::sync::MutexGuard<'_, QuickShortcut> {
-        self.quick_shortcut.lock().unwrap_or_else(|e| e.into_inner())
+    fn quick_shortcut(&self) -> std::sync::MutexGuard<'_, GlobalShortcut> {
+        self.shortcut(ShellShortcut::Quick)
+    }
+
+    fn shortcut(&self, which: ShellShortcut) -> std::sync::MutexGuard<'_, GlobalShortcut> {
+        let m = match which {
+            ShellShortcut::Quick => &self.quick_shortcut,
+            ShellShortcut::Meeting => &self.meeting_shortcut,
+        };
+        m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn now_ms(&self) -> u64 {
@@ -187,14 +203,18 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     panels::install(app);
     apply_quick_shortcut(app);
+    apply_shell_shortcut(app, ShellShortcut::Meeting);
     watch_quick_shortcut(app);
     Ok(())
 }
 
 // --- macOS panels -------------------------------------------------------------
+// The values below are pure so they are unit-tested on every platform; only
+// macOS uses them at runtime.
 
 /// Which floating surface a [`PanelConfig`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum PanelKind {
     /// Recording overlay: never key, above full-screen apps and the menu bar.
     Overlay,
@@ -206,6 +226,7 @@ pub enum PanelKind {
 /// AppKit configuration of a floating panel, as raw values so it can be
 /// unit-tested on every platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct PanelConfig {
     /// Bits OR-ed into the window's `styleMask`.
     pub style_mask: u64,
@@ -219,25 +240,33 @@ pub struct PanelConfig {
 }
 
 /// `NSWindowStyleMaskNonactivatingPanel`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const STYLE_NONACTIVATING_PANEL: u64 = 1 << 7;
 /// `NSWindowCollectionBehaviorCanJoinAllSpaces`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_CAN_JOIN_ALL_SPACES: u64 = 1 << 0;
 /// `NSWindowCollectionBehaviorStationary`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_STATIONARY: u64 = 1 << 4;
 /// `NSWindowCollectionBehaviorIgnoresCycle`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_IGNORES_CYCLE: u64 = 1 << 6;
 /// `NSWindowCollectionBehaviorFullScreenAuxiliary`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
 /// `NSPopUpMenuWindowLevel`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEVEL_POP_UP_MENU: i64 = 101;
 /// `kCGScreenSaverWindowLevel - 1`: above full-screen apps, below the
 /// screen saver.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEVEL_BELOW_SCREEN_SAVER: i64 = 1000 - 1;
 
 /// Panel settings for the overlay and the quick popup.
 ///
 /// The quick popup uses `becomes_key_only_if_needed = false` so a click on
 /// one of its buttons keeps it key (it is made key explicitly when shown).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const fn panel_config(kind: PanelKind) -> PanelConfig {
     let collection_behavior = BEHAVIOR_CAN_JOIN_ALL_SPACES
         | BEHAVIOR_FULL_SCREEN_AUXILIARY
@@ -266,6 +295,7 @@ pub const fn panel_config(kind: PanelKind) -> PanelConfig {
 /// Window level and Spaces behaviour for short-lived floating windows (the
 /// region picker): above full-screen apps on every Space, but still a normal
 /// key-capable window (pure; tested).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const fn floating_window_config() -> (i64, u64) {
     (
         LEVEL_POP_UP_MENU,
@@ -764,6 +794,11 @@ pub struct ShellSettings {
     pub quick_shortcut_default: String,
     /// Why the quick shortcut is not working (e.g. Accessibility permission).
     pub quick_shortcut_error: Option<String>,
+    /// Shortcut that starts/stops a meeting; `None` = off.
+    pub meeting_shortcut: Option<String>,
+    pub meeting_shortcut_default: String,
+    /// Why the meeting shortcut is not working.
+    pub meeting_shortcut_error: Option<String>,
 }
 
 #[tauri::command]
@@ -771,10 +806,12 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
     let (autostart, autostart_supported) = crate::lifecycle::autostart_state();
     // The Accessibility permission may have been granted since the last
     // attempt: retry so the shortcut starts working without a restart.
-    let failed = app.state::<Windows>().quick_shortcut().error.is_some();
-    if failed && dint_shortcuts::has_permission() {
-        let handle = app.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || apply_quick_shortcut(&handle)).await;
+    for which in [ShellShortcut::Quick, ShellShortcut::Meeting] {
+        let failed = app.state::<Windows>().shortcut(which).error.is_some();
+        if failed && dint_shortcuts::has_permission() {
+            let handle = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || apply_shell_shortcut(&handle, which)).await;
+        }
     }
     Ok(ShellSettings {
         theme: current_theme(&app),
@@ -788,6 +825,11 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
         ),
         quick_shortcut_default: QUICK_SHORTCUT_DEFAULT.to_owned(),
         quick_shortcut_error: app.state::<Windows>().quick_shortcut().error.clone(),
+        meeting_shortcut: meeting_shortcut_from_setting(
+            read_setting::<serde_json::Value>(&app, MEETING_SHORTCUT_KEY).as_ref(),
+        ),
+        meeting_shortcut_default: MEETING_SHORTCUT_SUGGESTED.to_owned(),
+        meeting_shortcut_error: app.state::<Windows>().shortcut(ShellShortcut::Meeting).error.clone(),
     })
 }
 
@@ -808,7 +850,7 @@ pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<se
         OVERLAY_ENABLED_KEY | KEEP_IN_TRAY_KEY => {
             value.as_bool().map(Value::from).ok_or_else(|| format!("{key} must be true or false"))
         }
-        QUICK_SHORTCUT_KEY => match value {
+        QUICK_SHORTCUT_KEY | MEETING_SHORTCUT_KEY => match value {
             Value::Null => Ok(Value::from("")),
             Value::String(s) => validate_quick_shortcut(s).map(Value::from),
             _ => Err("the shortcut must be text".into()),
@@ -820,6 +862,13 @@ pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<se
 #[tauri::command]
 async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value) -> CmdResult<()> {
     let value = validate_shell_setting(&key, &value).map_err(CmdError::from)?;
+    if let Some(which) = ShellShortcut::for_key(&key) {
+        let other = which.other();
+        let other_stored = read_setting::<serde_json::Value>(&app, other.key());
+        if let Some(e) = shortcut_conflict(value.as_str().unwrap_or(""), other, other_stored.as_ref()) {
+            return Err(CmdError::from(e));
+        }
+    }
     app.state::<AppState>().store().set_setting(&key, &value)?;
     match key.as_str() {
         THEME_KEY => {
@@ -833,14 +882,15 @@ async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value
             }
             app.state::<Windows>().overlay().visible = false;
         }
-        QUICK_SHORTCUT_KEY => {
+        QUICK_SHORTCUT_KEY | MEETING_SHORTCUT_KEY => {
+            let which = ShellShortcut::for_key(&key).unwrap_or(ShellShortcut::Quick);
             let handle = app.clone();
             // Starting a keyboard listener can block briefly; keep it off the
             // async workers.
-            tauri::async_runtime::spawn_blocking(move || apply_quick_shortcut(&handle))
+            tauri::async_runtime::spawn_blocking(move || apply_shell_shortcut(&handle, which))
                 .await
                 .map_err(CmdError::from)?;
-            if let Some(e) = app.state::<Windows>().quick_shortcut().error.clone() {
+            if let Some(e) = app.state::<Windows>().shortcut(which).error.clone() {
                 return Err(CmdError::from(e));
             }
         }
@@ -1129,9 +1179,110 @@ pub fn quick_shortcut_from_setting(stored: Option<&serde_json::Value>) -> Option
     }
 }
 
-/// Validate a quick-action shortcut and return its normalized form. It
-/// needs a regular key plus at least one modifier, so typing never opens
-/// the popup by accident. An empty value (= off) is returned as `""`.
+/// Effective meeting shortcut from the stored setting: missing, not a
+/// string or empty = off (there is no default, to avoid clashing with
+/// shortcuts of other apps).
+pub fn meeting_shortcut_from_setting(stored: Option<&serde_json::Value>) -> Option<String> {
+    stored.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// A global shortcut owned by the shell (not the dictation shortcut).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellShortcut {
+    /// Opens the quick-action popup.
+    Quick,
+    /// Starts or stops a meeting recording.
+    Meeting,
+}
+
+impl ShellShortcut {
+    pub fn for_key(key: &str) -> Option<Self> {
+        match key {
+            QUICK_SHORTCUT_KEY => Some(Self::Quick),
+            MEETING_SHORTCUT_KEY => Some(Self::Meeting),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Quick => QUICK_SHORTCUT_KEY,
+            Self::Meeting => MEETING_SHORTCUT_KEY,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Quick => Self::Meeting,
+            Self::Meeting => Self::Quick,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Quick => "quick actions",
+            Self::Meeting => "meeting",
+        }
+    }
+
+    /// Effective binding for a stored setting value (`None` = off).
+    pub fn wanted(self, stored: Option<&serde_json::Value>) -> Option<String> {
+        match self {
+            Self::Quick => quick_shortcut_from_setting(stored),
+            Self::Meeting => meeting_shortcut_from_setting(stored),
+        }
+    }
+
+    /// Run on every press (main thread).
+    fn fire(self, app: &AppHandle) {
+        match self {
+            Self::Quick => toggle_quick(app),
+            Self::Meeting => {
+                // Starting/stopping a meeting opens devices and files: off the main thread.
+                let app = app.clone();
+                let _ = std::thread::Builder::new().name("meeting-shortcut".into()).spawn(move || {
+                    if let Err(e) = toggle_meeting(&app) {
+                        tracing::warn!(error = %e, "meeting shortcut failed");
+                        apply_overlay_event(
+                            &app,
+                            OverlayEvent::Error { kind: OverlayErrorKind::Other, message: Some(e) },
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Error when `binding` is the same shortcut as `other`'s stored binding
+/// (both normalized, so `alt+ctrl+m` equals `ctrl+alt+m`).
+pub fn shortcut_conflict(
+    binding: &str,
+    other: ShellShortcut,
+    other_stored: Option<&serde_json::Value>,
+) -> Option<String> {
+    let mine = validate_quick_shortcut(binding).ok().filter(|b| !b.is_empty())?;
+    let theirs = other.wanted(other_stored).and_then(|b| validate_quick_shortcut(&b).ok())?;
+    (mine == theirs).then(|| format!("{mine} is already the {} shortcut", other.label()))
+}
+
+/// Start a meeting, or stop the one that is recording. Returns the new
+/// meeting id, or `"stopped"`.
+pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
+    if crate::meetings::is_recording(app) {
+        crate::meetings::stop_meeting(app)?;
+        on_meeting_state(app, false);
+        Ok("stopped".into())
+    } else {
+        let id = crate::meetings::start_meeting(app)?;
+        on_meeting_state(app, true);
+        Ok(id)
+    }
+}
+
+/// Validate a global shell shortcut and return its normalized form. It
+/// needs a regular key plus at least one modifier, so typing never triggers
+/// it by accident. An empty value (= off) is returned as `""`.
 pub fn validate_quick_shortcut(binding: &str) -> Result<String, String> {
     let binding = binding.trim();
     if binding.is_empty() {
@@ -1141,28 +1292,33 @@ pub fn validate_quick_shortcut(binding: &str) -> Result<String, String> {
     dint_shortcuts::GlobalShortcutSource.validate(binding).map_err(|e| e.to_string())?;
     let parsed = dint_shortcuts::parse_binding(binding).map_err(|e| e.to_string())?;
     if parsed.is_modifier_only() {
-        return Err("the quick-action shortcut needs a key, not only modifiers".into());
+        return Err("the shortcut needs a key, not only modifiers".into());
     }
     if !parsed.has_modifiers() {
-        return Err("the quick-action shortcut needs at least one modifier (ctrl, alt, shift or cmd)".into());
+        return Err("the shortcut needs at least one modifier (ctrl, alt, shift or cmd)".into());
     }
     Ok(parsed.to_string())
 }
 
-/// (Re)start the global quick-action shortcut from the settings. Errors
-/// (e.g. missing Accessibility permission) are kept for Settings → General.
+/// (Re)start the global quick-action shortcut from the settings.
 pub fn apply_quick_shortcut(app: &AppHandle) {
+    apply_shell_shortcut(app, ShellShortcut::Quick);
+}
+
+/// (Re)start a global shell shortcut from the settings. Errors (e.g.
+/// missing Accessibility permission) are kept for Settings → General.
+pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
     let Some(windows) = app.try_state::<Windows>() else { return };
-    let stored = read_setting::<serde_json::Value>(app, QUICK_SHORTCUT_KEY);
-    let wanted = quick_shortcut_from_setting(stored.as_ref());
-    let mut qs = windows.quick_shortcut();
+    let stored = read_setting::<serde_json::Value>(app, which.key());
+    let wanted = which.wanted(stored.as_ref());
+    let mut qs = windows.shortcut(which);
     if qs.listener.is_some() && qs.binding == wanted {
         return; // already listening for this binding
     }
     if let Some(old) = qs.listener.take()
         && let Err(e) = old.stop()
     {
-        tracing::debug!(%e, "stopping the quick shortcut failed");
+        tracing::debug!(%e, shortcut = which.key(), "stopping the shortcut failed");
     }
     qs.binding = wanted.clone();
     qs.error = None;
@@ -1171,34 +1327,52 @@ pub fn apply_quick_shortcut(app: &AppHandle) {
     let sink: dint_plugin::ShortcutSink = Box::new(move |event| {
         if event == dint_plugin::ShortcutEvent::Pressed {
             let app = handle.clone();
-            let _ = handle.run_on_main_thread(move || toggle_quick(&app));
+            let _ = handle.run_on_main_thread(move || which.fire(&app));
         }
     });
     use dint_plugin::ShortcutSource as _;
-    let result = validate_quick_shortcut(&binding)
-        .and_then(|b| dint_shortcuts::GlobalShortcutSource.listen(&b, sink).map_err(|e| e.to_string()));
+    // Settings written outside the settings page (sync, control API) skip
+    // the duplicate check: never let the meeting shortcut shadow quick actions.
+    let conflict = match which {
+        ShellShortcut::Meeting => shortcut_conflict(
+            &binding,
+            ShellShortcut::Quick,
+            read_setting::<serde_json::Value>(app, QUICK_SHORTCUT_KEY).as_ref(),
+        ),
+        ShellShortcut::Quick => None,
+    };
+    let result = match conflict {
+        Some(e) => Err(e),
+        None => validate_quick_shortcut(&binding)
+            .and_then(|b| dint_shortcuts::GlobalShortcutSource.listen(&b, sink).map_err(|e| e.to_string())),
+    };
     match result {
         Ok(listener) => {
-            tracing::info!(%binding, "quick-action shortcut active");
+            tracing::info!(%binding, shortcut = which.key(), "global shortcut active");
             qs.listener = Some(listener);
         }
         Err(e) => {
-            tracing::warn!(%binding, error = %e, "quick-action shortcut unavailable");
+            tracing::warn!(%binding, shortcut = which.key(), error = %e, "global shortcut unavailable");
             qs.error = Some(e);
         }
     }
 }
 
-/// Re-apply the quick shortcut whenever `shortcuts.quick` changes, whoever
-/// wrote it (settings page, sync, control API).
+/// Re-apply the shell shortcuts whenever `shortcuts.quick` or
+/// `shortcuts.meeting` changes, whoever wrote it (settings page, sync, control API).
 fn watch_quick_shortcut(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
     let rx = state.store().subscribe_settings();
     let app = app.clone();
     let _ = std::thread::Builder::new().name("quick-shortcut-watch".into()).spawn(move || {
         while let Ok(changed) = rx.recv() {
+            // The meeting shortcut depends on the quick one (conflict check):
+            // re-apply it whenever either changes.
             if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY) {
-                apply_quick_shortcut(&app);
+                apply_shell_shortcut(&app, ShellShortcut::Quick);
+            }
+            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY || k == MEETING_SHORTCUT_KEY) {
+                apply_shell_shortcut(&app, ShellShortcut::Meeting);
             }
         }
     });
@@ -1320,15 +1494,7 @@ fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
             if let Some(w) = app.get_webview_window(QUICK) {
                 let _ = w.hide();
             }
-            if crate::meetings::is_recording(app) {
-                crate::meetings::stop_meeting(app)?;
-                on_meeting_state(app, false);
-                Ok("stopped".into())
-            } else {
-                let id = crate::meetings::start_meeting(app)?;
-                on_meeting_state(app, true);
-                Ok(id)
-            }
+            toggle_meeting(app)
         }
         "paste_last" => {
             release_focus(app);
@@ -1630,6 +1796,48 @@ mod tests {
         );
         assert_eq!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(null)).unwrap(), json!(""));
         assert!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(3)).is_err());
+    }
+
+    #[test]
+    fn meeting_shortcut_is_off_by_default_and_validated() {
+        use serde_json::json;
+        assert_eq!(meeting_shortcut_from_setting(None), None);
+        assert_eq!(meeting_shortcut_from_setting(Some(&json!(null))), None);
+        assert_eq!(meeting_shortcut_from_setting(Some(&json!(" "))), None);
+        assert_eq!(
+            meeting_shortcut_from_setting(Some(&json!(" ctrl+alt+m "))).as_deref(),
+            Some("ctrl+alt+m")
+        );
+
+        assert_eq!(
+            validate_shell_setting(MEETING_SHORTCUT_KEY, &json!("alt+ctrl+m")).unwrap(),
+            json!("ctrl+alt+m")
+        );
+        assert_eq!(validate_shell_setting(MEETING_SHORTCUT_KEY, &json!(null)).unwrap(), json!(""));
+        assert!(validate_shell_setting(MEETING_SHORTCUT_KEY, &json!("m")).is_err());
+        assert_eq!(validate_quick_shortcut(MEETING_SHORTCUT_SUGGESTED).unwrap(), MEETING_SHORTCUT_SUGGESTED);
+
+        assert_eq!(ShellShortcut::for_key(MEETING_SHORTCUT_KEY), Some(ShellShortcut::Meeting));
+        assert_eq!(ShellShortcut::for_key(QUICK_SHORTCUT_KEY), Some(ShellShortcut::Quick));
+        assert_eq!(ShellShortcut::for_key("ui.theme"), None);
+        assert_eq!(ShellShortcut::Meeting.other(), ShellShortcut::Quick);
+        assert_eq!(ShellShortcut::Meeting.wanted(None), None);
+        assert_eq!(ShellShortcut::Quick.wanted(None).as_deref(), Some(QUICK_SHORTCUT_DEFAULT));
+    }
+
+    #[test]
+    fn meeting_and_quick_shortcuts_may_not_clash() {
+        use serde_json::json;
+        // Quick unset = its default ctrl+alt+d.
+        assert!(shortcut_conflict("alt+ctrl+d", ShellShortcut::Quick, None).is_some());
+        assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Quick, None).is_none());
+        assert!(shortcut_conflict("ctrl+alt+d", ShellShortcut::Quick, Some(&json!(""))).is_none());
+        assert!(shortcut_conflict("", ShellShortcut::Quick, None).is_none());
+        // Meeting unset = off.
+        assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Meeting, None).is_none());
+        assert!(
+            shortcut_conflict("ctrl+alt+m", ShellShortcut::Meeting, Some(&json!("alt+ctrl+m"))).is_some()
+        );
     }
 
     #[test]

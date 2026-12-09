@@ -506,7 +506,8 @@ mod tests {
         assert!(a.contains(&"-vn".to_owned()));
         assert_eq!(a.last().unwrap(), "-");
         let a = decode_args(Path::new("-evil.m4a"));
-        assert!(a.iter().any(|x| x.to_string_lossy() == "./-evil.m4a"));
+        let guarded = Path::new(".").join("-evil.m4a");
+        assert!(a.iter().any(|x| Path::new(x) == guarded));
         assert!(needs_decode(Path::new("a.M4A")) && needs_decode(Path::new("b.webm")));
         assert!(!needs_decode(Path::new("a.wav")) && !needs_decode(Path::new("a.txt")));
     }

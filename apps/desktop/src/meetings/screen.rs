@@ -1032,7 +1032,8 @@ mod tests {
         let pos = |x: &str| s.iter().position(|a| a == x).unwrap();
         assert_eq!(s[pos("-c:v") + 1], "copy");
         assert_eq!(s[pos("-c:a") + 1], "aac");
-        assert!(s.contains(&"./-mic.wav".to_owned()), "leading dash is neutralised: {s:?}");
+        let guarded = Path::new(".").join("-mic.wav").to_string_lossy().into_owned();
+        assert!(s.contains(&guarded), "leading dash is neutralised: {s:?}");
         assert_eq!(s.last().unwrap(), "/v/out.mp4");
         assert!(!s.contains(&"-itsoffset".to_owned()), "no offset when in sync");
     }

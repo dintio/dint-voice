@@ -740,6 +740,8 @@ mod tests {
 
     #[test]
     fn path_scoping() {
+        // `d` is only needed by the unix symlink check; keep it alive regardless.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (d, s) = store();
         assert!(s.resolve("2026/12/a.wav").is_ok());
         for bad in ["../x.wav", "/etc/passwd", "2026/../../x", ""] {

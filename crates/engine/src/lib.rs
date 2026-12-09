@@ -67,6 +67,11 @@ impl Plugin for TranscribeCpp {
     fn register(&self, r: &mut Registrar<'_>) -> Result<()> {
         r.speech_engine(ENGINE_ID, self.engine.clone())
     }
+    /// Free the models before the process exits: ggml's Metal device destructor (run from
+    /// `exit()`) aborts when a model still holds GPU residency sets.
+    fn shutdown(&self) {
+        self.unload_all();
+    }
 }
 
 struct LocalEngine {
