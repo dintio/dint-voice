@@ -1,5 +1,6 @@
 [package]
 name = "dint-net"
+description = "Shared HTTP client for Dint Voice: profiles, retries, local-only mode, verified downloads."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +11,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "multipart", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tracing.workspace = true
+url = "2.5"
+
+[dev-dependencies]
+tempfile.workspace = true
