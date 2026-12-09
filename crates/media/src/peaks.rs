@@ -415,7 +415,10 @@ pub fn needs_decode(path: &Path) -> bool {
 pub fn decode_args(input: &Path) -> Vec<std::ffi::OsString> {
     // A leading '-' would be read as an option.
     let input_arg = if input.as_os_str().to_string_lossy().starts_with('-') {
-        Path::new(".").join(input).into_os_string()
+        // `./` on every platform (Windows accepts `/` too); `join` would give `.\`.
+        let mut s = std::ffi::OsString::from("./");
+        s.push(input.as_os_str());
+        s
     } else {
         input.as_os_str().to_owned()
     };
