@@ -17,6 +17,11 @@ export interface ShellSettings {
   quickShortcutDefault: string;
   /** Why the quick shortcut does not work (e.g. Accessibility permission). */
   quickShortcutError: string | null;
+  /** Shortcut that starts or stops a meeting; null = off. */
+  meetingShortcut: string | null;
+  meetingShortcutDefault: string;
+  /** Why the meeting shortcut does not work. */
+  meetingShortcutError: string | null;
 }
 
 export type OverlayStateName =
@@ -68,7 +73,13 @@ export interface QuickState {
 export const shellApi = {
   settings: () => invoke<ShellSettings>("shell_settings"),
   setSetting: (
-    key: "ui.theme" | "overlay.enabled" | "overlay.anchor" | "app.keep_running_in_tray" | "shortcuts.quick",
+    key:
+      | "ui.theme"
+      | "overlay.enabled"
+      | "overlay.anchor"
+      | "app.keep_running_in_tray"
+      | "shortcuts.quick"
+      | "shortcuts.meeting",
     value: unknown,
   ) => invoke<void>("set_shell_setting", { key, value }),
   /** Validate a shortcut; resolves to the normalized binding ("" = off). */

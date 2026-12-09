@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
 
     // Single instance: a second launch forwards argv (deep links, CLI flags) and exits.
     let control_server = match control::acquire(&dirs)? {
-        control::Acquired::Primary(server) => server,
+        control::Acquired::Primary(server) => *server,
         control::Acquired::Forwarded => return Ok(()),
     };
 

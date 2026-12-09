@@ -1876,7 +1876,7 @@ mod tests {
         assert_eq!(cfg.disk.min_free_bytes, 300 * 1024 * 1024);
         assert_eq!(cfg.pause_keep_sources, Duration::from_secs(120));
         assert_eq!(cfg.all_sources_lost_after, Duration::from_secs(5), "clamped to a sane minimum");
-        assert_eq!(cfg.track_path(CoreTrack::Microphone), PathBuf::from("/tmp/a/rid-microphone.wav"));
+        assert_eq!(cfg.track_path(CoreTrack::Microphone), Path::new("/tmp/a").join("rid-microphone.wav"));
     }
 
     #[test]

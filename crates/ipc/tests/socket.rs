@@ -286,9 +286,15 @@ fn connection_limit_queues_instead_of_failing() {
     });
     let _handle = server.serve(Arc::new(FakeApi::default())).unwrap();
     // An idle raw connection occupies the only slot until its idle timeout.
+    // Time from before it connects: its idle timer starts after that, so the
+    // queued call cannot finish sooner however long the sleep overshoots on a
+    // loaded CI runner.
+    let started = std::time::Instant::now();
     let _hog = raw(&_handle);
     std::thread::sleep(Duration::from_millis(50));
-    let started = std::time::Instant::now();
     assert!(IpcClient::for_data_dir(dir.path()).call(ControlRequest::Status, T).is_ok());
-    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(
+        started.elapsed() >= Duration::from_millis(280),
+        "call was not queued behind the idle connection"
+    );
 }

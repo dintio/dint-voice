@@ -101,6 +101,8 @@ export interface DictationSetup {
   live: boolean;
   models: SpeechModel[];
   downloading: boolean;
+  /** Model being downloaded (speech or diarization), if any. */
+  downloadingModel: string | null;
 }
 
 export interface DownloadProgress {
@@ -130,7 +132,8 @@ export const api = {
   dictationSetup: () => invoke<DictationSetup>("dictation_setup"),
   applyDictationSettings: () => invoke<DictationSetup>("apply_dictation_settings"),
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
-  downloadModel: (model: string) => invoke<void>("download_model", { model }),
+  /** `select`: make it the dictation model once installed (even if the UI is gone). */
+  downloadModel: (model: string, select = false) => invoke<void>("download_model", { model, select }),
   cancelDownload: () => invoke<void>("cancel_download"),
 };
 

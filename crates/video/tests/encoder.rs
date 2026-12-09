@@ -1,6 +1,10 @@
 //! Encoder tests: a fake ffmpeg shell script (always), and a real 30-frame
 //! encode when `ffmpeg` is on PATH (skipped otherwise).
 
+// The fake ffmpeg is a shell script, so most tests (and their helpers) are
+// unix-only; keep the shared imports quiet on Windows.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
