@@ -1,5 +1,6 @@
 [package]
 name = "dint-sync"
+description = "Sync for Dint Voice: persistent resumable upload queue (BLAKE3, dedupe), sync targets (HTTP tus-like, folder, fake), sync policy and merge helpers."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +11,15 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+dint-core.workspace = true
+dint-store.workspace = true
+blake3 = "1.8"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

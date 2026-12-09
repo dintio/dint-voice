@@ -1,6 +1,6 @@
 [package]
 name = "dint-capture"
-description = "Microphone capture for Dint Voice (built-in audio-source plugin)."
+description = "Microphone capture and reliable multi-track recording sessions for Dint Voice."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,11 @@ workspace = true
 cpal = "0.18"
 dint-core.workspace = true
 dint-plugin.workspace = true
+fs4 = "1.1"
 hound = "3.5"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

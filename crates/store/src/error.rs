@@ -12,6 +12,12 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("no platform data directory found")]
     NoDataDir,
+    #[error("row not found in {0}")]
+    NotFound(&'static str),
+    #[error("a recording is already active on this device ({active})")]
+    AlreadyRecording { active: uuid::Uuid },
+    #[error("refusing to store a secret-looking value in setting {key}; use the keychain")]
+    SecretInSettings { key: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

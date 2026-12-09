@@ -15,6 +15,7 @@ use dint_core::Track;
 use dint_plugin::{AudioDevice, AudioSink, AudioSource, AudioStream, PluginError, Result};
 
 use crate::dsp::{Resampler, downmix_into};
+use crate::source::{OpenedSource, SessionSource, SourceEvent, SourceEventSink};
 
 /// The system microphone (cpal default host). Registered by
 /// [`crate::Microphone`] as audio source `"default"`.
@@ -77,51 +78,113 @@ impl AudioSource for CpalMicrophone {
     }
 
     fn open(&self, device: Option<&str>, sample_rate: u32, sink: AudioSink) -> Result<Box<dyn AudioStream>> {
-        if sample_rate == 0 {
-            return Err(failed("sample rate must be > 0"));
-        }
-        let wanted = device.map(str::to_owned);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name("dint-microphone".into())
-            .spawn(move || {
-                let stream = match start_stream(wanted.as_deref(), sample_rate, sink) {
-                    Ok(s) => {
-                        let _ = ready_tx.send(Ok(()));
-                        s
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                // Block until stop() sends or the handle is dropped.
-                let _ = stop_rx.recv();
-                if let Err(e) = stream.pause() {
-                    tracing::debug!("pausing microphone stream: {e}");
-                }
-                drop(stream);
-            })
-            .map_err(PluginError::Io)?;
+        open_stream(device, sample_rate, sink, None).map(|(s, _)| s as Box<dyn AudioStream>)
+    }
+}
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Box::new(CpalStream { stop: Some(stop_tx), thread: Some(thread) })),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
+impl SessionSource for CpalMicrophone {
+    fn name(&self) -> &str {
+        "Microphone"
+    }
+
+    fn track(&self) -> Track {
+        Track::Microphone
+    }
+
+    fn devices(&self) -> Result<Vec<AudioDevice>> {
+        AudioSource::devices(self)
+    }
+
+    /// Like [`AudioSource::open`], but cpal stream errors are forwarded as
+    /// [`SourceEvent`]s instead of only being logged.
+    fn open(
+        &self,
+        device: Option<&str>,
+        sample_rate: u32,
+        sink: AudioSink,
+        events: SourceEventSink,
+    ) -> Result<OpenedSource> {
+        let (stream, device) = open_stream(device, sample_rate, sink, Some(events))?;
+        Ok(OpenedSource { stream, device: Some(device) })
+    }
+}
+
+/// Map a cpal stream error to a [`SourceEvent`] (`None` = harmless, only logged).
+pub(crate) fn source_event(err: &cpal::Error) -> Option<SourceEvent> {
+    use cpal::ErrorKind as K;
+    match err.kind() {
+        K::DeviceNotAvailable | K::HostUnavailable => {
+            Some(SourceEvent::DeviceLost { reason: err.to_string() })
+        }
+        K::PermissionDenied => Some(SourceEvent::PermissionRevoked),
+        K::StreamInvalidated | K::BackendError | K::Other => {
+            Some(SourceEvent::StreamError { message: err.to_string() })
+        }
+        _ => None,
+    }
+}
+
+fn open_stream(
+    device: Option<&str>,
+    sample_rate: u32,
+    sink: AudioSink,
+    events: Option<SourceEventSink>,
+) -> Result<(Box<CpalStream>, AudioDevice)> {
+    if sample_rate == 0 {
+        return Err(failed("sample rate must be > 0"));
+    }
+    let wanted = device.map(str::to_owned);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<AudioDevice>>(1);
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("dint-microphone".into())
+        .spawn(move || {
+            let stream = match start_stream(wanted.as_deref(), sample_rate, sink, events) {
+                Ok((s, dev)) => {
+                    let _ = ready_tx.send(Ok(dev));
+                    s
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            // Block until stop() sends or the handle is dropped.
+            let _ = stop_rx.recv();
+            if let Err(e) = stream.pause() {
+                tracing::debug!("pausing microphone stream: {e}");
             }
-            Err(_) => {
-                let _ = thread.join();
-                Err(failed("microphone thread exited unexpectedly"))
-            }
+            drop(stream);
+        })
+        .map_err(PluginError::Io)?;
+
+    match ready_rx.recv() {
+        Ok(Ok(dev)) => Ok((Box::new(CpalStream { stop: Some(stop_tx), thread: Some(thread) }), dev)),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(failed("microphone thread exited unexpectedly"))
         }
     }
 }
 
-fn start_stream(wanted: Option<&str>, sample_rate: u32, sink: AudioSink) -> Result<cpal::Stream> {
+fn start_stream(
+    wanted: Option<&str>,
+    sample_rate: u32,
+    sink: AudioSink,
+    events: Option<SourceEventSink>,
+) -> Result<(cpal::Stream, AudioDevice)> {
     let host = cpal::default_host();
     let device = find_device(&host, wanted)?;
+    let default_id = host.default_input_device().as_ref().and_then(device_id);
+    let info = AudioDevice {
+        id: device_id(&device).unwrap_or_default(),
+        name: device_name(&device),
+        is_default: default_id.is_some() && default_id == device_id(&device),
+    };
     let supported = device
         .default_input_config()
         .map_err(|e| failed(format!("no input config for {}: {e}", device_name(&device))))?;
@@ -136,23 +199,23 @@ fn start_stream(wanted: Option<&str>, sample_rate: u32, sink: AudioSink) -> Resu
         "opening microphone"
     );
     let stream = match format {
-        SampleFormat::I8 => build::<i8>(&device, &config, sample_rate, sink),
-        SampleFormat::I16 => build::<i16>(&device, &config, sample_rate, sink),
-        SampleFormat::I24 => build::<I24>(&device, &config, sample_rate, sink),
-        SampleFormat::I32 => build::<i32>(&device, &config, sample_rate, sink),
-        SampleFormat::I64 => build::<i64>(&device, &config, sample_rate, sink),
-        SampleFormat::U8 => build::<u8>(&device, &config, sample_rate, sink),
-        SampleFormat::U16 => build::<u16>(&device, &config, sample_rate, sink),
-        SampleFormat::U24 => build::<U24>(&device, &config, sample_rate, sink),
-        SampleFormat::U32 => build::<u32>(&device, &config, sample_rate, sink),
-        SampleFormat::U64 => build::<u64>(&device, &config, sample_rate, sink),
-        SampleFormat::F32 => build::<f32>(&device, &config, sample_rate, sink),
-        SampleFormat::F64 => build::<f64>(&device, &config, sample_rate, sink),
+        SampleFormat::I8 => build::<i8>(&device, &config, sample_rate, sink, events),
+        SampleFormat::I16 => build::<i16>(&device, &config, sample_rate, sink, events),
+        SampleFormat::I24 => build::<I24>(&device, &config, sample_rate, sink, events),
+        SampleFormat::I32 => build::<i32>(&device, &config, sample_rate, sink, events),
+        SampleFormat::I64 => build::<i64>(&device, &config, sample_rate, sink, events),
+        SampleFormat::U8 => build::<u8>(&device, &config, sample_rate, sink, events),
+        SampleFormat::U16 => build::<u16>(&device, &config, sample_rate, sink, events),
+        SampleFormat::U24 => build::<U24>(&device, &config, sample_rate, sink, events),
+        SampleFormat::U32 => build::<u32>(&device, &config, sample_rate, sink, events),
+        SampleFormat::U64 => build::<u64>(&device, &config, sample_rate, sink, events),
+        SampleFormat::F32 => build::<f32>(&device, &config, sample_rate, sink, events),
+        SampleFormat::F64 => build::<f64>(&device, &config, sample_rate, sink, events),
         other => return Err(failed(format!("unsupported sample format: {other}"))),
     }
     .map_err(|e| failed(format!("cannot open microphone: {e}")))?;
     stream.play().map_err(|e| failed(format!("cannot start microphone: {e}")))?;
-    Ok(stream)
+    Ok((stream, info))
 }
 
 fn build<T>(
@@ -160,6 +223,7 @@ fn build<T>(
     config: &cpal::StreamConfig,
     target_rate: u32,
     mut sink: AudioSink,
+    mut events: Option<SourceEventSink>,
 ) -> std::result::Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample,
@@ -192,7 +256,12 @@ where
                 sink_failed = true;
             }
         },
-        |err: cpal::Error| tracing::warn!("microphone stream error: {err}"),
+        move |err: cpal::Error| {
+            tracing::warn!("microphone stream error: {err}");
+            if let (Some(ev), Some(sink)) = (source_event(&err), events.as_mut()) {
+                let _ = catch_unwind(AssertUnwindSafe(|| sink(ev)));
+            }
+        },
         None,
     )
 }

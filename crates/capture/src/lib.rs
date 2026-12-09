@@ -1,9 +1,18 @@
-//! Microphone capture for Dint Voice (built-in audio-source plugin).
+//! Microphone capture and reliable recording for Dint Voice.
 //!
 //! [`Microphone`] registers a cpal-backed [`AudioSource`] (`"default"`,
 //! [`Track::Microphone`]). Audio is taken in the device's native format,
 //! downmixed to mono and resampled to the rate the host asks for.
 //! [`FakeMicrophone`] is a hardware-free source for tests.
+//!
+//! The reliability layer (docs/plan/07-video-reliability.md):
+//! - [`RecordingSession`]: multi-track recording over one shared clock, with
+//!   pause/resume, gaps, device switching, level warnings, disk guard,
+//!   recording lock and a `session.json` sidecar.
+//! - [`WavTrackWriter`] / [`WavWriter`]: incremental WAV with periodic header
+//!   flush; [`repair_wav`] and [`recover_session`] for crash recovery.
+//! - [`DeviceWatcher`], [`LevelMonitor`], [`DiskGuard`], [`RecordingLock`].
+//! - [`testing`]: scripted sources and fault injection (ENOSPC, hangs, unplugs).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,11 +25,39 @@ use dint_plugin::{
     PluginManifest, Registrar, Result,
 };
 
+mod disk;
 mod dsp;
+mod error;
+mod level;
+mod lock;
+mod manifest;
 mod mic;
+mod session;
+mod source;
+pub mod testing;
+mod watcher;
+mod wav;
 
+pub use disk::{DiskGuard, DiskGuardConfig, DiskStatus, FreeSpaceFn, Preflight, system_free_space};
 pub use dsp::{Resampler, downmix, resample, rms_level};
+pub use error::{CaptureError, CaptureResult, is_disk_full};
+pub use level::{LevelConfig, LevelMonitor, LevelReading, LevelWarning, to_dbfs};
+pub use lock::{LockHolder, RecordingLock};
+pub use manifest::{
+    MANIFEST_VERSION, ManifestTrack, RecoveryReport, SessionManifest, TrackEvent, TrackRecovery, TrackStatus,
+    find_manifests, recover_session,
+};
 pub use mic::CpalMicrophone;
+pub use session::{
+    AfterWake, FinishedRecording, PowerEvent, Recorder, RecordingSession, SessionConfig, SessionNotice,
+    SharedSession, StartOutcome, Ticker, TrackSpec, spawn_ticker,
+};
+pub use source::{OpenedSource, PlainSource, SessionSource, SourceEvent, SourceEventSink, choose_device};
+pub use watcher::{DeviceChange, DeviceWatcher};
+pub use wav::{
+    AudioTrackWriter, FileFactory, FinishedTrack, FlushPolicy, MediaFile, RepairedWav, TrackWriter,
+    WAV_HEADER_LEN, WavFormat, WavTrackWriter, WavWriter, part_path, real_files, repair_wav,
+};
 
 pub const PLUGIN_ID: &str = "io.dint.microphone";
 
@@ -291,12 +328,16 @@ mod tests {
     #[ignore = "needs a real microphone"]
     fn record_one_second_from_real_mic() {
         let mic = CpalMicrophone;
-        println!("devices: {:#?}", mic.devices().unwrap());
+        println!("devices: {:#?}", AudioSource::devices(&mic).unwrap());
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
-        let stream = mic
-            .open(None, 16_000, Box::new(move |s: &[f32]| g.lock().unwrap().extend_from_slice(s)))
-            .unwrap();
+        let stream = AudioSource::open(
+            &mic,
+            None,
+            16_000,
+            Box::new(move |s: &[f32]| g.lock().unwrap().extend_from_slice(s)),
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(1));
         stream.stop().unwrap();
         let samples = std::mem::take(&mut *got.lock().unwrap());

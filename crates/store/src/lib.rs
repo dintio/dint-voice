@@ -11,24 +11,45 @@
 mod convert;
 mod dictations;
 mod error;
+mod history;
+mod jobs;
 mod meetings;
 mod paths;
+mod recordings;
 mod search;
 mod settings;
+mod uploads;
 mod vocabulary;
+mod voice_modes;
 
 use std::path::Path;
+use std::sync::{Mutex, mpsc};
 
 use rusqlite::{Connection, OpenFlags};
 use rusqlite_migration::{M, Migrations};
 
 pub use error::{Error, Result};
+pub use history::{HistoryFilter, HistoryItem, HistoryPage, TextSource, TextVersion};
+pub use jobs::{Backoff, Job, JobKind, JobStatus};
 pub use paths::DataDirs;
+pub use recordings::{
+    Recording, RecordingKind, RecordingState, RecordingTrack, StartOutcome, StopReason, TrackEvent,
+    TrackEventKind, TrackKind, TrackStatus, VideoContainer, VideoFile,
+};
+pub use settings::keys;
+pub use settings::{AnySettingKey, Scope, SettingKey, SettingsChanged, StoredSetting, looks_like_secret};
+pub use uploads::{UploadEntry, UploadStatus};
+pub use voice_modes::StoredVoiceMode;
 
-const MIGRATIONS: &[M<'static>] = &[M::up(include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[M<'static>] = &[
+    M::up(include_str!("../migrations/0001_initial.sql")),
+    M::up(include_str!("../migrations/0002_recordings_jobs_modes_sync.sql")),
+];
 
 pub struct Store {
     conn: Connection,
+    /// Receivers of [`SettingsChanged`] (see [`Store::subscribe_settings`]).
+    watchers: Mutex<Vec<mpsc::Sender<SettingsChanged>>>,
 }
 
 impl Store {
@@ -41,7 +62,7 @@ impl Store {
         configure(&conn)?;
         migrations().to_latest(&mut conn)?;
         tracing::debug!(path = %path.display(), "store opened");
-        Ok(Self { conn })
+        Ok(Self::from_conn(conn))
     }
 
     /// Read-only handle for UI queries while another handle writes.
@@ -51,7 +72,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(Self { conn })
+        Ok(Self::from_conn(conn))
     }
 
     /// In-memory database, for tests and previews.
@@ -59,18 +80,50 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         configure(&conn)?;
         migrations().to_latest(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self::from_conn(conn))
     }
 
-    /// Mark meetings that were still recording when the app died.
-    /// Call once at startup, before any recording starts.
+    fn from_conn(conn: Connection) -> Self {
+        Self { conn, watchers: Mutex::new(Vec::new()) }
+    }
+
+    /// Crash recovery. Call once at startup, before any recording starts:
+    /// * meetings still `recording` → `interrupted`;
+    /// * recordings in an active state → `interrupted`, each with a queued
+    ///   `recover` job (file repair) in `processing_jobs`;
+    /// * jobs that were `running` → back to `queued`;
+    /// * uploads that were `uploading` stay due and resume at their stored offset.
+    ///
+    /// Returns the number of interrupted meetings plus recordings.
     pub fn recover_interrupted(&self) -> Result<usize> {
-        let n = self.conn.execute(
+        let now = dint_core::now();
+        let tx = self.conn.unchecked_transaction()?;
+        let meetings = tx.execute(
             "UPDATE meetings SET status = 'interrupted', updated_at = ?1 WHERE status = 'recording'",
-            [convert::ts(dint_core::now())],
+            [convert::ts(now)],
         )?;
+        let ids: Vec<dint_core::Id<Recording>> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM recordings WHERE state IN ('arming', 'recording', 'paused', 'finalizing')",
+            )?;
+            stmt.query_map([], |r| convert::get_id(r, 0))?.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute(
+            "UPDATE recordings SET state = 'interrupted', ended_at = COALESCE(ended_at, ?1), updated_at = ?1
+             WHERE state IN ('arming', 'recording', 'paused', 'finalizing')",
+            [convert::ts(now)],
+        )?;
+        tx.execute(
+            "UPDATE processing_jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
+            [convert::ts(now)],
+        )?;
+        tx.commit()?;
+        for id in &ids {
+            self.enqueue_job(&Job::new(JobKind::Recover, Some(id.uuid()), serde_json::json!({})))?;
+        }
+        let n = meetings + ids.len();
         if n > 0 {
-            tracing::warn!(count = n, "marked interrupted meetings");
+            tracing::warn!(meetings, recordings = ids.len(), "marked interrupted sessions");
         }
         Ok(n)
     }
@@ -100,6 +153,27 @@ mod tests {
     #[test]
     fn migrations_are_valid() {
         migrations().validate().unwrap();
+    }
+
+    #[test]
+    fn upgrades_v1_database_with_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            Migrations::from_slice(&MIGRATIONS[..1]).to_latest(&mut conn).unwrap();
+            conn.execute(
+                "INSERT INTO dictations (id, created_at, raw_text, final_text) VALUES (?1, 1, 'hoi', 'hoi')",
+                [uuid::Uuid::now_v7().as_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), 2);
+        let page = s.history_page(&HistoryFilter::default()).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].voice_mode, None);
+        assert_eq!(s.search("hoi", 5).unwrap().len(), 1);
     }
 
     #[test]

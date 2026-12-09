@@ -1,5 +1,6 @@
 [package]
 name = "dint-video"
+description = "Screen/video capture, frame pacing, ffmpeg encoding and A/V sync for Dint Voice recordings."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,4 +10,20 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# macOS ScreenCaptureKit backend (`SckSource`).
+sck = ["dep:screencapturekit"]
+
 [dependencies]
+dint-capture.workspace = true
+dint-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "12.0.1", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -10,3 +10,16 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "ansi"] }
+tracing-appender = "0.2.5"
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+regex = "1.13"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+dint-probe.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

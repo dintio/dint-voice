@@ -5,10 +5,16 @@
 
 mod id;
 mod model;
+mod recording;
 mod transcript;
 
 pub use id::Id;
 pub use model::*;
+pub use recording::{
+    FakeClock, MonotonicClock, RecordingAction, RecordingClock, RecordingEvent, RecordingKind,
+    RecordingState, StopReason, TrackEventKind, TrackKind, TransitionError, transition,
+    transition_with_actions,
+};
 pub use transcript::{Segment, SegmentState, Transcript};
 
 /// Current time in UTC. Kept here so every crate stamps rows the same way.

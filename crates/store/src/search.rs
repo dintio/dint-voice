@@ -41,7 +41,7 @@ impl Store {
     }
 }
 
-fn to_fts_query(input: &str) -> Option<String> {
+pub(crate) fn to_fts_query(input: &str) -> Option<String> {
     let terms: Vec<String> = input
         .split_whitespace()
         .map(|t| t.replace('"', ""))

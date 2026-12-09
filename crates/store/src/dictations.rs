@@ -3,6 +3,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::Store;
 use crate::convert::{from_ts, get_id, get_opt_id, key, opt_key, ts};
+use crate::history::TextSource;
 use crate::{Error, Result};
 
 const COLUMNS: &str =
@@ -28,10 +29,65 @@ impl Store {
         Ok(())
     }
 
-    /// Replace the final text after cleanup or auto-correction.
+    /// Replace the final text (user edit in the history). The previous text is
+    /// kept in `text_versions` and the FTS index follows via trigger.
+    /// `raw_text` never changes. Fails with [`Error::NotFound`] for an unknown id.
     pub fn update_dictation_text(&self, id: Id<Dictation>, final_text: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE dictations SET final_text = ?2 WHERE id = ?1", params![key(id), final_text])?;
+        self.update_dictation_text_from(id, final_text, TextSource::Edit)
+    }
+
+    /// Like [`Store::update_dictation_text`] with an explicit source (LLM rewrite,
+    /// re-transcription, sync). The first change also stores the original text.
+    /// Writing the current text again is a no-op.
+    pub fn update_dictation_text_from(
+        &self,
+        id: Id<Dictation>,
+        final_text: &str,
+        source: TextSource,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current: Option<String> = tx
+            .query_row("SELECT final_text FROM dictations WHERE id = ?1", [key(id)], |r| r.get(0))
+            .optional()?;
+        let current = current.ok_or(Error::NotFound("dictations"))?;
+        if current == final_text {
+            return Ok(());
+        }
+        let now = ts(dint_core::now());
+        let has_versions: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM text_versions WHERE dictation_id = ?1)",
+            [key(id)],
+            |r| r.get(0),
+        )?;
+        if !has_versions {
+            tx.execute(
+                "INSERT INTO text_versions (dictation_id, text, source, created_at) VALUES (?1, ?2, 'original', ?3)",
+                params![key(id), current, now],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO text_versions (dictation_id, text, source, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![key(id), final_text, source.as_str(), now],
+        )?;
+        tx.execute(
+            "UPDATE dictations SET final_text = ?2, updated_at = ?3 WHERE id = ?1",
+            params![key(id), final_text, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record which voice mode and engine produced a dictation (history filters).
+    pub fn set_dictation_meta(
+        &self,
+        id: Id<Dictation>,
+        voice_mode: Option<&str>,
+        engine: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE dictations SET voice_mode = ?2, engine = ?3, updated_at = ?4 WHERE id = ?1",
+            params![key(id), voice_mode, engine, ts(dint_core::now())],
+        )?;
         Ok(())
     }
 
@@ -56,7 +112,7 @@ impl Store {
     }
 }
 
-fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Dictation> {
+pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Dictation> {
     let method: Option<String> = row.get(6)?;
     Ok(Dictation {
         id: get_id(row, 0)?,

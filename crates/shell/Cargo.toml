@@ -1,5 +1,6 @@
 [package]
 name = "dint-shell"
+description = "Framework-neutral desktop shell services for Dint Voice: overlay placement, window state, tray menu model, lifecycle, autostart, overlay state machine and power events."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +11,10 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

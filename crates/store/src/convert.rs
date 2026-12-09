@@ -48,6 +48,35 @@ pub fn get_opt_id<T>(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Op
     row.get::<_, Option<Key<T>>>(idx).map(|k| k.map(|k| k.0))
 }
 
+/// Define a fieldless enum stored as TEXT, with `ALL`, `as_str` and `parse`.
+macro_rules! text_enum {
+    ($(#[$m:meta])* $vis:vis enum $name:ident { $($(#[$vm:meta])* $variant:ident = $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        $vis enum $name { $($(#[$vm])* $variant),+ }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
+
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(Self::$variant),)+ _ => None }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+pub(crate) use text_enum;
+
 /// Parse an enum stored as text, turning unknown values into a typed error.
 pub fn parse_enum<T>(column: &'static str, value: String, parse: fn(&str) -> Option<T>) -> Result<T> {
     parse(&value).ok_or(Error::InvalidValue { column, value })
