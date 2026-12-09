@@ -37,14 +37,15 @@ pub const PAIR_EVENT: &str = "pair-request";
 pub const OAUTH_EVENT: &str = "oauth-callback";
 
 pub enum Acquired {
-    Primary(IpcServer),
+    /// Boxed: the server is large on Windows (named-pipe listener).
+    Primary(Box<IpcServer>),
     /// Another instance runs; our argv was forwarded to it.
     Forwarded,
 }
 
 pub fn acquire(dirs: &DataDirs) -> anyhow::Result<Acquired> {
     match InstanceGuard::acquire(dirs.root()).context("single-instance lock")? {
-        InstanceGuard::Primary(server) => Ok(Acquired::Primary(server)),
+        InstanceGuard::Primary(server) => Ok(Acquired::Primary(Box::new(server))),
         InstanceGuard::Secondary(client) => {
             let argv: Vec<String> = std::env::args().skip(1).collect();
             let cwd = std::env::current_dir().ok();
