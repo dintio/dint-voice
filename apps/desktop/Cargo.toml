@@ -61,6 +61,9 @@ dint-video = { workspace = true, features = ["sck"] }
 # Non-activating NSPanel for the overlay and quick-action popup (plan 05).
 tauri-nspanel = "2.1"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow"] }
+# Onboarding: AVFoundation microphone/camera authorization (raw msg_send).
+objc2 = "0.6"
+block2 = "0.6"
 
 [dev-dependencies]
 tempfile.workspace = true

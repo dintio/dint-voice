@@ -1616,6 +1616,7 @@ name = "dint-voice"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2",
  "dint-capture",
  "dint-clipboard",
  "dint-core",
@@ -1638,6 +1639,7 @@ dependencies = [
  "dint-store",
  "dint-sync",
  "dint-video",
+ "objc2",
  "objc2-app-kit",
  "serde",
  "serde_json",

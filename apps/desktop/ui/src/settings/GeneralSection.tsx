@@ -9,6 +9,7 @@ import {
   type Theme,
 } from "../api/shell";
 import { Switch } from "../pages/Plugins";
+import { onboardingApi } from "../onboarding/api";
 
 const ANCHORS: { value: OverlayAnchor; label: string }[] = [
   { value: "caret", label: "Next to the text cursor" },
@@ -56,6 +57,15 @@ export function GeneralSection() {
         {!s && !error && <div className="muted small">Loading…</div>}
         {s && (
           <>
+            <div className="setting-row">
+              <div>
+                <div>Setup guide</div>
+                <div className="small muted">Permissions, languages, speech models and shortcut, step by step.</div>
+              </div>
+              <button className="btn" onClick={() => void onboardingApi.reset().catch(() => {})}>
+                Run setup again
+              </button>
+            </div>
             <div className="setting-row">
               <div>
                 <div>Start at login</div>

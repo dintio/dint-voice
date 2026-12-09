@@ -1,0 +1,350 @@
+/* First-run setup wizard (onboarding/Onboarding.tsx). */
+
+.onb-loading {
+  height: 100%;
+  background: var(--bg);
+}
+
+.onb {
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  background: var(--bg);
+}
+
+.onb-head,
+.onb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 24px;
+}
+.onb-head {
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+}
+.onb-head button {
+  -webkit-app-region: no-drag;
+}
+.onb-foot {
+  border-top: 1px solid var(--border);
+}
+.onb-foot-right {
+  display: flex;
+  gap: 8px;
+}
+
+.onb-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  min-width: 140px;
+}
+.onb-logo {
+  color: var(--accent);
+  font-size: 18px;
+}
+
+.onb-dots {
+  display: flex;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.onb-dot {
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--border);
+  cursor: pointer;
+  transition:
+    width 0.2s,
+    background 0.2s;
+}
+.onb-dot.done {
+  background: var(--accent);
+  border-color: var(--accent);
+  opacity: 0.55;
+}
+.onb-dot.current {
+  width: 26px;
+  border-radius: 5px;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.onb-dot:disabled {
+  cursor: default;
+}
+
+.onb-body {
+  overflow-y: auto;
+  padding: 28px 24px 24px;
+  animation: onb-in 0.18s ease-out;
+}
+@keyframes onb-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.onb-step {
+  max-width: 640px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.onb-step-label {
+  max-width: 640px;
+  margin: 0 auto 6px;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.onb-step h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 650;
+}
+.onb-lead {
+  margin: 0;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.onb-features {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.onb-privacy {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+}
+
+/* Segmented control */
+.onb-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.onb-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  padding: 5px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.onb-seg button + button {
+  border-left: 1px solid var(--border);
+}
+.onb-seg button.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* Permissions */
+.onb-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.onb-perm {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+.onb-perm.granted {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+.onb-perm-icon {
+  font-size: 22px;
+  width: 32px;
+  text-align: center;
+}
+.onb-perm-text {
+  flex: 1;
+  min-width: 0;
+}
+.onb-perm-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.onb-state {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.onb-state.granted {
+  color: var(--ok);
+}
+.onb-state.denied {
+  color: var(--danger);
+}
+.onb-state.not_determined {
+  color: var(--warn);
+}
+.onb-state.unsupported {
+  color: var(--muted);
+}
+.onb-note.warn {
+  border-color: var(--warn);
+}
+
+/* Language chips */
+.onb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.onb-chip {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font: inherit;
+  cursor: pointer;
+}
+.onb-chip:hover {
+  background: var(--hover);
+}
+.onb-chip.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.onb-chip.more {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+/* Models */
+.onb-model.recommended {
+  border-color: var(--accent);
+}
+.onb-model.dim {
+  opacity: 0.7;
+}
+.onb-model-actions {
+  flex-shrink: 0;
+}
+.onb-others summary {
+  cursor: pointer;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.onb-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ok-text {
+  color: var(--ok);
+}
+
+/* AI options */
+.onb-options {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.onb-option {
+  text-align: left;
+  font: inherit;
+  color: var(--fg);
+  cursor: pointer;
+}
+.onb-option.on {
+  border-color: var(--accent);
+  background: var(--active);
+}
+
+/* Done */
+.onb-test {
+  width: 100%;
+  resize: vertical;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--fg);
+}
+.onb-test:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.onb-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+.onb-status .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.onb-status.recording .dot {
+  background: var(--danger);
+  animation: onb-pulse 1s infinite;
+}
+.onb-status.transcribing .dot {
+  background: var(--warn);
+}
+.onb-status.inserted .dot {
+  background: var(--ok);
+}
+.onb-status.failed {
+  color: var(--danger);
+}
+.onb-level {
+  display: inline-block;
+  height: 4px;
+  max-width: 80px;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.1s;
+}
+@keyframes onb-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.onb-tips {
+  margin: 0;
+  padding-left: 18px;
+}
+
+@media (max-width: 620px) {
+  .onb-options {
+    grid-template-columns: 1fr;
+  }
+  .onb-brand {
+    min-width: 0;
+  }
+}
