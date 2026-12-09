@@ -79,7 +79,8 @@ impl IpcClient {
             return Self::exchange(stream, req);
         }
         // No I/O timeouts on this transport (Windows named pipes): wait on a helper
-        // thread. On timeout it is left blocked; it ends when the app closes the pipe.
+        // thread. On timeout it is left blocked (holding a server slot) until the app
+        // closes the pipe; fine for the short-lived CLI and second instances that use this.
         let (tx, rx) = mpsc::channel();
         thread::Builder::new().name("dint-ipc-call".into()).spawn(move || {
             let _ = tx.send(Self::exchange(stream, req));

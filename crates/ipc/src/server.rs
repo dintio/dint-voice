@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Listener as _;
 #[cfg(unix)]
@@ -251,7 +251,8 @@ impl ServerHandle {
     }
 
     /// Stops accepting, removes the socket and releases the lock. Open connections finish
-    /// their current request and then close on their own.
+    /// their current request and then close on their own. If the accept thread cannot be
+    /// woken within 5 s it is detached and the lock stays held until the process exits.
     pub fn shutdown(mut self) {
         self.stop_now();
     }
@@ -262,8 +263,8 @@ impl ServerHandle {
         // Wake the blocking accept with throw-away connections. One attempt is not enough:
         // a Windows pipe can be briefly busy (no free instance), so retry until the thread
         // ends, and never wait forever (that would hang app shutdown).
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !accept.is_finished() && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !accept.is_finished() && Instant::now() < deadline {
             if let Ok(name) = self.endpoint.name() {
                 let _ = interprocess::local_socket::ConnectOptions::new()
                     .name(name)
@@ -276,10 +277,13 @@ impl ServerHandle {
             if accept.join().is_err() {
                 tracing::error!("ipc accept thread panicked");
             }
+            self.lock.take();
         } else {
-            tracing::warn!("ipc accept thread did not stop in time; detaching it");
+            // The listener still exists: keep the instance lock (leak it until the process
+            // exits) so no new primary binds the same address meanwhile.
+            tracing::warn!("ipc accept thread did not stop in time; detaching it and keeping the lock");
+            std::mem::forget(self.lock.take());
         }
-        self.lock.take();
     }
 }
 

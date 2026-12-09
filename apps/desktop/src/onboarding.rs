@@ -220,8 +220,8 @@ pub struct PermissionStatus {
     pub needs_restart: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
 /// `AVAuthorizationStatus` → state (0 not determined, 1 restricted, 2 denied, 3 authorized).
+#[cfg(any(target_os = "macos", test))]
 pub fn av_state(status: isize) -> PermState {
     match status {
         0 => PermState::NotDetermined,

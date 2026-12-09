@@ -52,15 +52,18 @@ impl RecordingLock {
             }
             Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
         }
+        // A crashed holder may have left its sidecar; never report it as ours.
+        let _ = std::fs::remove_file(holder_path(&path));
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         let json = serde_json::to_vec(&holder)?;
         file.write_all(&json)?;
         file.sync_data()?;
-        // Atomic replace, so readers never see a half-written holder.
+        // Diagnostics only, so best-effort. Atomic replace: readers never see half a holder.
         let tmp = with_suffix(&path, ".holder.tmp");
-        std::fs::write(&tmp, &json)?;
-        std::fs::rename(&tmp, holder_path(&path))?;
+        if let Err(e) = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, holder_path(&path))) {
+            tracing::warn!(error = %e, "could not write the recording lock holder file");
+        }
         Ok(Self { file, path, holder })
     }
 
@@ -144,6 +147,23 @@ mod tests {
         assert_eq!(RecordingLock::current_holder(&path), None);
         let b = RecordingLock::acquire(&path, holder("b")).unwrap();
         assert_eq!(b.holder().recording_id, "b");
+    }
+
+    #[test]
+    fn holder_sidecar_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.lock");
+        let sidecar = holder_path(&path);
+        // A stale sidecar from a crash is ignored while the lock is free and replaced on acquire.
+        std::fs::write(&sidecar, serde_json::to_vec(&holder("dead")).unwrap()).unwrap();
+        assert_eq!(RecordingLock::current_holder(&path), None);
+        let a = RecordingLock::acquire(&path, holder("a")).unwrap();
+        let on_disk: LockHolder = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(on_disk.recording_id, "a");
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(read_holder(&path, &mut f).unwrap().recording_id, "a");
+        a.release();
+        assert!(!sidecar.exists(), "removed on release");
     }
 
     #[test]
