@@ -116,11 +116,6 @@ impl Dictator {
         Inserter::new(self.shared.registry.clone(), Some(target), self.shared.preferred.clone()).insert(text)
     }
 
-    /// The per-app inserter memory shared by all dictations of this dictator.
-    pub fn insert_preferences(&self) -> InsertPreferences {
-        self.shared.preferred.clone()
-    }
-
     /// True while audio is being recorded.
     pub fn is_recording(&self) -> bool {
         lock(&self.shared.session).is_some()

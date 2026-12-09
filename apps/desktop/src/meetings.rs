@@ -854,10 +854,10 @@ fn apply_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
 fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, String), String> {
     let stt: Option<String> = setting(state, "stt.engine");
     let reg = state.registry();
-    if let Some(stt) = stt.as_deref().filter(|s| *s == "cloud" || s.starts_with("io.dint.stt.")) {
+    if let Some(stt) = stt.as_deref().filter(|s| *s == "cloud" || dint_llm::is_cloud_engine(s)) {
         let ids = reg.ids("speech-engine");
         let id = if stt == "cloud" {
-            ids.into_iter().find(|i| i.starts_with("io.dint.stt."))
+            ids.into_iter().find(|i| dint_llm::is_cloud_engine(i))
         } else {
             ids.into_iter().find(|i| i == stt)
         };
@@ -871,7 +871,7 @@ fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, Strin
             return Ok((id, engine, model));
         }
     }
-    let id = format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID);
+    let id = dint_engine::local_engine_id();
     let engine = reg.speech_engine(&id).ok_or("The local speech engine is not available")?;
     let model = setting::<String>(state, crate::dictation::MODEL_KEY)
         .filter(|m| !m.is_empty())

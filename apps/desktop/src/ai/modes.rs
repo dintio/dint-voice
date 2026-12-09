@@ -7,11 +7,6 @@ use dint_store::Store;
 
 use super::config::AiSettings;
 
-/// Registry id of the cloud STT engine for a provider.
-pub fn cloud_engine_id(provider: &str) -> String {
-    format!("io.dint.stt.{provider}/cloud")
-}
-
 /// Pick the voice mode for `target`: manual override, else rules (if
 /// `modes.auto_select`), else `modes.default`.
 pub fn select_for_target(
@@ -50,7 +45,7 @@ pub fn apply_mode(
     if let Some(code) = mode.language.code() {
         config.languages = vec![code.to_owned()];
     }
-    let cloud = cloud_engine_id(&ai.stt_cloud);
+    let cloud = dint_llm::cloud_engine_id(&ai.stt_cloud);
     if let Some(engine) = mode.engine.as_deref().filter(|e| has_engine(e)) {
         config.engine = Some(engine.to_owned());
         if let Some(m) = &mode.model {

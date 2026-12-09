@@ -161,7 +161,7 @@ fn prefs(state: &AppState) -> Prefs {
             .unwrap_or_default()
     };
     let config = DictationConfig {
-        engine: Some(format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID)),
+        engine: Some(dint_engine::local_engine_id()),
         model: get(MODEL_KEY).as_str().unwrap_or(dint_engine::default_model_id()).to_owned(),
         languages: serde_json::from_value(get(LANGUAGES_KEY)).unwrap_or_default(),
         live: get(LIVE_KEY).as_bool().unwrap_or(true),
@@ -263,11 +263,10 @@ impl Runtime {
         if dint_engine::is_installed(&models_dir, &model) {
             let registry = state.registry.clone();
             std::thread::spawn(move || {
-                let engine = registry.read().unwrap_or_else(|e| e.into_inner()).speech_engine(&format!(
-                    "{}/{}",
-                    dint_engine::PLUGIN_ID,
-                    dint_engine::ENGINE_ID
-                ));
+                let engine = registry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .speech_engine(&dint_engine::local_engine_id());
                 if let Some(engine) = engine {
                     let started = std::time::Instant::now();
                     let silence = dint_plugin::AudioChunk {

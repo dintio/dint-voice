@@ -52,8 +52,6 @@ module_commands!(
 
 /// Emitted after AI settings, keys or modes change.
 pub const AI_CHANGED_EVENT: &str = "ai-changed";
-/// Plugin id prefix of the cloud STT engines.
-const STT_PLUGIN_PREFIX: &str = "io.dint.stt.";
 
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let state = app.state::<AppState>();
@@ -85,7 +83,7 @@ pub fn refresh(state: &AppState) -> AiConfig {
         let mut reg = state.registry_mut();
         let old: Vec<String> = reg
             .plugins()
-            .filter(|p| p.manifest.id.starts_with(STT_PLUGIN_PREFIX))
+            .filter(|p| dint_llm::is_cloud_engine(&p.manifest.id))
             .map(|p| p.manifest.id.clone())
             .collect();
         for id in old {
@@ -836,7 +834,7 @@ mod tests {
         let stt = config::build_stt(&s, Some(&secrets)).unwrap().unwrap();
         use dint_plugin::Plugin;
         assert_eq!(stt.manifest().id, "io.dint.stt.openai");
-        assert_eq!(modes::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
+        assert_eq!(dint_llm::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
         s.local_only = true;
         assert!(config::build_stt(&s, Some(&secrets)).is_err());
     }

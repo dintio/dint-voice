@@ -25,6 +25,10 @@ pub use models::{CatalogModel, catalog, default_model_id, download, is_installed
 pub const PLUGIN_ID: &str = "io.dint.transcribe-cpp";
 /// Id of the registered speech engine (full id `io.dint.transcribe-cpp/local`).
 pub const ENGINE_ID: &str = "local";
+/// Registry id of the on-device speech engine (`io.dint.transcribe-cpp/local`).
+pub fn local_engine_id() -> String {
+    format!("{PLUGIN_ID}/{ENGINE_ID}")
+}
 /// Sample rate the engine expects (mono f32).
 pub const SAMPLE_RATE: u32 = 16_000;
 
@@ -368,7 +372,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = Registry::new();
         reg.load(Arc::new(TranscribeCpp::new(dir.path().to_path_buf()))).unwrap();
-        let engine = reg.speech_engine("io.dint.transcribe-cpp/local").expect("engine registered");
+        assert_eq!(local_engine_id(), "io.dint.transcribe-cpp/local");
+        let engine = reg.speech_engine(&local_engine_id()).expect("engine registered");
         assert!(engine.models().is_empty(), "nothing installed yet");
     }
 
