@@ -154,6 +154,12 @@ pub fn status_info(dictation: DictationState, meeting_recording: bool) -> Status
     StatusInfo { state, mode: Some(RecordMode::Dictation), ..StatusInfo::idle() }
 }
 
+/// Status reported after `cancel` (never called while a meeting records). Once the dictator is no
+/// longer busy the session is over, even if the status callback has not updated the cell yet.
+fn cancel_status(busy: bool, cell: DictationState) -> StatusInfo {
+    if busy { status_info(cell, false) } else { StatusInfo::idle() }
+}
+
 fn internal(e: impl std::fmt::Display) -> ControlError {
     ControlError::new(ErrorKind::Internal, e.to_string())
 }
@@ -375,8 +381,15 @@ impl ControlApi for AppControl {
                 "a meeting cannot be discarded from the command line; use stop",
             ));
         }
-        self.runtime()?.dictator.cancel();
-        Ok(self.snapshot())
+        let runtime = self.runtime()?;
+        runtime.dictator.cancel();
+        // The cancel finishes on a background thread (closing the audio device); wait briefly so
+        // the reply shows the end state instead of the state from just before the cancel.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while runtime.dictator.is_busy() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(cancel_status(runtime.dictator.is_busy(), self.dictation_state()))
     }
 
     fn status(&self) -> ControlResult<StatusInfo> {
@@ -587,6 +600,15 @@ mod tests {
         assert_eq!((s.state, s.mode), (SessionState::Processing, Some(RecordMode::Dictation)));
         let s = status_info(DictationState::Recording, true);
         assert_eq!((s.state, s.mode), (SessionState::Recording, Some(RecordMode::Meeting)));
+    }
+
+    #[test]
+    fn cancel_reports_idle_once_done() {
+        // The status cell can still say "recording" right after the cancel finished.
+        assert_eq!(cancel_status(false, DictationState::Recording), StatusInfo::idle());
+        assert_eq!(cancel_status(false, DictationState::Transcribing), StatusInfo::idle());
+        let s = cancel_status(true, DictationState::Recording);
+        assert_eq!((s.state, s.mode), (SessionState::Recording, Some(RecordMode::Dictation)));
     }
 
     #[test]
