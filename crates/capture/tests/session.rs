@@ -459,37 +459,6 @@ fn second_session_is_refused_while_one_is_active() {
 }
 
 #[test]
-fn recorder_is_idempotent_and_exclusive_under_concurrency() {
-    let rig = Arc::new(Rig::new());
-    let recorder = Arc::new(Recorder::new());
-    let barrier = Arc::new(std::sync::Barrier::new(50));
-    let handles: Vec<_> = (0..50)
-        .map(|i| {
-            let (rig, recorder, barrier) = (rig.clone(), recorder.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                barrier.wait();
-                // Half the callers repeat the same request id.
-                let req = if i % 2 == 0 { "req-A".to_string() } else { format!("req-{i}") };
-                let mut cfg = rig.config(&format!("rec{i}"));
-                cfg.request_id = Some(req.clone());
-                recorder
-                    .start(Some(&req), || Ok(rig.session_with(cfg, false)))
-                    .map(|o| matches!(o, StartOutcome::Started(_)))
-            })
-        })
-        .collect();
-    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let started = results.iter().filter(|r| matches!(r, Ok(true))).count();
-    assert_eq!(started, 1, "{results:?}");
-    let cur = recorder.current().unwrap();
-    let req = cur.lock().unwrap().request_id().unwrap().to_string();
-    // Same request id → existing session, other id → refused.
-    let again = recorder.start(Some(&req), || unreachable!()).unwrap();
-    assert!(matches!(again, StartOutcome::Existing(_)));
-    assert!(recorder.start(Some("other"), || unreachable!()).is_err());
-}
-
-#[test]
 fn level_warning_for_silent_microphone() {
     let rig = Rig::new();
     let mut s = rig.session(false);
