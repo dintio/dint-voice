@@ -108,11 +108,20 @@ pub struct Runtime {
     /// Shortcut problem shown in Settings (e.g. missing permission).
     shortcut_error: Mutex<Option<String>>,
     download_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Serialises shortcut (re)starts: `apply()` and the permission retry
+    /// can run at the same time (settings save, download done, window focus).
+    shortcut_op: Mutex<()>,
 }
 
 impl Runtime {
     /// (Re)start the dictation shortcut listener and record any error.
     fn start_shortcut(&self, state: &AppState, p: &Prefs) {
+        let _op = lock(&self.shortcut_op);
+        self.start_shortcut_locked(state, p);
+    }
+
+    /// Caller holds `shortcut_op`.
+    fn start_shortcut_locked(&self, state: &AppState, p: &Prefs) {
         if let Some(old) = lock(&self.shortcut).take() {
             old.stop();
         }
@@ -136,12 +145,13 @@ impl Runtime {
     /// granted Accessibility after launch), so it works without a restart.
     /// A working shortcut is left alone.
     pub fn retry_shortcut_if_failed(&self, app: &AppHandle) {
+        let _op = lock(&self.shortcut_op);
         if lock(&self.shortcut_error).is_none() || !dint_shortcuts::has_permission() {
             return;
         }
         let state = app.state::<AppState>();
         let p = prefs(&state);
-        self.start_shortcut(&state, &p);
+        self.start_shortcut_locked(&state, &p);
     }
 }
 
@@ -227,6 +237,7 @@ impl Runtime {
             shortcut: Mutex::new(None),
             shortcut_error: Mutex::new(None),
             download_cancel: Mutex::new(None),
+            shortcut_op: Mutex::new(()),
         }
     }
 
