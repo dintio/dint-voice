@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-labelledby="t">
+  <title id="t">Dint</title>
+  <defs><mask id="dint-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48"><rect width="48" height="48" fill="#fff"/><g fill="#000"><rect x="15" y="24.5" width="3" height="7" rx="1.5"/><rect x="21" y="21" width="3" height="14" rx="1.5"/><rect x="27" y="23.5" width="3" height="9" rx="1.5"/></g></mask></defs>
+  <g fill="#087f6d" mask="url(#dint-cut)"><circle cx="22.5" cy="28" r="14"/><rect x="30.75" y="6" width="8" height="36" rx="4"/></g>
+</svg>

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Dint app icon</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a8f7b"/>
+      <stop offset="1" stop-color="#066a5b"/>
+    </linearGradient>
+    <mask id="dint-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48"><rect width="48" height="48" fill="#fff"/><g fill="#000"><rect x="15" y="24.5" width="3" height="7" rx="1.5"/><rect x="21" y="21" width="3" height="14" rx="1.5"/><rect x="27" y="23.5" width="3" height="9" rx="1.5"/></g></mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.10"/>
+  <g transform="translate(512 512) scale(12.5) translate(-23.6 -24)">
+    <g fill="#f7f4ec" mask="url(#dint-cut)"><circle cx="22.5" cy="28" r="14"/><rect x="30.75" y="6" width="8" height="36" rx="4"/></g>
+  </g>
+</svg>

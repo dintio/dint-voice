@@ -29,7 +29,30 @@ function useError() {
 }
 
 function ErrorLine({ error }: { error: string | null }) {
-  return error ? <div className="error-text small">{error}</div> : null;
+  return error ? (
+    <div className="onb-error error-text small" role="alert">
+      {error}
+    </div>
+  ) : null;
+}
+
+/** Small line icons (24px grid, stroke = currentColor). */
+const ICON_PATHS = {
+  check: "M5 12.5l4.5 4.5L19 7.5",
+  lock: "M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9.5h-13z",
+  microphone: "M9 3h6v11H9zM5 11a7 7 0 0 0 14 0M12 18v3",
+  accessibility: "M3 6.5h18v11H3zM7 10h.01M11 10h.01M15 10h.01M7.5 14h9",
+  screen: "M3 4.5h18v12H3zM8 20.5h8M12 16.5v4",
+  camera: "M3 7.5h12v10H3zM15 11l6-3.5v10L15 14",
+  notifications: "M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4",
+} as const;
+
+function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
+  return (
+    <svg className="onb-icon" viewBox="0 0 24 24" aria-hidden focusable="false">
+      <path d={ICON_PATHS[name]} />
+    </svg>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -42,15 +65,25 @@ export function WelcomeStep({ lang, setLang }: StepProps) {
       <h1>{t("welcome.title")}</h1>
       <p className="onb-lead">{t("welcome.lead")}</p>
       <ul className="onb-features">
-        <li>{t("welcome.f1")}</li>
-        <li>{t("welcome.f2")}</li>
-        <li>{t("welcome.f3")}</li>
+        {(["welcome.f1", "welcome.f2", "welcome.f3"] as const).map((k) => (
+          <li key={k}>
+            <span className="onb-feature-icon">
+              <Icon name="check" />
+            </span>
+            <span>{t(k)}</span>
+          </li>
+        ))}
       </ul>
       <div className="card onb-privacy">
-        <div className="card-title">🔒 {t("welcome.privacy")}</div>
-        <p className="small">{t("welcome.privacyText")}</p>
+        <span className="onb-privacy-icon">
+          <Icon name="lock" />
+        </span>
+        <div>
+          <div className="card-title">{t("welcome.privacy")}</div>
+          <p className="small">{t("welcome.privacyText")}</p>
+        </div>
       </div>
-      <div className="setting-row">
+      <div className="setting-row onb-row">
         <span>{t("welcome.language")}</span>
         <div className="onb-seg" role="radiogroup" aria-label={t("welcome.language")}>
           {(["en", "nl"] as const).map((l) => (
@@ -75,13 +108,6 @@ export function WelcomeStep({ lang, setLang }: StepProps) {
 // ---------------------------------------------------------------------------
 // 2. Permissions
 
-const PERM_ICONS: Record<PermissionId, string> = {
-  microphone: "🎙️",
-  accessibility: "⌨️",
-  screen: "🖥️",
-  camera: "📷",
-  notifications: "🔔",
-};
 
 export function PermissionsStep() {
   const { t } = useI18n();
@@ -129,7 +155,7 @@ export function PermissionsStep() {
   const card = (p: PermissionStatus) => (
     <div key={p.id} className={`card onb-perm ${p.state}`}>
       <div className="onb-perm-icon" aria-hidden>
-        {PERM_ICONS[p.id]}
+        {p.state === "granted" ? <Icon name="check" /> : <Icon name={p.id} />}
       </div>
       <div className="onb-perm-text">
         <div className="card-title">
@@ -161,7 +187,9 @@ export function PermissionsStep() {
       <h1>{t("perm.title")}</h1>
       <p className="onb-lead">{t("perm.lead")}</p>
       {perms === null ? (
-        <div className="muted">…</div>
+        <div className="onb-pending muted" aria-busy="true">
+          …
+        </div>
       ) : (
         <div className="onb-perms">
           {visible.filter((p) => p.required).map(card)}
@@ -231,7 +259,7 @@ export function LanguagesStep() {
     save(cur.includes(code) ? cur.filter((c) => c !== code) : [...cur, code]);
   };
 
-  if (selected === null) return <div className="muted">…</div>;
+  if (selected === null) return <div className="onb-pending muted">…</div>;
   const chip = (code: string) => (
     <button
       key={code}
@@ -256,7 +284,7 @@ export function LanguagesStep() {
           aria-pressed={selected.length === 0}
           onClick={() => save([])}
         >
-          ✨ {t("lang.auto")}
+          {t("lang.auto")}
         </button>
         {PRIMARY_LANGUAGES.map(chip)}
         {shownExtra.map(chip)}
@@ -344,7 +372,7 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
     }
   };
 
-  if (!setup || !rec) return <div className="muted">…</div>;
+  if (!setup || !rec) return <div className="onb-pending muted">…</div>;
   const byId = (id: string) => setup.models.find((m) => m.id === id);
   const live = byId(rec.live);
   const accurate = rec.accurate !== rec.live ? byId(rec.accurate) : undefined;
@@ -483,7 +511,7 @@ export function DictationStep() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recording]);
 
-  if (!setup) return <div className="muted">…</div>;
+  if (!setup) return <div className="onb-pending muted">…</div>;
   const options = SHORTCUTS.filter((s) => IS_MAC || !s.mac);
   if (!options.some((s) => s.value === setup.shortcut)) options.push({ value: setup.shortcut, label: setup.shortcut });
 
@@ -491,8 +519,8 @@ export function DictationStep() {
     <section className="onb-step">
       <h1>{t("dict.title")}</h1>
       <p className="onb-lead">{t("dict.lead")}</p>
-      <div className="card">
-        <div className="setting-row">
+      <div className="card onb-settings">
+        <div className="setting-row onb-row">
           <span>{t("dict.shortcut")}</span>
           <div className="btn-row">
             <select value={setup.shortcut} onChange={(e) => save("dictation.shortcut", e.target.value)}>
@@ -508,9 +536,9 @@ export function DictationStep() {
           </div>
         </div>
         {setup.shortcutError && <div className="small error-text">{setup.shortcutError}</div>}
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <span>{t("dict.mode")}</span>
-          <div className="onb-seg" role="radiogroup">
+          <div className="onb-seg" role="radiogroup" aria-label={t("dict.mode")}>
             {(["hold", "toggle"] as const).map((m) => (
               <button
                 key={m}
@@ -525,7 +553,7 @@ export function DictationStep() {
             ))}
           </div>
         </div>
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <div>
             <div>{t("dict.live")}</div>
             <div className="small muted">{t("dict.liveHint")}</div>
@@ -628,7 +656,7 @@ export function AiStep() {
       setResult(await aiApi.test(provider, undefined, model.trim() || undefined));
     });
 
-  if (!ai) return <div className="muted">…</div>;
+  if (!ai) return <div className="onb-pending muted">…</div>;
   const options: { id: AiChoice; title: StringKey; hint: StringKey }[] = [
     { id: "none", title: "ai.none", hint: "ai.noneHint" },
     { id: "key", title: "ai.key", hint: "ai.keyHint" },
@@ -654,8 +682,8 @@ export function AiStep() {
         ))}
       </div>
       {choice !== "none" && (
-        <div className="card">
-          <label className="setting-row">
+        <div className="card onb-settings">
+          <label className="setting-row onb-row">
             <span>{t("ai.provider")}</span>
             <select value={provider} onChange={(e) => setProvider(e.target.value)}>
               {providers.map((p) => (
@@ -666,7 +694,7 @@ export function AiStep() {
             </select>
           </label>
           {choice === "key" && (
-            <label className="setting-row">
+            <label className="setting-row onb-row">
               <span>
                 {t("ai.apiKey")} {ai.keys[provider] && <span className="tag">✓</span>}
               </span>
@@ -680,7 +708,7 @@ export function AiStep() {
               />
             </label>
           )}
-          <label className="setting-row">
+          <label className="setting-row onb-row">
             <span>{t("ai.model")}</span>
             <input list="onb-ai-models" value={model} onChange={(e) => setModel(e.target.value)} />
             <datalist id="onb-ai-models">
@@ -699,7 +727,11 @@ export function AiStep() {
               {t("ai.save")} + {t("ai.test")}
             </button>
           </div>
-          {result && <div className={`small ${result.ok ? "ok-text" : "error-text"}`}>{result.message}</div>}
+          {result && (
+            <div className={`small ${result.ok ? "ok-text" : "error-text"}`} role="status">
+              {result.message}
+            </div>
+          )}
         </div>
       )}
       <ErrorLine error={error} />
@@ -751,8 +783,8 @@ export function MeetingsStep() {
     <section className="onb-step">
       <h1>{t("meet.title")}</h1>
       <p className="onb-lead">{t("meet.lead")}</p>
-      <div className="card">
-        <div className="setting-row">
+      <div className="card onb-settings">
+        <div className="setting-row onb-row">
           <div>
             <div>{t("meet.systemAudio")}</div>
             {sys?.message && sys.state !== "available" && <div className="small muted">{sys.message}</div>}
@@ -775,7 +807,7 @@ export function MeetingsStep() {
             )}
           </div>
         </div>
-        <label className="setting-row">
+        <label className="setting-row onb-row">
           <span>{t("meet.retention")}</span>
           <select value={days ?? ""} onChange={(e) => setRetention(e.target.value === "" ? null : Number(e.target.value))}>
             {RETENTION_OPTIONS.map((d) => (
@@ -857,11 +889,11 @@ export function DoneStep() {
         placeholder={t("done.placeholder")}
         onChange={(e) => setText(e.target.value)}
       />
-      <div className="setting-row">
-        <span className={`onb-status ${status.state}`}>
-          <span className="dot" /> {t(`done.${status.state}` as StringKey)}
+      <div className="setting-row onb-row">
+        <span className={`onb-status ${status.state}`} role="status" aria-live="polite">
+          <span className="dot" aria-hidden /> {t(`done.${status.state}` as StringKey)}
           {status.state === "recording" && status.level !== undefined && (
-            <span className="onb-level" style={{ width: `${Math.min(100, Math.round(status.level * 300))}%` }} />
+            <span className="onb-level" aria-hidden style={{ width: `${Math.min(100, Math.round(status.level * 300))}%` }} />
           )}
           {status.state === "failed" && status.message ? ` · ${status.message}` : ""}
         </span>
@@ -870,7 +902,7 @@ export function DoneStep() {
         </button>
       </div>
       {autostart !== null && (
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <span>{t("done.autostart")}</span>
           <Switch label={t("done.autostart")} checked={autostart} onChange={changeAutostart} />
         </div>
