@@ -119,6 +119,12 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
     type H = fn(tauri::ipc::Invoke) -> bool;
     // The invoke object is moved into the handler, so find the owner by name first.
     let name = invoke.message.command().to_owned();
+    let label = invoke.message.webview_ref().label().to_owned();
+    if !window_may_call(&label, &name) {
+        tracing::warn!(command = %name, window = %label, "command not allowed for this window");
+        invoke.resolver.reject(format!("command {name} is not available in this window"));
+        return true;
+    }
     let owner: Option<H> = HANDLERS.iter().find(|(names, _)| names().contains(&name.as_str())).map(|(_, h)| *h);
     match owner {
         Some(h) => h(invoke),
@@ -126,6 +132,20 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
             tracing::warn!(command = %name, "unknown command");
             false
         }
+    }
+}
+
+/// The overlay and quick-action windows are small, always-on-top surfaces;
+/// they only get the commands their UI needs. Other windows get all commands.
+const LIMITED_WINDOWS: &[(&str, &[&str])] = &[
+    ("overlay", &["shell_settings", "overlay_view", "overlay_action", "dictation_status"]),
+    ("quick", &["shell_settings", "show_quick", "hide_quick", "quick_state", "quick_action", "dictation_status"]),
+];
+
+fn window_may_call(label: &str, command: &str) -> bool {
+    match LIMITED_WINDOWS.iter().find(|(l, _)| *l == label) {
+        Some((_, allowed)) => allowed.contains(&command) || command.starts_with("plugin:"),
+        None => true,
     }
 }
 
@@ -149,6 +169,15 @@ const HANDLERS: &[(Names, Handler)] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn limited_windows_only_get_their_commands() {
+        assert!(super::window_may_call("main", "set_api_key"));
+        assert!(super::window_may_call("overlay", "overlay_action"));
+        assert!(!super::window_may_call("overlay", "set_api_key"));
+        assert!(!super::window_may_call("quick", "diagnostics_bundle"));
+        assert!(super::window_may_call("quick", "plugin:event|listen"));
+    }
+
     use std::collections::HashSet;
 
     #[test]

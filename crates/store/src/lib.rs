@@ -99,7 +99,7 @@ impl Store {
         let now = dint_core::now();
         let tx = self.conn.unchecked_transaction()?;
         let meetings = tx.execute(
-            "UPDATE meetings SET status = 'interrupted', updated_at = ?1 WHERE status = 'recording'",
+            "UPDATE meetings SET status = 'interrupted', updated_at = ?1 WHERE status IN ('recording', 'processing')",
             [convert::ts(now)],
         )?;
         let ids: Vec<dint_core::Id<Recording>> = {

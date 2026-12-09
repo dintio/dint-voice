@@ -1,33 +1,83 @@
 # Dint Voice
 
-Free, open-source dictation and meeting transcription for **macOS, Windows and Linux**, with a phone app and an optional self-hosted server.
-
-- **Live dictation** in any text field: words appear while you speak (Dutch, English and 20+ other languages)
-- **Screen-aware auto-correction** (opt-in): looks at the active window to fix names and terms in what you dictated
-- **Meeting recording**: microphone + system audio from any call (Zoom, Teams, Meet, ...), no bot joins
-- **Phone on the table**: record in-person meetings with the mobile app; recordings sync to your own computer or server
-- **Pair by QR code**: end-to-end encrypted, peer-to-peer ([iroh](https://github.com/n0-computer/iroh)), no open ports, optional self-hosted relay
-- **Dint Server** (optional, self-hosted): central storage, transcription and summaries for a team
-- **Any LLM**: API keys, local models (Ollama, LM Studio), or sign in with an existing subscription via [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental)
-- **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
-- **Local first**: speech recognition runs on your own devices; audio never goes to us
-
-Stack: Rust, [Tauri 2](https://tauri.app) + React/TypeScript (desktop), Expo/React Native + Rust core (mobile), axum (server), [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp), iroh.
+Free, open-source dictation and meeting transcription for **macOS, Windows and Linux**, local-first, with a phone app and an optional self-hosted server planned.
 
 **Status:** early development, nothing to install yet. Plan: [docs/PLAN.md](docs/PLAN.md) (Dutch). Code layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Features
+
+Working in the desktop app today:
+
+- **Live dictation** in any text field: push-to-talk or toggle shortcut (including modifier-only keys such as `fn`), words appear while you speak, recording overlay, quick-action popup
+- **On-device speech recognition** with [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp) (GGUF models, downloaded in the app); optional cloud speech-to-text (OpenAI, Groq or any `/v1/audio/transcriptions` server) with your own key
+- **Text pipeline**: filler-word cleanup, personal dictionary and snippets (CSV import/export), simple voice commands ("send it", "press enter")
+- **Voice modes**: per app or website, pick language, speech engine, processors and an optional AI prompt (email, code, chat, meeting notes...); TOML import/export
+- **Any LLM** for cleanup, auto-correction and summaries: OpenAI, OpenRouter, Groq, Anthropic, LiteLLM, any OpenAI-compatible server, local models (Ollama, LM Studio), or [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental, see the warning below)
+- **Meetings**: record the microphone, import audio files (drag and drop), transcribe, summarise, export as Markdown, text, SRT, WebVTT or JSON; crash-safe recording with recovery. System-audio capture is not there yet.
+- **Screen recording** (macOS, ScreenCaptureKit; needs `ffmpeg`) with playback in the app
+- **History and search**: full-text search over dictations and meetings (diacritics-insensitive), versions of edited dictations
+- **Sync** (opt-in): resumable upload queue to your own server or a synced folder
+- **`dint` CLI** and **`dint://` links** to control the running app
+- **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
+- Tray app, autostart (off by default), notifications with quiet hours, redacted diagnostics bundle, signed auto-updates
+
+Planned: system audio from calls (no bot joins), screen-aware auto-correction, phone app with QR pairing over [iroh](https://github.com/n0-computer/iroh), self-hosted Dint Server for teams, text-to-speech.
+
+Stack: Rust, [Tauri 2](https://tauri.app) + React/TypeScript (desktop), Expo/React Native + Rust core (mobile, planned), axum (server, planned).
+
 ## Build from source
 
-Requires Rust (stable), Node 22+ with [pnpm](https://pnpm.io), and cmake + a C/C++ compiler (Xcode Command Line Tools on macOS, Visual Studio Build Tools on Windows). On Linux (Debian/Ubuntu), first run `script/install-linux-deps.sh`.
+Requirements:
+
+- **Rust** stable (pinned by `rust-toolchain.toml`, with rustfmt and clippy; minimum 1.90)
+- **cmake** and a C/C++ compiler, needed to build transcribe-cpp (Xcode Command Line Tools on macOS, Visual Studio Build Tools on Windows)
+- **Node 22+** with **[pnpm](https://pnpm.io)** for the UI and the Tauri CLI
+- On Linux (Debian/Ubuntu), first run `script/install-linux-deps.sh` (WebKitGTK, GTK, ALSA, libxdo, cmake, clang)
+- Optional: `ffmpeg` on `PATH` for screen recording and video export
 
 ```sh
-pnpm install          # JS dependencies (Tauri CLI + desktop UI)
-pnpm tauri dev        # run the desktop app
-pnpm tauri build      # installers in target/release/bundle/
-cargo test --workspace   # Rust tests (run `pnpm --dir apps/desktop/ui build` once first)
+pnpm install                         # JS dependencies (Tauri CLI + desktop UI)
+pnpm tauri dev                       # run the desktop app (starts the Vite dev server itself)
+pnpm tauri build                     # installers in target/release/bundle/
+cargo build -p dint-ipc --bin dint   # the `dint` command-line tool
+cargo test --workspace               # Rust tests (run `pnpm --dir apps/desktop/ui build` once first)
 ```
 
+The Tauri CLI comes from the pnpm workspace (`@tauri-apps/cli`), so use `pnpm tauri dev` / `pnpm tauri build` (or `pnpm dev` / `pnpm build`); `cargo tauri` works too if you installed `tauri-cli` with cargo. Plain `cargo build` of the app needs `apps/desktop/ui/dist`, so build the UI first.
+
 More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#development). Releases and auto-update: [docs/RELEASING.md](docs/RELEASING.md).
+
+## The `dint` CLI
+
+`dint` talks to the running app over a local socket (only one app instance runs per data directory). Put it next to the app executable so the app can find it.
+
+```sh
+dint toggle                          # start dictation, or stop the running session
+dint start [--meeting]               # start a dictation (or a meeting recording)
+dint stop | dint cancel              # stop, or discard, the running session
+dint status [--json]                 # current state
+dint show | dint quit                # bring the main window forward / quit the app
+dint open 'dint://record/stop'       # open a dint:// link
+dint transcribe file.wav [--language nl] [--headless]
+dint export <id> [--format md|txt|srt|vtt|json] [--out file]
+dint search "query" [--limit 20] [--json]
+```
+
+`--data-dir DIR` (or `DINT_VOICE_DATA_DIR`) selects which instance to talk to. Exit codes: `0` ok, `1` error, `2` usage, `3` app not running, `4` permission missing, `5` busy, `6` disabled.
+
+Supported links: `dint://open/meeting/<id>`, `dint://open/dictation/<id>`, `dint://record/start?mode=dictation|meeting` (asks for confirmation), `dint://record/stop`, `dint://pair?…`, `dint://oauth/callback?…`.
+
+## Privacy
+
+- **Local-first.** Recordings, transcripts, history and settings stay in a local SQLite database and files on your computer. Speech recognition runs on your own device by default.
+- **No Dint cloud.** There is no Dint account and no Dint service that receives your audio or text. Sync only goes to a server or folder you configure.
+- **Cloud AI and cloud speech-to-text are opt-in**, with your own API keys (or your own local server). Cloud STT needs explicit consent in the settings before audio is sent.
+- **Keys stay in the OS keychain** (via `dint-secrets`), never in the database, settings, logs or exports.
+- **Diagnostics are redacted** and only leave your computer when you share a bundle yourself. Notifications never show transcript text.
+
+### CLIProxyAPI warning
+
+Dint Voice can use the optional [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) sidecar to sign in with an existing consumer subscription (e.g. ChatGPT or Claude) instead of an API key. This is **experimental** and **off by default**. Using consumer subscriptions through such a proxy **may violate the provider's terms of service** and can get your account limited or banned. Use it at your own risk; API keys or local models are the supported way.
 
 ## License
 

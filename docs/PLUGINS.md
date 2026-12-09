@@ -2,23 +2,26 @@
 
 Everything Dint Voice does goes through **extension points**. Built-in features are plugins too: they register through the same API as third-party plugins, so anything that ships with the app can be turned off, replaced or extended.
 
-Plugin API version: **0.1** (unstable until 1.0; breaking changes bump the minor version).
+Plugin API version: **0.1** (`dint_plugin::API_VERSION`; unstable until 1.0; breaking changes bump the minor version).
 
 ## Extension points
 
-| Extension point | What it does | Built-in implementations | Rust (built-in) | Process plugin (any language) |
-|---|---|---|---|---|
-| `speech-engine` | Speech to text, batch and streaming | transcribe-cpp (planned) | yes | planned |
-| `audio-source` | Microphone, system audio, other inputs | per platform (planned) | yes | – |
-| `text-inserter` | Put text into the focused field | AX / UI Automation / IBus / paste (planned) | yes | – |
-| `context-provider` | Focused app, field text, screenshot | per platform (planned) | yes | – |
-| `text-processor` | Text pipeline: cleanup, vocabulary, style, correction | `io.dint.normalize`, `io.dint.vocabulary` | yes | **yes** |
-| `llm-provider` | Chat/completion models | OpenAI-compatible, Anthropic, CLIProxyAPI (planned) | yes | **yes** |
-| `voice-command` | Spoken commands → actions | `io.dint.commands` | yes | **yes** |
-| `exporter` | Send finished meetings somewhere | `io.dint.markdown-export` | yes | **yes** |
-| `event-subscriber` | React to app events (webhooks, automations) | – | yes | **yes** |
+These are the extension points that exist in `crates/plugin` (traits in `capability.rs`, registration in `Registrar`, `registry.rs`).
 
-The first four extension points are latency-critical and tied to the operating system, so for now they can only be implemented in Rust, inside the app. Everything that works on text or finished data is open to process plugins.
+| Extension point | Trait / `Registrar` method | What it does | Rust (built-in) | Process plugin (any language) |
+|---|---|---|---|---|
+| `speech-engine` | `SpeechEngine` / `speech_engine` | Speech to text, batch and streaming | yes | – |
+| `audio-source` | `AudioSource` / `audio_source` | Microphone, system audio, other inputs | yes | – |
+| `text-inserter` | `TextInserter` / `text_inserter` | Put text into the focused field | yes | – |
+| `shortcut-source` | `ShortcutSource` / `shortcut_source` | Global keyboard shortcuts (press / release) | yes | – |
+| `context-provider` | `ContextProvider` / `context_provider` | Focused app, field text, screenshot | yes (no implementation yet) | – |
+| `text-processor` | `TextProcessor` / `text_processor` | Text pipeline: cleanup, vocabulary, style, correction | yes | **yes** |
+| `llm-provider` | `LlmProvider` / `llm_provider` | Chat/completion models | yes | **yes** |
+| `voice-command` | `VoiceCommand` / `voice_command` | Spoken commands → actions | yes | **yes** |
+| `exporter` | `Exporter` / `exporter` | Send finished meetings somewhere | yes | **yes** |
+| `event-subscriber` | `EventSubscriber` / `event_subscriber` | React to app events (webhooks, automations) | yes | **yes** |
+
+The first five extension points are latency-critical and tied to the operating system, so for now they can only be implemented in Rust, inside the app. Everything that works on text or finished data is open to process plugins (manifest `provides` types: `text-processor`, `llm-provider`, `voice-command`, `exporter`, `event-subscriber`).
 
 ### Text pipeline
 
@@ -28,7 +31,7 @@ Every dictation and transcript runs through the `text-processor`s, stage by stag
 normalize → vocabulary → style → correction → finalize
 ```
 
-If a processor fails, times out or panics, it is skipped and its input passes on unchanged. The user always gets text.
+If a processor fails, times out or panics, it is skipped and its input passes on unchanged. The user always gets text. Voice modes (`dint-modes`) choose which processors run for a mode.
 
 ### Events
 
@@ -44,19 +47,44 @@ If a processor fails, times out or panics, it is skipped and its input passes on
 
 ## Permissions
 
-A plugin declares permissions in its manifest. The app shows them before the user enables the plugin, and refuses to register a capability whose permission is missing.
+A plugin declares permissions in its manifest. The app shows them before the user enables the plugin, and the `Registrar` refuses to register a capability whose permission is missing.
 
 | Permission | Allows | Required for |
 |---|---|---|
-| `read-transcripts` | Dictations, transcripts, summaries | `text-processor`, `voice-command`, `exporter`, transcript events |
+| `read-transcripts` | Dictations, transcripts, summaries | `text-processor`, `voice-command`, `exporter`, `event-subscriber` for `dictation.finished` / `meeting.ready` |
 | `read-screen` | Field text, active-window screenshot | `context-provider` |
-| `microphone` / `system-audio` | Audio capture | `audio-source` |
-| `insert-text` | Typing into other apps | `text-inserter` |
+| `microphone` | Microphone capture | `audio-source` with a microphone or mixed track |
+| `system-audio` | System audio capture | `audio-source` with the system track |
+| `insert-text` | Typing or pasting into other apps | `text-inserter` |
 | `shortcuts` | Listening to global keyboard shortcuts | `shortcut-source` |
-| `network` | Network access | `llm-provider` |
-| `write-files` | Writing outside its own data folder | exporters that write files |
+| `network` | Network access (LLM APIs, webhooks) | `llm-provider` |
+| `write-files` | Writing outside its own data folder | exporters that write files (declared, not enforced by a capability) |
 
-Permissions describe intent and are enforced on what a plugin can register. A process plugin is still a normal program running as your user, so **only install plugins you trust**. Sandboxed WASM plugins are planned (see Roadmap below).
+`speech-engine` needs no permission (it only receives audio the host passes in).
+
+Permissions describe intent and are enforced on what a plugin can register. A process plugin is still a normal program running as your user, so **only install plugins you trust**. Sandboxed WASM plugins are planned (see below).
+
+## Built-in plugins
+
+Registered by `apps/desktop/src/plugins.rs` at startup (built-ins first, then enabled third-party plugins). Built-ins can be switched off in **Plugins**; the ids are stored in the setting `plugins.disabled_builtin`.
+
+| Plugin id | Crate | Registers | Permissions |
+|---|---|---|---|
+| `io.dint.microphone` | `dint-capture` | `audio-source` `default` (microphone, cpal) | `microphone` |
+| `io.dint.transcribe-cpp` | `dint-engine` | `speech-engine` `local` (on-device, GGUF models) | – |
+| `io.dint.shortcuts` | `dint-shortcuts` | `shortcut-source` `global` | `shortcuts` |
+| `io.dint.insertion` | `dint-insertion` | `text-inserter`s (accessibility / typing, paste fallback) | `insert-text` |
+| `io.dint.normalize` | `dint-plugin` | `text-processor` (normalize: whitespace, fillers, spoken punctuation) | `read-transcripts` |
+| `io.dint.vocabulary` | `dint-plugin` | `text-processor` (vocabulary: dictionary terms and snippets) | `read-transcripts` |
+| `io.dint.commands` | `dint-plugin` | `voice-command` `basic` ("verstuur", "send it", "press enter" → Enter) | `read-transcripts` |
+| `io.dint.llm-cleanup` | `apps/desktop` (`ai/processor.rs`) | `text-processor` `cleanup`, stage `correction`: rewrites with the active voice mode's AI prompt | `read-transcripts`, `network` |
+| `io.dint.stt.<provider>` | `dint-llm` (`OpenAiStt`) | `speech-engine` `cloud` (OpenAI, Groq or a custom `/v1/audio/transcriptions` server). Loaded only when cloud STT is configured, and reloaded when AI settings change | `network` |
+
+Other implementations that exist in the code but are **not** registered in the plugin registry:
+
+- `io.dint.markdown-export` (`dint_plugin::builtin::MarkdownExport`, `exporter`): available in the crate, not loaded by the desktop app. Meeting export (md/txt/srt/vtt/json) is done by `apps/desktop/src/meetings/export.rs`; registered exporters are additionally called after a meeting is ready.
+- LLM providers in `dint-llm` (`io.dint.llm.<preset>` for OpenAI-compatible presets `openai`, `openrouter`, `groq`, `ollama`, `lmstudio`, `litellm`, `custom`; `io.dint.llm.anthropic`; `io.dint.llm.cliproxy`) implement `Plugin` + `LlmProvider`, but the desktop app builds them directly from the AI settings per task (`cleanup`, `autocorrect`, `summary`) instead of registering them.
+- Video: `io.dint.screen-macos` (ScreenCaptureKit), `io.dint.screen-synthetic` and `io.dint.ffmpeg-encoder` are ids of `dint-video`'s own `VideoSource` / `Encoder` traits, not `dint-plugin` extension points (see Planned).
 
 ## Installing a plugin
 
@@ -66,7 +94,7 @@ Permissions describe intent and are enforced on what a plugin can register. A pr
    - Linux: `~/.local/share/dint-voice/plugins/`
 2. Open **Plugins** in the app, review the permissions, and enable it.
 
-Third-party plugins are never loaded until the user enables them.
+Third-party plugins are never loaded until the user enables them (ids stored in the setting `plugins.enabled`). Each plugin gets a private data folder `plugin-data/<id>/` in the data directory.
 
 ## Writing a process plugin
 
@@ -99,7 +127,7 @@ priority = 0
 type = "event-subscriber"
 events = ["dictation.finished"]
 
-[[settings]]                          # shown in the app (settings UI is planned)
+[[settings]]                          # declared now; the settings UI is planned
 key = "project"
 label = "Project key"
 kind = "text"                         # text | secret | bool | choice
@@ -107,6 +135,8 @@ default = "DINT"
 ```
 
 Other `provides` types: `{ type = "llm-provider", name = "My LLM" }`, `{ type = "voice-command" }`, `{ type = "exporter", name = "My CRM" }`.
+
+Plugin settings are not editable yet: process plugins currently start with default settings.
 
 ### Protocol
 
@@ -190,19 +220,33 @@ impl TextProcessor for ShoutProcessor {
 }
 ```
 
-Add it to `apps/desktop/src/plugins.rs`. Platform features (audio, insertion, context, speech) are built this way, one plugin per platform backend.
+Create the manifest with `PluginManifest::builtin(id, name, &[permissions])` and add the plugin to `builtins()` in `apps/desktop/src/plugins.rs`. Platform features (audio, insertion, shortcuts, speech) are built this way, one plugin per platform backend.
 
 ## Guarantees
 
 - A failing, hanging or panicking plugin never breaks dictation: its step is skipped, the error is logged and shown.
 - A plugin that fails to register leaves nothing behind (registration is atomic).
 - Plugins can be enabled and disabled without restarting the app.
-- Plugin processes are stopped when the app quits; they are killed if they do not exit.
+- Plugin processes are stopped when the app quits (shutdown step `plugins`, after recording and dictation); they are killed if they do not exit.
 
-## Roadmap
+## Planned (not implemented yet)
+
+These are designed in [plan/](plan/) but do **not** exist in `crates/plugin` today. Manifests using them are rejected.
+
+| Planned | What | Source |
+|---|---|---|
+| `speech-synth` extension point + `speak` permission | Text-to-speech (native backends `io.dint.tts-native`, Piper as external process plugin `io.dint.piper`); process methods `tts.voices`, `tts.synthesize` | plan/06-voice.md |
+| `voice-mode` data capability | Plugins ship voice modes as TOML: `provides = [{ type = "voice-mode", file = "modes/jira.toml" }]`. `dint-modes` already supports TOML import/export; the manifest type does not exist yet | plan/06-voice.md |
+| `video-source` extension point (Rust only) + `screen-record` / `camera` permissions | Screen, window, region and webcam capture. Today `dint-video` has its own `VideoSource` trait (`io.dint.screen-macos`, `io.dint.screen-synthetic`), not a registry extension point | plan/07-video-reliability.md |
+| `encoder` extension point (Rust only) | Video encoding; today `dint-video`'s own `Encoder` trait (`io.dint.ffmpeg-encoder`, ffmpeg sidecar via `dint-exec`) | plan/07-video-reliability.md |
+| `link-handler` capability | Plugins handle `dint://` sub-paths (process method `link.open`) | plan/03-tauri-network.md |
+| `context-provider` implementations | Focused app, field text, active-window screenshot per platform (the trait exists) | PLAN.md |
+| Process `speech-engine` | Speech engines outside the app (WASM or sidecar) | PLAN.md |
+
+Further roadmap:
 
 - **WASM plugins** (Wasmtime component model / WIT) for sandboxed plugins with fine-grained, enforced permissions, and for `speech-engine` plugins.
-- Plugin settings UI with secrets stored in the OS keychain.
+- Plugin settings UI with secrets stored in the OS keychain (`dint-secrets`).
 - Plugin UI contributions: settings panels, meeting-view panels, tray menu items.
 - Host API for plugins: call the configured LLM, search meetings, show notifications.
 - Plugin catalogue and one-click install from a URL or Git repository, with signature checks.

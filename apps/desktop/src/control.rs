@@ -92,7 +92,6 @@ pub fn setup(app: &AppHandle, server: IpcServer) -> Result<(), Box<dyn std::erro
 }
 
 /// Stop the control server (socket removed, lock released). Call during shutdown.
-#[allow(dead_code)] // called from lifecycle::shutdown once wired
 pub fn shutdown(app: &AppHandle) {
     if let Some(state) = app.try_state::<ControlState>() {
         let handle = state.server.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -257,6 +256,23 @@ impl AppControl {
         });
     }
 
+    /// Start without the scripts switch check (the user confirmed in a dialog).
+    fn start_confirmed(&self, mode: RecordMode) -> ControlResult<StatusInfo> {
+        if crate::meetings::is_recording(&self.app) {
+            return Err(ControlError::busy("a meeting is already recording"));
+        }
+        match mode {
+            RecordMode::Dictation => self.start_dictation()?,
+            RecordMode::Meeting => {
+                if self.runtime()?.dictator.is_recording() {
+                    return Err(ControlError::busy("a dictation is running"));
+                }
+                crate::meetings::start_meeting(&self.app).map_err(internal)?;
+            }
+        }
+        Ok(self.snapshot())
+    }
+
     fn confirm_record(&self, mode: RecordMode) -> ControlResult<()> {
         if self.confirming.swap(true, Ordering::SeqCst) {
             return Err(ControlError::busy("a confirmation is already open"));
@@ -276,11 +292,35 @@ impl AppControl {
                 .blocking_show();
             this.confirming.store(false, Ordering::SeqCst);
             if yes {
-                if let Err(e) = this.start(mode) {
+                if let Err(e) = this.start_confirmed(mode) {
                     tracing::warn!(error = %e, "link recording start failed");
                 }
             } else {
                 tracing::info!(%mode, "link recording declined");
+            }
+        });
+        Ok(())
+    }
+
+    fn confirm_stop(&self) -> ControlResult<()> {
+        self.require_control()?;
+        if self.confirming.swap(true, Ordering::SeqCst) {
+            return Err(ControlError::busy("a confirmation is already open"));
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
+            let yes = this
+                .app
+                .dialog()
+                .message("A link asks Dint Voice to stop the current recording. Stop now?")
+                .title("Stop recording?")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("Stop recording".into(), "Keep recording".into()))
+                .blocking_show();
+            this.confirming.store(false, Ordering::SeqCst);
+            if yes && let Err(e) = this.stop() {
+                tracing::warn!(error = %e, "link recording stop failed");
             }
         });
         Ok(())
@@ -311,19 +351,7 @@ impl ControlApi for AppControl {
 
     fn start(&self, mode: RecordMode) -> ControlResult<StatusInfo> {
         self.require_control()?;
-        if crate::meetings::is_recording(&self.app) {
-            return Err(ControlError::busy("a meeting is already recording"));
-        }
-        match mode {
-            RecordMode::Dictation => self.start_dictation()?,
-            RecordMode::Meeting => {
-                if self.runtime()?.dictator.is_recording() {
-                    return Err(ControlError::busy("a dictation is running"));
-                }
-                crate::meetings::start_meeting(&self.app).map_err(internal)?;
-            }
-        }
-        Ok(self.snapshot())
+        self.start_confirmed(mode)
     }
 
     fn stop(&self) -> ControlResult<StatusInfo> {
@@ -378,7 +406,8 @@ impl ControlApi for AppControl {
                 Ok(())
             }
             (LinkAction::ConfirmRecord(mode), _) => self.confirm_record(mode),
-            (LinkAction::Stop, _) => self.stop().map(|_| ()),
+            // A web page must not end a recording silently: ask first.
+            (LinkAction::Stop, _) => self.confirm_stop(),
             (LinkAction::Pair, DeepLink::Pair(p)) => {
                 let payload = json!({
                     "node": p.node,
@@ -392,7 +421,7 @@ impl ControlApi for AppControl {
             }
             (LinkAction::OAuth, DeepLink::OAuthCallback { state, code }) => {
                 let payload = json!({ "state": state.expose(), "code": code.expose() });
-                self.app.emit(OAUTH_EVENT, payload).map_err(internal)
+                self.app.emit_to("main", OAUTH_EVENT, payload).map_err(internal)
             }
             _ => Err(ControlError::new(ErrorKind::Internal, "unhandled link")),
         }

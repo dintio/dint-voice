@@ -137,7 +137,11 @@ fn prefs(state: &AppState) -> Prefs {
         languages: serde_json::from_value(get(LANGUAGES_KEY)).unwrap_or_default(),
         live: get(LIVE_KEY).as_bool().unwrap_or(true),
         sample_rate: dint_engine::SAMPLE_RATE,
-        audio_device: None,
+        audio_device: store
+            .setting::<Option<String>>(crate::meetings::MIC_DEVICE_KEY)
+            .ok()
+            .flatten()
+            .flatten(),
         insert: true,
     };
     let binding = get(SHORTCUT_KEY).as_str().unwrap_or(dint_shortcuts::default_binding()).to_owned();

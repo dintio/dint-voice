@@ -250,6 +250,8 @@ pub fn meeting_id_from_payload(payload: &str) -> Option<String> {
     let v: Value = serde_json::from_str(payload).ok()?;
     let id = match &v {
         Value::String(s) => s.as_str(),
+        // Progress (`state`) and failure (`error`) payloads are not finished meetings.
+        Value::Object(o) if o.contains_key("state") || o.contains_key("error") => return None,
         Value::Object(o) => o.get("id").or_else(|| o.get("meetingId")).and_then(Value::as_str)?,
         _ => return None,
     };
@@ -718,6 +720,8 @@ mod tests {
         assert_eq!(meeting_id_from_payload(&format!("{{\"meetingId\":\"{id}\"}}")), Some(id));
         assert_eq!(meeting_id_from_payload("\"../etc\""), None);
         assert_eq!(meeting_id_from_payload("null"), None);
+        assert_eq!(meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","state":"processing"}"#), None);
+        assert_eq!(meeting_id_from_payload(r#"{"id":"0b9d6c2e-1d0a-4c55-9a8f-7f0f6a1c2b3d","error":"x"}"#), None);
     }
 
     #[test]

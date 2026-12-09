@@ -31,6 +31,8 @@ const PAGES: { id: Page; label: string; icon: string }[] = [
 
 export function App({ initialPage = "dictations", standalone = false }: { initialPage?: Page; standalone?: boolean }) {
   const [page, setPage] = useState<Page>(initialPage);
+  // Item id from a `navigate` request such as `meetings/<id>`.
+  const [detail, setDetail] = useState<string | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const updater = useUpdater(info);
 
@@ -42,8 +44,11 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
     let unlisten: (() => void) | undefined;
     let disposed = false;
     listen<string>("navigate", (e) => {
-      const p = e.payload.split("/")[0] as Page;
-      if (PAGES.some((x) => x.id === p)) setPage(p);
+      const [p, id] = e.payload.split("/") as [Page, string | undefined];
+      if (PAGES.some((x) => x.id === p)) {
+        setPage(p);
+        setDetail(id ?? null);
+      }
     }).then((u) => (disposed ? u() : (unlisten = u)));
     return () => {
       disposed = true;
@@ -98,7 +103,7 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
       <main className="content">
         <UpdateBanner updater={updater} onOpenSettings={() => setPage("settings")} />
         {page === "dictations" && <DictationsPage />}
-        {page === "meetings" && <MeetingsPage />}
+        {page === "meetings" && <MeetingsPage openId={detail} />}
         {page === "recordings" && <RecordingsPage />}
         {page === "vocabulary" && <VocabularyPage />}
         {page === "modes" && <ModesPage />}

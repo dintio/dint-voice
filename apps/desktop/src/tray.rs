@@ -53,8 +53,24 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     builder.build(app)?;
     *app.state::<TrayModel>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(menu_model);
 
+    // The status event also fires for level updates from the audio callback
+    // (~20/s). Only rebuild when the state changes, and never on the emitting
+    // thread: the rebuild touches the store and enumerates devices.
     let handle = app.clone();
-    app.listen(crate::dictation::STATUS_EVENT, move |_| refresh(&handle));
+    let last = std::sync::Arc::new(Mutex::new(None::<String>));
+    app.listen(crate::dictation::STATUS_EVENT, move |_| {
+        let key = handle.try_state::<StatusCell>().map(|c| {
+            let s = c.0.lock().unwrap_or_else(|e| e.into_inner());
+            format!("{:?}|{:?}", s.state, s.message)
+        });
+        let mut prev = last.lock().unwrap_or_else(|e| e.into_inner());
+        if *prev == key {
+            return;
+        }
+        *prev = key;
+        let handle = handle.clone();
+        std::thread::spawn(move || refresh(&handle));
+    });
     Ok(())
 }
 
@@ -98,7 +114,7 @@ fn current_menu(app: &AppHandle) -> TrayMenu {
         let store = app_state.store();
         ctx.has_last_dictation = store.recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
         ctx.dictate_shortcut = store.setting::<String>(crate::dictation::SHORTCUT_KEY).ok().flatten();
-        ctx.selected_microphone = store.setting::<String>("audio.device").ok().flatten();
+        ctx.selected_microphone = store.setting::<String>(crate::meetings::MIC_DEVICE_KEY).ok().flatten();
         drop(store);
         ctx.microphones = microphones(&app_state);
     }
@@ -267,8 +283,8 @@ fn execute(app: &AppHandle, route: Route) -> Result<(), String> {
             let state = app.state::<AppState>();
             let store = state.store();
             match device {
-                Some(id) => store.set_setting("audio.device", &id),
-                None => store.set_setting("audio.device", &serde_json::Value::Null),
+                Some(id) => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &id),
+                None => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &serde_json::Value::Null),
             }
             .map_err(|e| e.to_string())
         }

@@ -37,6 +37,20 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let coordinator = ShutdownCoordinator::default();
     {
         let app = app.clone();
+        coordinator.register(FnParticipant::new("control", order::REFUSE_NEW_WORK, move |_| {
+            crate::control::shutdown(&app);
+            Ok(())
+        }));
+    }
+    {
+        let app = app.clone();
+        coordinator.register(FnParticipant::new("screen", order::RECORDING, move |_| {
+            crate::meetings::screen::stop_if_recording(&app);
+            Ok(())
+        }));
+    }
+    {
+        let app = app.clone();
         coordinator.register(FnParticipant::new("meeting", order::RECORDING, move |_| {
             if crate::meetings::is_recording(&app) { crate::meetings::stop_meeting(&app) } else { Ok(()) }
         }));
@@ -126,14 +140,18 @@ pub enum ExitPolicy {
     Prevent,
 }
 
-/// `code == None` means "the last window closed"; `Some(_)` is an explicit
-/// `app.exit(code)` / restart.
-pub fn exit_policy(code: Option<i32>, explicit_quit: bool) -> ExitPolicy {
-    if explicit_quit || code.is_some() { ExitPolicy::Allow } else { ExitPolicy::Prevent }
+/// `Some(code)` is an explicit `app.exit(code)` / restart. `None` comes from
+/// the OS: either the last window closed, or a terminate request (Cmd+Q on
+/// macOS, logout). The main/overlay/quick windows are hidden rather than
+/// closed, so with windows still open a `None` request is a real quit.
+pub fn exit_policy(code: Option<i32>, explicit_quit: bool, windows_open: bool) -> ExitPolicy {
+    if explicit_quit || code.is_some() || windows_open { ExitPolicy::Allow } else { ExitPolicy::Prevent }
 }
 
 pub fn on_exit_requested(app: &AppHandle, api: &tauri::ExitRequestApi, code: Option<i32>) {
-    if exit_policy(code, is_quitting(app)) == ExitPolicy::Prevent {
+    use tauri::Manager as _;
+    let windows_open = !app.webview_windows().is_empty();
+    if exit_policy(code, is_quitting(app), windows_open) == ExitPolicy::Prevent {
         api.prevent_exit();
     } else if let Some(l) = app.try_state::<Lifecycle>() {
         l.quitting.store(true, Ordering::SeqCst);
@@ -215,10 +233,11 @@ mod tests {
 
     #[test]
     fn closing_the_last_window_keeps_running() {
-        assert_eq!(exit_policy(None, false), ExitPolicy::Prevent);
-        assert_eq!(exit_policy(None, true), ExitPolicy::Allow);
-        assert_eq!(exit_policy(Some(0), false), ExitPolicy::Allow);
-        assert_eq!(exit_policy(Some(1), true), ExitPolicy::Allow);
+        assert_eq!(exit_policy(None, false, false), ExitPolicy::Prevent);
+        assert_eq!(exit_policy(None, false, true), ExitPolicy::Allow);
+        assert_eq!(exit_policy(None, true, false), ExitPolicy::Allow);
+        assert_eq!(exit_policy(Some(0), false, false), ExitPolicy::Allow);
+        assert_eq!(exit_policy(Some(1), true, false), ExitPolicy::Allow);
     }
 
     #[test]

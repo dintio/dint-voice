@@ -366,6 +366,15 @@ pub async fn screen_stop(app: AppHandle) -> CmdResult<()> {
     stop_screen(&app, CoreStop::User).map_err(CmdError::from)
 }
 
+/// Stop a running screen recording (shutdown); no-op when idle.
+pub fn stop_if_recording(app: &AppHandle) {
+    if app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some())
+        && let Err(e) = stop_screen(app, CoreStop::User)
+    {
+        tracing::warn!("stopping screen recording at shutdown: {e}");
+    }
+}
+
 fn stop_screen(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
     let meetings = app.state::<Meetings>();
     let Some(mut active) = lock(&meetings.screen).take() else {

@@ -17,10 +17,13 @@ import { Player, type PlayerHandle } from "../components/Player";
 import { TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
 
-export function MeetingsPage() {
+export function MeetingsPage({ openId = null }: { openId?: string | null }) {
   const [meetings, setMeetings] = useState<Meeting[] | null>(null);
   const [status, setStatus] = useState<MeetingStatus>({ state: "idle" });
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(openId);
+  useEffect(() => {
+    if (openId) setSelected(openId);
+  }, [openId]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
