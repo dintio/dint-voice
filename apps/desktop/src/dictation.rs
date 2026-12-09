@@ -110,6 +110,41 @@ pub struct Runtime {
     download_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
+impl Runtime {
+    /// (Re)start the dictation shortcut listener and record any error.
+    fn start_shortcut(&self, state: &AppState, p: &Prefs) {
+        if let Some(old) = lock(&self.shortcut).take() {
+            old.stop();
+        }
+        let result =
+            ShortcutController::start(state.registry.clone(), &p.binding, p.mode, self.dictator.clone());
+        let error = match result {
+            Ok(c) => {
+                tracing::info!(binding = %p.binding, mode = ?p.mode, "dictation shortcut active");
+                *lock(&self.shortcut) = Some(c);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(binding = %p.binding, %e, "dictation shortcut not available");
+                Some(e.to_string())
+            }
+        };
+        *lock(&self.shortcut_error) = error;
+    }
+
+    /// Retry a failed shortcut once the OS permission is there (e.g. the user
+    /// granted Accessibility after launch), so it works without a restart.
+    /// A working shortcut is left alone.
+    pub fn retry_shortcut_if_failed(&self, app: &AppHandle) {
+        if lock(&self.shortcut_error).is_none() || !dint_shortcuts::has_permission() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        let p = prefs(&state);
+        self.start_shortcut(&state, &p);
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -205,23 +240,7 @@ impl Runtime {
         let state = app.state::<AppState>();
         let p = prefs(&state);
         self.dictator.set_config(p.config.clone());
-        if let Some(old) = lock(&self.shortcut).take() {
-            old.stop();
-        }
-        let result =
-            ShortcutController::start(state.registry.clone(), &p.binding, p.mode, self.dictator.clone());
-        let error = match result {
-            Ok(c) => {
-                tracing::info!(binding = %p.binding, mode = ?p.mode, "dictation shortcut active");
-                *lock(&self.shortcut) = Some(c);
-                None
-            }
-            Err(e) => {
-                tracing::warn!(binding = %p.binding, %e, "dictation shortcut not available");
-                Some(e.to_string())
-            }
-        };
-        *lock(&self.shortcut_error) = error;
+        self.start_shortcut(&state, &p);
 
         // Load the model in the background so the first dictation is fast.
         let model = p.config.model;
@@ -352,6 +371,11 @@ fn setup(app: &AppHandle) -> DictationSetup {
 
 #[tauri::command]
 pub async fn dictation_setup(app: AppHandle) -> CmdResult<DictationSetup> {
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<Runtime>().retry_shortcut_if_failed(&handle);
+    })
+    .await;
     Ok(setup(&app))
 }
 
