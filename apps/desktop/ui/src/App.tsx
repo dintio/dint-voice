@@ -7,13 +7,19 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { DictationsPage } from "./pages/Dictations";
 import { MeetingsPage } from "./pages/Meetings";
 import { PluginsPage } from "./pages/Plugins";
+import { RecordingsPage } from "./pages/Recordings";
+import { VocabularyPage } from "./pages/Vocabulary";
+import { ModesPage } from "./pages/Modes";
 import { SettingsPage } from "./pages/Settings";
 
-export type Page = "dictations" | "meetings" | "plugins" | "settings";
+export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "plugins" | "settings";
 
 const PAGES: { id: Page; label: string; icon: string }[] = [
   { id: "dictations", label: "Dictations", icon: "M4 6h16M4 12h16M4 18h10" },
   { id: "meetings", label: "Meetings", icon: "M5 5h14v14H5zM5 9h14M9 3v4M15 3v4" },
+  { id: "recordings", label: "Recordings", icon: "M3 6h13v12H3zM16 10l5-3v10l-5-3" },
+  { id: "vocabulary", label: "Vocabulary", icon: "M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11" },
+  { id: "modes", label: "Voice modes", icon: "M4 7h10M4 12h16M4 17h7M17 4v6M14 7h6" },
   { id: "plugins", label: "Plugins", icon: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" },
   {
     id: "settings",
@@ -78,6 +84,9 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
         <UpdateBanner updater={updater} onOpenSettings={() => setPage("settings")} />
         {page === "dictations" && <DictationsPage />}
         {page === "meetings" && <MeetingsPage />}
+        {page === "recordings" && <RecordingsPage />}
+        {page === "vocabulary" && <VocabularyPage />}
+        {page === "modes" && <ModesPage />}
         {page === "plugins" && <PluginsPage />}
         {page === "settings" && <SettingsPage info={info} updater={updater} />}
       </main>

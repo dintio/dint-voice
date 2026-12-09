@@ -9,6 +9,8 @@ import "./styles/ai.css";
 import "./styles/media.css";
 import "./styles/sync.css";
 import "./styles/ops.css";
+import "./styles/meetings.css";
+import "./styles/history.css";
 
 // One bundle, several windows: the Rust side opens `index.html#/<window>`.
 const route = window.location.hash.replace(/^#\/?/, "").split("/")[0];
