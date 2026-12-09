@@ -15,7 +15,8 @@ fn python_example_from_docs_works() {
         eprintln!("python3 not found, skipping");
         return;
     }
-    let doc = include_str!("../../../docs/PLUGINS.md");
+    // Git on Windows may check the docs out with CRLF line endings.
+    let doc = include_str!("../../../docs/PLUGINS.md").replace("\r\n", "\n");
     let start = doc.find("```python\n").expect("python example") + "```python\n".len();
     let code = &doc[start..start + doc[start..].find("```").unwrap()];
     let dir = tempfile::tempdir().unwrap();
