@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Recording overlay and quick-action popup: events and app commands only (no updater, no process control).",
+  "windows": ["overlay", "quick"],
+  "permissions": [
+    "core:event:default",
+    "core:app:default",
+    "core:window:allow-hide"
+  ]
+}

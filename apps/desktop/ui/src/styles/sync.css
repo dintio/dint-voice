@@ -1,1 +1,43 @@
 /* sync styles */
+.sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sync-field,
+.sync-path {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sync-path .mono {
+  overflow-wrap: anywhere;
+}
+.sync-input {
+  font: inherit;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+}
+.sync-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.sync-actions {
+  justify-content: flex-start;
+}
+.sync-queue {
+  max-height: 200px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+.sync-subtitle {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}

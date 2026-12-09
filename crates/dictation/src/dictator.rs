@@ -24,6 +24,10 @@ pub type StatusCallback = Arc<dyn Fn(Status) + Send + Sync>;
 /// Returns the app that currently has focus (the dictation target).
 pub type TargetFn = Box<dyn Fn() -> Option<TargetApp> + Send + Sync>;
 
+/// Adjusts the config of one session once the focused app is known (voice
+/// modes: language lock, engine, live/insert behaviour). Runs inside `start`.
+pub type SessionHook = Arc<dyn Fn(&mut DictationConfig, Option<&TargetApp>) + Send + Sync>;
+
 /// Minimum time between two `Recording { level }` updates (~20 per second).
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -37,6 +41,7 @@ struct Shared {
     config: Mutex<DictationConfig>,
     on_status: StatusCallback,
     target: TargetFn,
+    session_hook: Mutex<Option<SessionHook>>,
     preferred: Preferred,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
@@ -80,6 +85,7 @@ impl Dictator {
                 config: Mutex::new(config),
                 on_status,
                 target,
+                session_hook: Mutex::new(None),
                 preferred: Preferred::default(),
                 busy: AtomicBool::new(false),
                 session: Mutex::new(None),
@@ -95,6 +101,11 @@ impl Dictator {
 
     pub fn config(&self) -> DictationConfig {
         lock(&self.shared.config).clone()
+    }
+
+    /// Install (or clear) the per-session config hook.
+    pub fn set_session_hook(&self, hook: Option<SessionHook>) {
+        *lock(&self.shared.session_hook) = hook;
     }
 
     /// True while audio is being recorded.
@@ -203,7 +214,15 @@ impl Shared {
     }
 
     fn open_session(self: &Arc<Self>) -> Result<Session> {
-        let config = lock(&self.config).clone();
+        let mut config = lock(&self.config).clone();
+        let target = guard("target app lookup", || Ok((self.target)())).unwrap_or(None);
+        let hook = lock(&self.session_hook).clone();
+        if let Some(hook) = hook {
+            let _ = guard("session hook", || {
+                hook(&mut config, target.as_ref());
+                Ok(())
+            });
+        }
 
         // Resolve everything first, then release the lock before calling plugins.
         let (engine_id, engine, source) = {
@@ -219,12 +238,15 @@ impl Shared {
             (engine_id, engine, source)
         };
 
-        let target = guard("target app lookup", || Ok((self.target)())).unwrap_or(None);
         let cancelled = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(true));
         let buffer = Arc::new(Mutex::new(Vec::<f32>::with_capacity(config.sample_rate as usize * 30)));
 
-        let live = if config.live { self.start_live(&engine, &target, &config, &cancelled) } else { None };
+        let live = if config.live && config.insert {
+            self.start_live(&engine, &target, &config, &cancelled)
+        } else {
+            None
+        };
         let tx = live.as_ref().map(LiveWorker::sender);
 
         let sink = self.audio_sink(buffer.clone(), active.clone(), tx);
@@ -457,6 +479,9 @@ impl Job<'_> {
             return Outcome::Nothing;
         }
 
+        if !self.config.insert {
+            return Outcome::Inserted(self.dictation(raw, final_text, InsertMethod::None));
+        }
         match inserter.insert(&final_text) {
             Ok(method) => Outcome::Inserted(self.dictation(raw, final_text, method)),
             Err(e) => Outcome::NotInserted(self.dictation(raw, final_text, InsertMethod::None), e),

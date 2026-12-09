@@ -1,1 +1,76 @@
-/* ai styles */
+/* AI settings, voice modes and vocabulary */
+.ai-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ai-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ai-input,
+.ai-textarea {
+  font: inherit;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  background: transparent;
+  color: inherit;
+}
+.ai-textarea {
+  min-height: 120px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.ai-model {
+  width: 180px;
+}
+.ai-details summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+.ai-details[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-warning,
+.ai-consent {
+  margin-top: 4px;
+}
+.tag + .tag,
+.ai-field .tag {
+  margin-left: 6px;
+}
+.modes-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) 1fr;
+  gap: 16px;
+  align-items: start;
+}
+.modes-list .row {
+  cursor: pointer;
+}
+.modes-list .row.active {
+  outline: 2px solid var(--accent, #4c8bf5);
+  outline-offset: -2px;
+}
+.mode-output {
+  white-space: pre-wrap;
+  font-size: 12px;
+}
+.vocab-form {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vocab-form .ai-input {
+  flex: 1;
+  min-width: 140px;
+}

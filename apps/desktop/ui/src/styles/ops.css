@@ -1,1 +1,39 @@
-/* ops styles */
+/* ops styles: notifications + diagnostics settings */
+.ops-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ops-subtitle {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.ops-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.ops-input {
+  font: inherit;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+}
+.ops-history {
+  max-height: 240px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+.ops-history .tag {
+  margin-left: 6px;
+}
+.ops-preview ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  max-height: 160px;
+  overflow: auto;
+}

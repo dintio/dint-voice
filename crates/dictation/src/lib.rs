@@ -21,7 +21,7 @@ mod shortcut;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-pub use dictator::{Dictator, StatusCallback, TargetFn};
+pub use dictator::{Dictator, SessionHook, StatusCallback, TargetFn};
 pub use shortcut::{MIN_HOLD, ShortcutController, ShortcutMode};
 
 /// Settings for a dictation. Changes apply to the next session.
@@ -39,6 +39,9 @@ pub struct DictationConfig {
     pub sample_rate: u32,
     /// Audio device id; `None` = system default.
     pub audio_device: Option<String>,
+    /// Insert the result into the focused app. `false` keeps it in the
+    /// history only (voice mode `insert = none` / `clipboard`).
+    pub insert: bool,
 }
 
 impl Default for DictationConfig {
@@ -50,6 +53,7 @@ impl Default for DictationConfig {
             live: true,
             sample_rate: 16_000,
             audio_device: None,
+            insert: true,
         }
     }
 }

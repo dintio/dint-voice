@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, errorText, type DictationSetup, type DownloadProgress } from "../api";
+import { LANGUAGE_NAMES, LANGUAGES, modeName, modesApi, type ModesState } from "../api/ai";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "./UpdateBanner";
 
@@ -19,6 +20,16 @@ export function DictationSettings() {
   const [setup, setSetup] = useState<DictationSetup | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [modes, setModes] = useState<ModesState | null>(null);
+  const [languages, setLanguages] = useState<string[]>([]);
+
+  useEffect(() => {
+    modesApi.list().then(setModes).catch(() => {});
+    api
+      .getSettings(["dictation.languages"])
+      .then((s) => setLanguages(Array.isArray(s["dictation.languages"]) ? (s["dictation.languages"] as string[]) : []))
+      .catch(() => {});
+  }, []);
 
   const reload = useCallback(() => {
     api.dictationSetup().then(setSetup).catch((e) => setError(errorText(e)));
@@ -150,6 +161,51 @@ export function DictationSettings() {
           </select>
         </div>
       </div>
+
+      <div className="setting-row">
+        <div>
+          <div>Language</div>
+          <div className="small muted">Automatic detects the language per dictation. Voice modes can fix a language.</div>
+        </div>
+        <select
+          value={languages[0] ?? "auto"}
+          onChange={(e) => {
+            const next = e.target.value === "auto" ? [] : [e.target.value];
+            setLanguages(next);
+            save("dictation.languages", next);
+          }}
+        >
+          {LANGUAGES.map((l) => (
+            <option key={l} value={l}>
+              {LANGUAGE_NAMES[l]}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {modes && (
+        <div className="setting-row">
+          <div>
+            <div>Default voice mode</div>
+            <div className="small muted">Used when no app rule matches. Manage modes on the Voice modes page.</div>
+          </div>
+          <select
+            value={modes.defaultMode}
+            onChange={(e) =>
+              modesApi
+                .setDefault(e.target.value)
+                .then(setModes)
+                .catch((err) => setError(errorText(err)))
+            }
+          >
+            {modes.modes.map((m) => (
+              <option key={m.id} value={m.id}>
+                {modeName(m)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       <div className="setting-row">
         <div>

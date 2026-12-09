@@ -1,4 +1,187 @@
-// TODO(scaffold): settings section, owned by one integration.
+import { useEffect, useState } from "react";
+import { api, errorText, type Settings } from "../api";
+import { MIC_DEVICE_KEY, meetingsApi, type RecordingInfo } from "../api/meetings";
+import { formatBytes, mediaApi, type StorageInfo } from "../api/media";
+import { Switch } from "../pages/Plugins";
+
+const KEYS = [
+  MIC_DEVICE_KEY,
+  "retention.audio_days",
+  "retention.video_days",
+  "recording.min_free_mb_audio",
+  "recording.min_free_mb_video",
+  "video.fps",
+  "video.codec",
+  "video.max_resolution",
+  "video.show_cursor",
+];
+
+function numOrNull(v: string): number | null {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 export function RecordingSection() {
-  return null;
+  const [s, setS] = useState<Settings | null>(null);
+  const [info, setInfo] = useState<RecordingInfo | null>(null);
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.getSettings(KEYS).then(setS).catch((e) => setError(errorText(e)));
+    meetingsApi.info().then(setInfo).catch((e) => setError(errorText(e)));
+    mediaApi.storageInfo().then(setStorage).catch(() => {});
+  }, []);
+
+  const set = async (key: string, value: unknown) => {
+    setS((prev) => ({ ...(prev ?? {}), [key]: value }));
+    try {
+      await api.setSetting(key, value);
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const cleanNow = async () => {
+    try {
+      const r = await mediaApi.runRetention();
+      setNote(r.deletedFiles > 0 ? `Removed ${r.deletedFiles} files (${formatBytes(r.freedBytes)}).` : "Nothing to clean up.");
+      setStorage(await mediaApi.storageInfo());
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  if (!s) {
+    return (
+      <>
+        <h2 className="section-title">Recording</h2>
+        <div className="card">{error ? <div className="error-text">{error}</div> : <span className="muted">Loading…</span>}</div>
+      </>
+    );
+  }
+
+  const days = (key: string) => (typeof s[key] === "number" ? String(s[key]) : "");
+
+  return (
+    <>
+      <h2 className="section-title">Recording</h2>
+      <div className="card">
+        {error && <div className="error-text">{error}</div>}
+        <label className="setting-row">
+          <span>Microphone for meetings</span>
+          <select value={(s[MIC_DEVICE_KEY] as string | null) ?? ""} onChange={(e) => set(MIC_DEVICE_KEY, e.target.value || null)}>
+            <option value="">System default</option>
+            {info?.micDevices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+                {d.isDefault ? " (default)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="muted small">
+          {info?.systemAudio ? "System audio capture is available." : "Meetings record the microphone only; system audio is not captured yet."}
+        </div>
+      </div>
+
+      <h2 className="section-title">Storage</h2>
+      <div className="card">
+        <label className="setting-row">
+          <span>Delete meeting audio after (days)</span>
+          <input
+            type="number"
+            min={0}
+            placeholder="Keep forever"
+            value={days("retention.audio_days")}
+            onChange={(e) => set("retention.audio_days", numOrNull(e.target.value))}
+          />
+        </label>
+        <label className="setting-row">
+          <span>Delete screen recordings after (days)</span>
+          <input
+            type="number"
+            min={0}
+            placeholder="Keep forever"
+            value={days("retention.video_days")}
+            onChange={(e) => set("retention.video_days", numOrNull(e.target.value))}
+          />
+        </label>
+        <div className="muted small">Transcripts and summaries are kept; only audio and video files are removed. Empty = keep forever.</div>
+        <label className="setting-row">
+          <span>Stop audio recording below (MB free)</span>
+          <input
+            type="number"
+            min={50}
+            value={Number(s["recording.min_free_mb_audio"] ?? 200)}
+            onChange={(e) => set("recording.min_free_mb_audio", numOrNull(e.target.value) ?? 200)}
+          />
+        </label>
+        <label className="setting-row">
+          <span>Stop video recording below (MB free)</span>
+          <input
+            type="number"
+            min={100}
+            value={Number(s["recording.min_free_mb_video"] ?? 500)}
+            onChange={(e) => set("recording.min_free_mb_video", numOrNull(e.target.value) ?? 500)}
+          />
+        </label>
+        <div className="setting-row">
+          <span className="muted small">Free disk space: {formatBytes(storage?.freeBytes)}</span>
+          <button className="btn small" onClick={cleanNow}>
+            Clean up now
+          </button>
+        </div>
+        {note && <div className="muted small">{note}</div>}
+      </div>
+
+      <h2 className="section-title">Screen recording</h2>
+      <div className="card">
+        <div className="setting-row">
+          <span>ffmpeg</span>
+          {info?.ffmpeg ? (
+            <span className="tag status-ready" title={info.ffmpeg}>
+              found
+            </span>
+          ) : (
+            <span className="small error-text">Not found. Install with `brew install ffmpeg`.</span>
+          )}
+        </div>
+        {info && !info.screenSupported && <div className="muted small">Screen recording is only available on macOS.</div>}
+        <label className="setting-row">
+          <span>Frame rate</span>
+          <select value={String(s["video.fps"] ?? 30)} onChange={(e) => set("video.fps", Number(e.target.value))}>
+            {[15, 24, 30, 60].map((f) => (
+              <option key={f} value={f}>
+                {f} fps
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="setting-row">
+          <span>Codec</span>
+          <select value={(s["video.codec"] as string) ?? "h264"} onChange={(e) => set("video.codec", e.target.value)}>
+            <option value="h264">H.264 (most compatible)</option>
+            <option value="hevc">HEVC (smaller files)</option>
+          </select>
+        </label>
+        <label className="setting-row">
+          <span>Maximum resolution</span>
+          <select value={(s["video.max_resolution"] as string) ?? "1080p"} onChange={(e) => set("video.max_resolution", e.target.value)}>
+            <option value="720p">720p</option>
+            <option value="1080p">1080p</option>
+            <option value="1440p">1440p</option>
+            <option value="2160p">4K</option>
+            <option value="native">Native</option>
+          </select>
+        </label>
+        <div className="setting-row">
+          <span>Show mouse cursor</span>
+          <Switch label="Show mouse cursor" checked={s["video.show_cursor"] !== false} onChange={(v: boolean) => set("video.show_cursor", v)} />
+        </div>
+      </div>
+    </>
+  );
 }

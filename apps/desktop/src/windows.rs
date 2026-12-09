@@ -1,32 +1,1227 @@
-//! TODO(scaffold): overlay, main, settings and quick-action windows (plan 05).
+//! Windows (plan 05): main, standalone settings, recording overlay and the
+//! quick-action popup.
+//!
+//! - **main**: from `tauri.conf.json` (hidden at first); size/position are
+//!   restored from `window.main` via `dint_shell::window_state` and clamped to
+//!   the current monitors. Closing hides it (the app keeps running in the tray).
+//! - **settings**: lazily created separate window (`index.html#/settings`),
+//!   geometry in `window.settings`.
+//! - **overlay**: transparent, undecorated, always-on-top, never focusable.
+//!   Driven by `dint_shell::overlay::OverlayModel`; the view is sent as
+//!   `overlay-view`. Placed with `dint_shell::placement::place`.
+//! - **quick**: small frameless popup at the mouse cursor (`show_quick`),
+//!   hidden on blur/Escape; actions run through `quick_action`.
+//!
+//! Files dropped on the main window are transcribed as meetings.
 
-use tauri::Manager as _;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use crate::dictation::DictationStatus;
+use dint_shell::overlay::{OverlayErrorKind, OverlayEvent, OverlayModel, OverlayState, OverlayView};
+use dint_shell::placement::HorizontalAlign;
+use dint_shell::window_state::{WindowLimits, WindowStateStore, default_placement, settings_key};
+use dint_shell::{
+    Anchor, AnchorMode, EdgePosition, Monitor, PlacementPrefs, Point, Rect, ShellError, Size, WindowState,
+    clamp, place,
+};
+use dint_store::Store;
+use serde::Serialize;
+use tauri::{
+    AppHandle, DragDropEvent, Emitter as _, Manager as _, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
-pub fn setup(_app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+use crate::commands::{CmdError, CmdResult};
+use crate::dictation::{DictationState, DictationStatus};
+use crate::state::AppState;
+
+pub const MAIN: &str = "main";
+pub const SETTINGS: &str = "settings";
+pub const OVERLAY: &str = "overlay";
+pub const QUICK: &str = "quick";
+
+/// Event with the [`OverlayView`] for the overlay window.
+pub const OVERLAY_EVENT: &str = "overlay-view";
+/// Event telling every window to re-apply the theme (payload: theme name).
+pub const THEME_EVENT: &str = "theme-changed";
+/// Event with the progress of a dropped-file import (main window).
+pub const IMPORT_EVENT: &str = "import-status";
+
+pub const THEME_KEY: &str = "ui.theme";
+pub const OVERLAY_ANCHOR_KEY: &str = "overlay.anchor";
+pub const OVERLAY_ENABLED_KEY: &str = "overlay.enabled";
+pub const OVERLAY_HIDE_FROM_CAPTURE_KEY: &str = "overlay.hide_from_capture";
+pub const KEEP_IN_TRAY_KEY: &str = "app.keep_running_in_tray";
+
+/// Pill size in logical pixels.
+const OVERLAY_SIZE: Size = Size::new(300.0, 56.0);
+const QUICK_SIZE: Size = Size::new(300.0, 340.0);
+const MAIN_LIMITS: WindowLimits =
+    WindowLimits { min: Size::new(720.0, 480.0), default: Size::new(980.0, 660.0) };
+const SETTINGS_LIMITS: WindowLimits = WindowLimits::SETTINGS;
+/// An overlay error disappears by itself after this long.
+const ERROR_VISIBLE: Duration = Duration::from_secs(10);
+
+const MEDIA_EXTENSIONS: &[&str] =
+    &["wav", "m4a", "mp3", "flac", "ogg", "opus", "aac", "mp4", "mov", "mkv", "webm", "m4v"];
+
+/// Shell window state, held in Tauri managed state.
+pub struct Windows {
+    started: Instant,
+    overlay: Mutex<OverlayRuntime>,
+    ticker_running: AtomicBool,
+    saver: Mutex<Option<mpsc::Sender<String>>>,
+}
+
+struct OverlayRuntime {
+    model: OverlayModel,
+    prev: DictationState,
+    last_sent: Option<OverlayView>,
+    visible: bool,
+    error_since: Option<Instant>,
+    meeting_paused: bool,
+}
+
+impl Windows {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            overlay: Mutex::new(OverlayRuntime {
+                model: OverlayModel::default(),
+                prev: DictationState::Idle,
+                last_sent: None,
+                visible: false,
+                error_since: None,
+                meeting_paused: false,
+            }),
+            ticker_running: AtomicBool::new(false),
+            saver: Mutex::new(None),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn overlay(&self) -> std::sync::MutexGuard<'_, OverlayRuntime> {
+        self.overlay.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// --- setup -----------------------------------------------------------------
+
+pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    app.manage(Windows::new());
+    start_saver(app);
+    apply_native_theme(app, &read_setting::<String>(app, THEME_KEY).unwrap_or_default());
+
+    if let Some(main) = app.get_webview_window(MAIN) {
+        restore_geometry(app, &main, MAIN, MAIN_LIMITS);
+        if !crate::lifecycle::started_by_autostart() {
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+    }
+
+    let hide_from_capture = read_setting::<bool>(app, OVERLAY_HIDE_FROM_CAPTURE_KEY).unwrap_or(true);
+    WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("index.html#/overlay".into()))
+        .title("Dint Voice overlay")
+        .inner_size(OVERLAY_SIZE.width, OVERLAY_SIZE.height)
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .focusable(false)
+        .accept_first_mouse(true)
+        .content_protected(hide_from_capture)
+        .disable_drag_drop_handler()
+        .visible(false)
+        .build()?;
+
+    WebviewWindowBuilder::new(app, QUICK, WebviewUrl::App("index.html#/quick".into()))
+        .title("Dint Voice")
+        .inner_size(QUICK_SIZE.width, QUICK_SIZE.height)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .disable_drag_drop_handler()
+        .visible(false)
+        .build()?;
     Ok(())
 }
 
-pub fn on_window_event(_window: &tauri::Window, _event: &tauri::WindowEvent) {}
-
-/// Called on every dictation status change (drives the recording overlay).
-pub fn on_dictation_status(_app: &tauri::AppHandle, _status: &DictationStatus) {}
+pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    let app = window.app_handle();
+    let label = window.label();
+    match event {
+        WindowEvent::CloseRequested { api, .. } if label == MAIN => {
+            save_geometry(app, MAIN);
+            if crate::lifecycle::is_quitting(app) {
+                return;
+            }
+            api.prevent_close();
+            if read_setting::<bool>(app, KEEP_IN_TRAY_KEY).unwrap_or(true) {
+                let _ = window.hide();
+            } else {
+                crate::lifecycle::request_quit(app);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } if label == OVERLAY || label == QUICK => {
+            // These live for the whole session; closing only hides them.
+            if !crate::lifecycle::is_quitting(app) {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        }
+        WindowEvent::CloseRequested { .. } if label == SETTINGS => save_geometry(app, SETTINGS),
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) if label == MAIN || label == SETTINGS => {
+            schedule_save(app, label);
+        }
+        WindowEvent::Focused(false) if label == QUICK => {
+            let _ = window.hide();
+        }
+        WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) if label == MAIN => {
+            import_dropped(app, paths.clone());
+        }
+        WindowEvent::ThemeChanged(_) => {
+            let _ = app.emit(THEME_EVENT, current_theme(app));
+        }
+        _ => {}
+    }
+}
 
 /// Show and focus the main window (tray click, dock reopen, second launch).
-pub fn show_main(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+pub fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(MAIN) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
 }
 
-/// Open the main window on a page, e.g. `"settings"` or `"meetings/<id>"`.
-pub fn open_page(app: &tauri::AppHandle, page: &str) {
-    use tauri::Emitter as _;
-    show_main(app);
-    let _ = app.emit_to("main", "navigate", page);
+/// Toggle the main window (tray left click on Windows/Linux).
+pub fn toggle_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(MAIN) {
+        if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            show_main(app);
+        }
+    }
 }
 
-module_commands!();
+/// Open the main window on a page, e.g. `"settings"` or `"meetings/<id>"`.
+pub fn open_page(app: &AppHandle, page: &str) {
+    show_main(app);
+    let _ = app.emit_to(MAIN, "navigate", page);
+}
+
+/// Open (or focus) the standalone settings window.
+pub fn open_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(SETTINGS) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("index.html#/settings".into()))
+        .title("Dint Voice Settings")
+        .inner_size(SETTINGS_LIMITS.default.width, SETTINGS_LIMITS.default.height)
+        .min_inner_size(SETTINGS_LIMITS.min.width, SETTINGS_LIMITS.min.height)
+        .resizable(true)
+        .minimizable(!cfg!(target_os = "macos"))
+        .theme(native_theme(&read_setting::<String>(app, THEME_KEY).unwrap_or_default()))
+        .visible(false)
+        .build();
+    match built {
+        Ok(w) => {
+            restore_geometry(app, &w, SETTINGS, SETTINGS_LIMITS);
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        Err(e) => {
+            tracing::warn!(%e, "opening settings window failed; using the main window");
+            open_page(app, "settings");
+        }
+    }
+}
+
+// --- monitors and geometry ---------------------------------------------------
+
+/// Convert a monitor reported in physical pixels to a `dint_shell::Monitor`
+/// in logical pixels. `work` is `(x, y, width, height)` in physical pixels.
+pub fn monitor_from_physical(
+    id: String,
+    pos: (i32, i32),
+    size: (u32, u32),
+    work: (i32, i32, u32, u32),
+    scale: f64,
+    is_primary: bool,
+) -> Monitor {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let bounds = Rect::new(pos.0 as f64 / s, pos.1 as f64 / s, size.0 as f64 / s, size.1 as f64 / s);
+    let mut work_area = Rect::new(
+        bounds.x + (work.0 - pos.0) as f64 / s,
+        bounds.y + (work.1 - pos.1) as f64 / s,
+        work.2 as f64 / s,
+        work.3 as f64 / s,
+    );
+    if work_area.is_empty() {
+        work_area = bounds;
+    }
+    Monitor { id, bounds, work_area, scale_factor: s, is_primary, physical_origin: Some(pos) }
+}
+
+/// Convert a point in physical desktop pixels to logical pixels using the
+/// monitor that contains it.
+pub fn physical_to_logical(p: (f64, f64), monitors: &[Monitor]) -> Option<Point> {
+    monitors.iter().find_map(|m| {
+        let s = m.scale_factor;
+        let (ox, oy) = m.physical_origin.unwrap_or(((m.bounds.x * s) as i32, (m.bounds.y * s) as i32));
+        let (ox, oy) = (ox as f64, oy as f64);
+        let inside =
+            p.0 >= ox && p.0 < ox + m.bounds.width * s && p.1 >= oy && p.1 < oy + m.bounds.height * s;
+        inside.then(|| Point::new(m.bounds.x + (p.0 - ox) / s, m.bounds.y + (p.1 - oy) / s))
+    })
+}
+
+/// All monitors as `dint_shell::Monitor`s.
+pub fn shell_monitors(app: &AppHandle) -> Vec<Monitor> {
+    let primary = app.primary_monitor().ok().flatten().map(|m| (m.name().cloned(), *m.position()));
+    let monitors = app.available_monitors().unwrap_or_default();
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let is_primary =
+                primary.as_ref().is_some_and(|(n, p)| n.as_ref() == m.name() && p == m.position());
+            let wa = m.work_area();
+            monitor_from_physical(
+                m.name().cloned().unwrap_or_else(|| format!("display-{i}")),
+                (m.position().x, m.position().y),
+                (m.size().width, m.size().height),
+                (wa.position.x, wa.position.y, wa.size.width, wa.size.height),
+                m.scale_factor(),
+                is_primary,
+            )
+        })
+        .collect()
+}
+
+fn cursor_logical(app: &AppHandle, monitors: &[Monitor]) -> Option<Point> {
+    let c = app.cursor_position().ok()?;
+    physical_to_logical((c.x, c.y), monitors)
+}
+
+/// `WindowStateStore` on top of the settings table (`window.<label>`).
+pub struct SettingsWindowStore<'a>(pub &'a Mutex<Store>);
+
+fn store_err(e: impl std::fmt::Display) -> ShellError {
+    ShellError::Command { program: "store".into(), message: e.to_string() }
+}
+
+impl WindowStateStore for SettingsWindowStore<'_> {
+    fn load(&self, label: &str) -> dint_shell::Result<Option<WindowState>> {
+        let store = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let value: Option<serde_json::Value> = store.setting(&settings_key(label)).map_err(store_err)?;
+        value
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v).map_err(ShellError::from))
+            .transpose()
+    }
+
+    fn save(&self, label: &str, state: &WindowState) -> dint_shell::Result<()> {
+        let store = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        store.set_setting(&settings_key(label), state).map_err(store_err)
+    }
+}
+
+fn restore_geometry(app: &AppHandle, w: &WebviewWindow, label: &str, limits: WindowLimits) {
+    let monitors = shell_monitors(app);
+    let saved = SettingsWindowStore(&app.state::<AppState>().store).load(label).unwrap_or_else(|e| {
+        tracing::warn!(%e, label, "reading window state failed");
+        None
+    });
+    let restored = match &saved {
+        Some(s) => clamp(s, &monitors, limits),
+        None => default_placement(&monitors, limits),
+    };
+    if let Some(m) = restored.monitor.and_then(|i| monitors.get(i)) {
+        let p = m.to_physical(&restored.rect);
+        let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
+        let _ = w.set_size(PhysicalSize::new(p.width, p.height));
+    } else {
+        let r = restored.rect;
+        let _ = w.set_position(tauri::LogicalPosition::new(r.x, r.y));
+        let _ = w.set_size(tauri::LogicalSize::new(r.width, r.height));
+    }
+    if restored.maximized {
+        let _ = w.maximize();
+    }
+}
+
+/// Current geometry of `w` in logical pixels. While maximized or
+/// fullscreen, the previous normal bounds are kept.
+fn capture_geometry(
+    w: &WebviewWindow,
+    monitors: &[Monitor],
+    previous: Option<WindowState>,
+) -> Option<WindowState> {
+    if w.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let maximized = w.is_maximized().unwrap_or(false);
+    let fullscreen = w.is_fullscreen().unwrap_or(false);
+    let scale = w.scale_factor().ok()?;
+    let monitor = w.current_monitor().ok().flatten().and_then(|m| m.name().cloned());
+    if (maximized || fullscreen)
+        && let Some(prev) = previous
+    {
+        return Some(WindowState { maximized, fullscreen, monitor, scale: Some(scale), ..prev });
+    }
+    let pos = w.outer_position().ok()?;
+    let size = w.inner_size().ok()?;
+    let at = physical_to_logical((pos.x as f64, pos.y as f64), monitors)
+        .unwrap_or(Point::new(pos.x as f64 / scale, pos.y as f64 / scale));
+    Some(WindowState {
+        x: at.x,
+        y: at.y,
+        w: size.width as f64 / scale,
+        h: size.height as f64 / scale,
+        monitor,
+        maximized,
+        fullscreen,
+        scale: Some(scale),
+    })
+}
+
+/// Save the geometry of window `label` now (no-op when it does not exist).
+pub fn save_geometry(app: &AppHandle, label: &str) {
+    let Some(w) = app.get_webview_window(label) else { return };
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let store = SettingsWindowStore(&state.store);
+    let previous = store.load(label).ok().flatten();
+    if let Some(geometry) = capture_geometry(&w, &shell_monitors(app), previous)
+        && let Err(e) = store.save(label, &geometry)
+    {
+        tracing::warn!(%e, label, "saving window state failed");
+    }
+}
+
+/// Save every persistent window (shutdown).
+pub fn save_all(app: &AppHandle) {
+    save_geometry(app, MAIN);
+    save_geometry(app, SETTINGS);
+}
+
+/// Debounced saver: geometry is written 500 ms after the last move/resize.
+fn start_saver(app: &AppHandle) {
+    let (tx, rx) = mpsc::channel::<String>();
+    *app.state::<Windows>().saver.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("window-state".into()).spawn(move || {
+        let mut pending = BTreeSet::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(label) => {
+                    pending.insert(label);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    for label in std::mem::take(&mut pending) {
+                        save_geometry(&app, &label);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}
+
+fn schedule_save(app: &AppHandle, label: &str) {
+    if let Some(w) = app.try_state::<Windows>()
+        && let Some(tx) = w.saver.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        let _ = tx.send(label.to_owned());
+    }
+}
+
+// --- settings and theme -----------------------------------------------------
+
+fn read_setting<T: serde::de::DeserializeOwned>(app: &AppHandle, key: &str) -> Option<T> {
+    let state = app.try_state::<AppState>()?;
+    state.store().setting::<T>(key).ok().flatten()
+}
+
+fn native_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    }
+}
+
+fn current_theme(app: &AppHandle) -> String {
+    normalize_theme(&read_setting::<String>(app, THEME_KEY).unwrap_or_default()).to_owned()
+}
+
+fn normalize_theme(theme: &str) -> &'static str {
+    match theme {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+fn apply_native_theme(app: &AppHandle, theme: &str) {
+    app.set_theme(native_theme(theme));
+}
+
+/// Map `overlay.anchor` to placement preferences.
+pub fn anchor_prefs(anchor: &str) -> PlacementPrefs {
+    let mode = match anchor {
+        "cursor" => AnchorMode::Cursor,
+        "top_center" => AnchorMode::Edge(EdgePosition::TopCenter),
+        "bottom_center" => AnchorMode::Edge(EdgePosition::BottomCenter),
+        "top_right" => AnchorMode::Edge(EdgePosition::TopRight),
+        _ => AnchorMode::Caret,
+    };
+    PlacementPrefs {
+        mode,
+        align: HorizontalAlign::Center,
+        offset: Point::new(0.0, 16.0),
+        ..Default::default()
+    }
+}
+
+/// Shell preferences shown in Settings → General.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSettings {
+    pub theme: String,
+    pub overlay_enabled: bool,
+    pub overlay_anchor: String,
+    pub keep_running_in_tray: bool,
+    pub autostart: bool,
+    pub autostart_supported: bool,
+    pub quick_shortcut: Option<String>,
+}
+
+#[tauri::command]
+async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
+    let (autostart, autostart_supported) = crate::lifecycle::autostart_state();
+    Ok(ShellSettings {
+        theme: current_theme(&app),
+        overlay_enabled: read_setting::<bool>(&app, OVERLAY_ENABLED_KEY).unwrap_or(true),
+        overlay_anchor: read_setting::<String>(&app, OVERLAY_ANCHOR_KEY).unwrap_or_else(|| "caret".into()),
+        keep_running_in_tray: read_setting::<bool>(&app, KEEP_IN_TRAY_KEY).unwrap_or(true),
+        autostart,
+        autostart_supported,
+        quick_shortcut: read_setting::<String>(&app, "shortcuts.quick"),
+    })
+}
+
+/// Validate a shell setting value; returns the normalized JSON to store.
+pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    match key {
+        THEME_KEY => match value.as_str() {
+            Some(t @ ("system" | "light" | "dark")) => Ok(Value::from(t)),
+            _ => Err("theme must be system, light or dark".into()),
+        },
+        OVERLAY_ANCHOR_KEY => match value.as_str() {
+            Some(a @ ("caret" | "cursor" | "top_center" | "bottom_center" | "top_right")) => {
+                Ok(Value::from(a))
+            }
+            _ => Err("unknown overlay position".into()),
+        },
+        OVERLAY_ENABLED_KEY | KEEP_IN_TRAY_KEY => {
+            value.as_bool().map(Value::from).ok_or_else(|| format!("{key} must be true or false"))
+        }
+        _ => Err(format!("{key} is not a shell setting")),
+    }
+}
+
+#[tauri::command]
+async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value) -> CmdResult<()> {
+    let value = validate_shell_setting(&key, &value).map_err(CmdError::from)?;
+    app.state::<AppState>().store().set_setting(&key, &value)?;
+    match key.as_str() {
+        THEME_KEY => {
+            let theme = value.as_str().unwrap_or("system").to_owned();
+            apply_native_theme(&app, &theme);
+            let _ = app.emit(THEME_EVENT, theme);
+        }
+        OVERLAY_ENABLED_KEY if value == serde_json::Value::Bool(false) => {
+            if let Some(w) = app.get_webview_window(OVERLAY) {
+                let _ = w.hide();
+            }
+            app.state::<Windows>().overlay().visible = false;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// --- overlay ------------------------------------------------------------------
+
+/// Classify a dictation failure message for the overlay.
+pub fn error_kind(message: &str) -> OverlayErrorKind {
+    let m = message.to_lowercase();
+    if m.contains("accessibility") {
+        OverlayErrorKind::AccessibilityPermission
+    } else if (m.contains("microphone") || m.contains("audio"))
+        && (m.contains("permission") || m.contains("denied"))
+    {
+        OverlayErrorKind::MicrophonePermission
+    } else if m.contains("microphone") || m.contains("input device") || m.contains("no device") {
+        OverlayErrorKind::NoMicrophone
+    } else if m.contains("model")
+        && (m.contains("missing") || m.contains("not installed") || m.contains("download"))
+    {
+        OverlayErrorKind::ModelMissing
+    } else {
+        OverlayErrorKind::Other
+    }
+}
+
+/// Overlay events for a dictation status change (without the `Tick`).
+/// `start` builds the `DictationStarted` event (target app lookup is lazy).
+pub fn overlay_events(
+    prev: DictationState,
+    status: &DictationStatus,
+    start: impl FnOnce() -> OverlayEvent,
+) -> Vec<OverlayEvent> {
+    use DictationState as D;
+    let mut out = Vec::new();
+    match status.state {
+        D::Recording => {
+            if prev != D::Recording {
+                out.push(start());
+            }
+            if let Some(level) = status.level {
+                out.push(OverlayEvent::Level { level });
+            }
+        }
+        D::Transcribing if prev != D::Transcribing => out.push(OverlayEvent::ProcessingStarted),
+        D::Inserted if prev != D::Inserted => out.push(OverlayEvent::DictationFinished),
+        D::Idle if prev == D::Recording => out.push(OverlayEvent::DictationCancelled),
+        D::Idle if prev == D::Transcribing => out.push(OverlayEvent::DictationFinished),
+        D::Failed if prev != D::Failed => {
+            let message = status.message.clone().unwrap_or_default();
+            out.push(OverlayEvent::Error { kind: error_kind(&message), message: Some(message) });
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Called on every dictation status change (drives the recording overlay).
+pub fn on_dictation_status(app: &AppHandle, status: &DictationStatus) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    let now_ms = windows.now_ms();
+    let mut rt = windows.overlay();
+    let events = overlay_events(rt.prev, status, || {
+        let target = dint_insertion::focused_target();
+        OverlayEvent::DictationStarted {
+            target_app: target.and_then(|t| t.name),
+            secure_field: dint_insertion::secure_field_focused(),
+            locked: false,
+        }
+    });
+    rt.prev = status.state;
+    if events.is_empty() {
+        return;
+    }
+    rt.model.apply(OverlayEvent::Tick { now_ms });
+    for e in events {
+        rt.model.apply(e);
+    }
+    drop(rt);
+    publish_overlay(app, &windows);
+}
+
+/// Called when a meeting recording starts or stops (lifecycle poll).
+pub fn on_meeting_state(app: &AppHandle, recording: bool) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    let now_ms = windows.now_ms();
+    {
+        let mut rt = windows.overlay();
+        rt.model.apply(OverlayEvent::Tick { now_ms });
+        rt.model.apply(if recording { OverlayEvent::MeetingStarted } else { OverlayEvent::MeetingStopped });
+        rt.meeting_paused = false;
+    }
+    publish_overlay(app, &windows);
+}
+
+fn apply_overlay_event(app: &AppHandle, event: OverlayEvent) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    let now_ms = windows.now_ms();
+    {
+        let mut rt = windows.overlay();
+        rt.model.apply(OverlayEvent::Tick { now_ms });
+        rt.model.apply(event);
+    }
+    publish_overlay(app, &windows);
+}
+
+/// Send the view to the overlay window and show/hide/place it.
+fn publish_overlay(app: &AppHandle, windows: &Windows) {
+    let enabled = read_setting::<bool>(app, OVERLAY_ENABLED_KEY).unwrap_or(true);
+    let mut rt = windows.overlay();
+    let view = rt.model.view();
+    rt.error_since = match (view.state, rt.error_since) {
+        (OverlayState::Error, None) => Some(Instant::now()),
+        (OverlayState::Error, since) => since,
+        _ => None,
+    };
+    let want_visible = enabled && view.visible;
+    let changed = rt.last_sent.as_ref() != Some(&view);
+    let show = want_visible && !rt.visible;
+    let hide = !want_visible && rt.visible;
+    rt.visible = want_visible;
+    rt.last_sent = Some(view.clone());
+    drop(rt);
+
+    let Some(w) = app.get_webview_window(OVERLAY) else { return };
+    if changed {
+        let _ = w.emit_to(OVERLAY, OVERLAY_EVENT, &view);
+        let _ = w.set_ignore_cursor_events(!view.clickable);
+    }
+    if show {
+        place_overlay(app, &w);
+        // `focusable(false)`: showing never makes the overlay key/foreground.
+        let _ = w.show();
+        start_ticker(app);
+    } else if hide {
+        let _ = w.hide();
+    }
+}
+
+fn place_overlay(app: &AppHandle, w: &WebviewWindow) {
+    let monitors = shell_monitors(app);
+    let anchor_setting = read_setting::<String>(app, OVERLAY_ANCHOR_KEY).unwrap_or_else(|| "caret".into());
+    let anchor = Anchor { cursor: cursor_logical(app, &monitors), ..Default::default() };
+    let placement = place(&anchor, OVERLAY_SIZE, &monitors, &anchor_prefs(&anchor_setting));
+    if let Some(p) = placement.physical {
+        let _ = w.set_size(PhysicalSize::new(p.width, p.height));
+        let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
+    }
+}
+
+/// While the overlay is visible: advance timers, expire transient states.
+fn start_ticker(app: &AppHandle) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    if windows.ticker_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("overlay-ticker".into()).spawn(move || {
+        let windows = app.state::<Windows>();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now_ms = windows.now_ms();
+            let visible = {
+                let mut rt = windows.overlay();
+                if !rt.visible {
+                    break;
+                }
+                rt.model.apply(OverlayEvent::Tick { now_ms });
+                if rt.error_since.is_some_and(|t| t.elapsed() >= ERROR_VISIBLE) {
+                    rt.model.apply(OverlayEvent::ErrorDismissed);
+                }
+                rt.visible
+            };
+            if visible {
+                publish_overlay(&app, &windows);
+            }
+        }
+        windows.ticker_running.store(false, Ordering::SeqCst);
+    });
+}
+
+#[tauri::command]
+fn overlay_view(windows: tauri::State<'_, Windows>) -> OverlayView {
+    windows.overlay().model.view()
+}
+
+/// A click on an overlay button.
+#[tauri::command]
+async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
+    let runtime = || app.try_state::<crate::dictation::Runtime>();
+    match action.as_str() {
+        "stop" => {
+            if let Some(r) = runtime() {
+                r.dictator.stop();
+            }
+        }
+        "cancel" => {
+            if let Some(r) = runtime() {
+                r.dictator.cancel();
+            }
+        }
+        "lock" => apply_overlay_event(&app, OverlayEvent::LockChanged { locked: true }),
+        "pause_meeting" | "resume_meeting" => {
+            let paused = action == "pause_meeting";
+            crate::meetings::pause_meeting(&app, paused).map_err(CmdError::from)?;
+            app.state::<Windows>().overlay().meeting_paused = paused;
+            apply_overlay_event(&app, OverlayEvent::MeetingPaused { paused });
+        }
+        "stop_meeting" => {
+            crate::meetings::stop_meeting(&app).map_err(CmdError::from)?;
+            on_meeting_state(&app, false);
+        }
+        "fix" => {
+            apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
+            open_settings(&app);
+        }
+        "dismiss" => apply_overlay_event(&app, OverlayEvent::ErrorDismissed),
+        "apply" | "ignore" => apply_overlay_event(&app, OverlayEvent::SuggestionResolved),
+        "undo" => apply_overlay_event(&app, OverlayEvent::CorrectionUndone),
+        other => return Err(CmdError::from(format!("unknown overlay action {other:?}"))),
+    }
+    Ok(())
+}
+
+// --- quick-action popup ----------------------------------------------------------
+
+/// Show the quick-action popup at the mouse cursor.
+pub fn show_quick_at_cursor(app: &AppHandle) {
+    let Some(w) = app.get_webview_window(QUICK) else { return };
+    let monitors = shell_monitors(app);
+    let anchor = Anchor { cursor: cursor_logical(app, &monitors), ..Default::default() };
+    let prefs = PlacementPrefs {
+        mode: AnchorMode::Cursor,
+        fallback_edge: EdgePosition::TopRight,
+        offset: Point::new(0.0, 4.0),
+        margin: 8.0,
+        align: HorizontalAlign::Start,
+    };
+    let placement = place(&anchor, QUICK_SIZE, &monitors, &prefs);
+    if let Some(p) = placement.physical {
+        let _ = w.set_size(PhysicalSize::new(p.width, p.height));
+        let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
+    }
+    let _ = w.emit_to(QUICK, "quick-shown", ());
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+#[tauri::command]
+async fn show_quick(app: AppHandle) -> CmdResult<()> {
+    show_quick_at_cursor(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_quick(app: AppHandle) -> CmdResult<()> {
+    if let Some(w) = app.get_webview_window(QUICK) {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_settings_window(app: AppHandle) -> CmdResult<()> {
+    open_settings(&app);
+    Ok(())
+}
+
+/// State shown in the quick popup.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickState {
+    pub dictating: bool,
+    pub meeting: bool,
+    pub has_last_dictation: bool,
+}
+
+#[tauri::command]
+async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
+    let dictating = app
+        .try_state::<crate::dictation::StatusCell>()
+        .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
+        .unwrap_or(false);
+    let has_last_dictation =
+        app.state::<AppState>().store().recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
+    Ok(QuickState { dictating, meeting: crate::meetings::is_recording(&app), has_last_dictation })
+}
+
+/// Hide our popup and give the focus back to the app the user was in.
+fn release_focus(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(QUICK) {
+        let _ = w.hide();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let main_visible = app.get_webview_window(MAIN).and_then(|w| w.is_visible().ok()).unwrap_or(false);
+        let settings_visible =
+            app.get_webview_window(SETTINGS).and_then(|w| w.is_visible().ok()).unwrap_or(false);
+        if !main_visible && !settings_visible {
+            let _ = app.hide();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+/// Insert the last dictation into the focused app, else copy it. Returns
+/// `"inserted"` or `"copied"`.
+pub fn paste_last_dictation(app: &AppHandle) -> Result<&'static str, String> {
+    let state = app.state::<AppState>();
+    let last = state.store().recent_dictations(1).map_err(|e| e.to_string())?;
+    let Some(text) = last.into_iter().next().map(|d| d.final_text).filter(|t| !t.is_empty()) else {
+        return Err("There is no dictation yet".into());
+    };
+    if let Some(target) = dint_insertion::focused_target().filter(|t| !t.id.contains("io.dint.voice")) {
+        let inserters = state.registry().inserters_for(&target);
+        for (id, inserter) in inserters {
+            match inserter.insert(&target, &text) {
+                Ok(()) => return Ok("inserted"),
+                Err(e) => tracing::debug!(inserter = %id, %e, "paste last dictation: inserter failed"),
+            }
+        }
+    }
+    copy_text(&text)?;
+    Ok("copied")
+}
+
+/// Explicit user copy (A3: only after a click).
+pub fn copy_text(text: &str) -> Result<(), String> {
+    dint_clipboard::ClipboardService::system().and_then(|c| c.copy_text(text)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn quick_action(app: AppHandle, action: String) -> CmdResult<String> {
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || run_quick_action(&handle, &action))
+        .await
+        .map_err(CmdError::from)?;
+    result.map_err(CmdError::from)
+}
+
+fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
+    match action {
+        "toggle_dictation" => {
+            let runtime = app.try_state::<crate::dictation::Runtime>().ok_or("Dictation is not ready")?;
+            let recording = app
+                .try_state::<crate::dictation::StatusCell>()
+                .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
+                .unwrap_or(false);
+            if recording {
+                runtime.dictator.stop();
+                Ok("stopped".into())
+            } else {
+                // Hide first so the target app has the focus when recording starts.
+                release_focus(app);
+                runtime.dictator.start().map_err(|e| e.to_string())?;
+                Ok("started".into())
+            }
+        }
+        "toggle_meeting" => {
+            if let Some(w) = app.get_webview_window(QUICK) {
+                let _ = w.hide();
+            }
+            if crate::meetings::is_recording(app) {
+                crate::meetings::stop_meeting(app)?;
+                on_meeting_state(app, false);
+                Ok("stopped".into())
+            } else {
+                let id = crate::meetings::start_meeting(app)?;
+                on_meeting_state(app, true);
+                Ok(id)
+            }
+        }
+        "paste_last" => {
+            release_focus(app);
+            paste_last_dictation(app).map(str::to_owned)
+        }
+        "history" => {
+            if let Some(w) = app.get_webview_window(QUICK) {
+                let _ = w.hide();
+            }
+            open_page(app, "dictations");
+            Ok("opened".into())
+        }
+        "settings" => {
+            if let Some(w) = app.get_webview_window(QUICK) {
+                let _ = w.hide();
+            }
+            open_settings(app);
+            Ok("opened".into())
+        }
+        "main" => {
+            if let Some(w) = app.get_webview_window(QUICK) {
+                let _ = w.hide();
+            }
+            show_main(app);
+            Ok("opened".into())
+        }
+        other => Err(format!("unknown quick action {other:?}")),
+    }
+}
+
+// --- drag and drop ------------------------------------------------------------
+
+/// True for audio/video files we can import.
+pub fn is_media_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportStatus {
+    file: String,
+    state: &'static str,
+    meeting_id: Option<String>,
+    error: Option<String>,
+}
+
+fn import_dropped(app: &AppHandle, paths: Vec<PathBuf>) {
+    let (media, other): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_media_file(p));
+    for p in other {
+        let _ = app.emit_to(
+            MAIN,
+            IMPORT_EVENT,
+            ImportStatus {
+                file: file_name(&p),
+                state: "rejected",
+                meeting_id: None,
+                error: Some("Not an audio or video file".into()),
+            },
+        );
+    }
+    if media.is_empty() {
+        return;
+    }
+    open_page(app, "meetings");
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("drop-import".into()).spawn(move || {
+        for path in media {
+            let file = file_name(&path);
+            let _ = app.emit_to(
+                MAIN,
+                IMPORT_EVENT,
+                ImportStatus { file: file.clone(), state: "started", meeting_id: None, error: None },
+            );
+            match crate::meetings::transcribe_file(&app, &path, None) {
+                Ok(id) => {
+                    let _ = app.emit_to(
+                        MAIN,
+                        IMPORT_EVENT,
+                        ImportStatus { file, state: "done", meeting_id: Some(id.clone()), error: None },
+                    );
+                    open_page(&app, &format!("meetings/{id}"));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "importing dropped file failed");
+                    let _ = app.emit_to(
+                        MAIN,
+                        IMPORT_EVENT,
+                        ImportStatus { file, state: "failed", meeting_id: None, error: Some(e) },
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+module_commands!(
+    shell_settings,
+    set_shell_setting,
+    overlay_view,
+    overlay_action,
+    show_quick,
+    hide_quick,
+    quick_state,
+    quick_action,
+    open_settings_window,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_conversion_uses_scale_and_work_area() {
+        // Retina display: 2880x1800 physical at scale 2, menu bar 25 pt (50 px).
+        let m = monitor_from_physical("main".into(), (0, 0), (2880, 1800), (0, 50, 2880, 1750), 2.0, true);
+        assert_eq!(m.bounds, Rect::new(0.0, 0.0, 1440.0, 900.0));
+        assert_eq!(m.work_area, Rect::new(0.0, 25.0, 1440.0, 875.0));
+        assert!(m.is_primary);
+        assert_eq!(m.physical_origin, Some((0, 0)));
+        // Back to physical round-trips.
+        let p = m.to_physical(&Rect::new(100.0, 100.0, 300.0, 56.0));
+        assert_eq!((p.x, p.y, p.width, p.height), (200, 200, 600, 112));
+    }
+
+    #[test]
+    fn monitor_left_of_primary_has_negative_coordinates() {
+        let m = monitor_from_physical(
+            "left".into(),
+            (-1920, 0),
+            (1920, 1080),
+            (-1920, 0, 1920, 1040),
+            1.0,
+            false,
+        );
+        assert_eq!(m.bounds.x, -1920.0);
+        assert_eq!(m.work_area.height, 1040.0);
+        let empty_work = monitor_from_physical("x".into(), (0, 0), (100, 100), (0, 0, 0, 0), 0.0, false);
+        assert_eq!(empty_work.work_area, empty_work.bounds);
+        assert_eq!(empty_work.scale_factor, 1.0);
+    }
+
+    #[test]
+    fn physical_points_map_to_the_right_monitor() {
+        let monitors = vec![
+            monitor_from_physical("a".into(), (0, 0), (2880, 1800), (0, 0, 2880, 1800), 2.0, true),
+            monitor_from_physical("b".into(), (2880, 0), (1920, 1080), (2880, 0, 1920, 1080), 1.0, false),
+        ];
+        assert_eq!(physical_to_logical((200.0, 400.0), &monitors), Some(Point::new(100.0, 200.0)));
+        // Second monitor: logical x starts at its own origin (2880 / 1.0).
+        assert_eq!(physical_to_logical((2980.0, 10.0), &monitors), Some(Point::new(2980.0, 10.0)));
+        assert_eq!(physical_to_logical((-5.0, 0.0), &monitors), None);
+    }
+
+    #[test]
+    fn overlay_placement_stays_in_work_area() {
+        let monitors =
+            vec![monitor_from_physical("a".into(), (0, 0), (2880, 1800), (0, 50, 2880, 1750), 2.0, true)];
+        // Edge: bottom centre, inside the work area.
+        let p = place(&Anchor::default(), OVERLAY_SIZE, &monitors, &anchor_prefs("bottom_center"));
+        assert!(monitors[0].work_area.contains_rect(&p.rect), "{p:?}");
+        assert!((p.rect.center().x - 720.0).abs() < 1.0);
+        // Cursor near the bottom-right corner: clamped on screen.
+        let anchor = Anchor { cursor: Some(Point::new(1435.0, 895.0)), ..Default::default() };
+        let p = place(&anchor, OVERLAY_SIZE, &monitors, &anchor_prefs("cursor"));
+        assert!(monitors[0].work_area.contains_rect(&p.rect), "{p:?}");
+        assert_eq!(p.physical.unwrap().width, 600);
+        // Unknown setting falls back to caret (→ cursor → edge).
+        assert_eq!(anchor_prefs("weird").mode, AnchorMode::Caret);
+        assert_eq!(anchor_prefs("top_right").mode, AnchorMode::Edge(EdgePosition::TopRight));
+    }
+
+    #[test]
+    fn window_state_round_trips_through_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Mutex::new(Store::open(&tmp.path().join("voice.db")).unwrap());
+        let ws = SettingsWindowStore(&store);
+        assert_eq!(ws.load(MAIN).unwrap(), None);
+        let state = WindowState {
+            x: -1500.0,
+            y: 40.0,
+            w: 1000.0,
+            h: 700.0,
+            monitor: Some("left".into()),
+            maximized: false,
+            fullscreen: false,
+            scale: Some(1.0),
+        };
+        ws.save(MAIN, &state).unwrap();
+        assert_eq!(ws.load(MAIN).unwrap(), Some(state.clone()));
+        assert_eq!(ws.load(SETTINGS).unwrap(), None);
+        // Stored as a JSON object under `window.main`.
+        let raw: serde_json::Value = store.lock().unwrap().setting("window.main").unwrap().unwrap();
+        assert_eq!(raw["w"], 1000.0);
+
+        // The monitor on the left is gone: the window is re-centred on the primary one.
+        let monitors =
+            vec![monitor_from_physical("main".into(), (0, 0), (1920, 1080), (0, 0, 1920, 1040), 1.0, true)];
+        let restored = clamp(&state, &monitors, MAIN_LIMITS);
+        assert!(restored.recentered);
+        assert!(monitors[0].work_area.contains_rect(&restored.rect));
+    }
+
+    #[test]
+    fn overlay_events_follow_the_dictation() {
+        use DictationState as D;
+        let status = |state, level| DictationStatus { state, level, ..Default::default() };
+        let start =
+            || OverlayEvent::DictationStarted { target_app: None, secure_field: false, locked: false };
+        let ev = overlay_events(D::Idle, &status(D::Recording, Some(0.4)), start);
+        assert!(matches!(ev[0], OverlayEvent::DictationStarted { .. }));
+        assert_eq!(ev[1], OverlayEvent::Level { level: 0.4 });
+        // Further level updates do not restart the dictation.
+        let ev = overlay_events(D::Recording, &status(D::Recording, Some(0.2)), || unreachable!());
+        assert_eq!(ev, [OverlayEvent::Level { level: 0.2 }]);
+        assert_eq!(
+            overlay_events(D::Recording, &status(D::Transcribing, None), start),
+            [OverlayEvent::ProcessingStarted]
+        );
+        assert_eq!(
+            overlay_events(D::Transcribing, &status(D::Inserted, None), start),
+            [OverlayEvent::DictationFinished]
+        );
+        assert_eq!(
+            overlay_events(D::Recording, &status(D::Idle, None), start),
+            [OverlayEvent::DictationCancelled]
+        );
+        assert!(overlay_events(D::Inserted, &status(D::Idle, None), start).is_empty());
+        let failed = DictationStatus {
+            state: D::Failed,
+            message: Some("No microphone found".into()),
+            ..Default::default()
+        };
+        let ev = overlay_events(D::Recording, &failed, start);
+        assert!(matches!(ev[0], OverlayEvent::Error { kind: OverlayErrorKind::NoMicrophone, .. }));
+
+        // Driving the model: visible while recording, hidden when done.
+        let mut m = OverlayModel::default();
+        for e in overlay_events(D::Idle, &status(D::Recording, Some(0.5)), start) {
+            m.apply(e);
+        }
+        assert!(m.view().visible && m.view().clickable);
+        for e in overlay_events(D::Recording, &status(D::Transcribing, None), start) {
+            m.apply(e);
+        }
+        assert_eq!(m.view().state, OverlayState::Processing);
+        assert!(!m.view().clickable);
+        for e in overlay_events(D::Transcribing, &status(D::Inserted, None), start) {
+            m.apply(e);
+        }
+        assert!(!m.view().visible);
+    }
+
+    #[test]
+    fn error_messages_are_classified() {
+        assert_eq!(error_kind("Accessibility permission missing"), OverlayErrorKind::AccessibilityPermission);
+        assert_eq!(error_kind("microphone permission denied"), OverlayErrorKind::MicrophonePermission);
+        assert_eq!(error_kind("No input device"), OverlayErrorKind::NoMicrophone);
+        assert_eq!(error_kind("Speech model missing"), OverlayErrorKind::ModelMissing);
+        assert_eq!(error_kind("boom"), OverlayErrorKind::Other);
+    }
+
+    #[test]
+    fn shell_settings_are_validated() {
+        use serde_json::json;
+        assert_eq!(validate_shell_setting(THEME_KEY, &json!("dark")).unwrap(), json!("dark"));
+        assert!(validate_shell_setting(THEME_KEY, &json!("blue")).is_err());
+        assert!(validate_shell_setting(OVERLAY_ANCHOR_KEY, &json!("top_right")).is_ok());
+        assert!(validate_shell_setting(OVERLAY_ANCHOR_KEY, &json!(3)).is_err());
+        assert_eq!(validate_shell_setting(OVERLAY_ENABLED_KEY, &json!(false)).unwrap(), json!(false));
+        assert!(validate_shell_setting("llm.api_key", &json!("x")).is_err());
+        assert_eq!(normalize_theme("nonsense"), "system");
+    }
+
+    #[test]
+    fn media_files_are_recognised() {
+        assert!(is_media_file(std::path::Path::new("/tmp/call.MP4")));
+        assert!(is_media_file(std::path::Path::new("memo.m4a")));
+        assert!(!is_media_file(std::path::Path::new("notes.txt")));
+        assert!(!is_media_file(std::path::Path::new("noext")));
+    }
+}

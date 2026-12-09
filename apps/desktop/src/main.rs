@@ -130,9 +130,10 @@ fn invoke(invoke: tauri::ipc::Invoke) -> bool {
 }
 
 type Names = fn() -> &'static [&'static str];
+type Handler = fn(tauri::ipc::Invoke) -> bool;
 
 /// (command names, handler) per module.
-const HANDLERS: &[(Names, fn(tauri::ipc::Invoke) -> bool)] = &[
+const HANDLERS: &[(Names, Handler)] = &[
     (commands::COMMANDS, commands::handler),
     (dictation::COMMANDS, dictation::handler),
     (windows::COMMANDS, windows::handler),

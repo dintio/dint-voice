@@ -138,6 +138,7 @@ fn prefs(state: &AppState) -> Prefs {
         live: get(LIVE_KEY).as_bool().unwrap_or(true),
         sample_rate: dint_engine::SAMPLE_RATE,
         audio_device: None,
+        insert: true,
     };
     let binding = get(SHORTCUT_KEY).as_str().unwrap_or(dint_shortcuts::default_binding()).to_owned();
     let mode =
@@ -157,6 +158,7 @@ fn on_status(app: &AppHandle, status: Status) {
             if let Err(e) = app.state::<AppState>().store().insert_dictation(&dictation) {
                 tracing::error!(%e, "saving dictation failed");
             }
+            crate::ai::on_dictation_saved(app, &dictation);
             let _ = app.emit("dictations-changed", ());
             DictationStatus {
                 state: DictationState::Inserted,
@@ -180,6 +182,7 @@ impl Runtime {
             Arc::new(move |s| on_status(&handle, s)),
             Box::new(dint_insertion::focused_target),
         ));
+        crate::ai::install_session_hook(app, &dictator);
         Self {
             dictator,
             shortcut: Mutex::new(None),

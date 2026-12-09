@@ -1,2 +1,139 @@
-// TODO(scaffold)
-export {};
+// Typed wrappers for the meeting and screen-recording commands (apps/desktop/src/meetings.rs).
+import { invoke } from "@tauri-apps/api/core";
+
+export const MEETING_STATUS_EVENT = "meeting-status";
+export const MEETING_FINISHED_EVENT = "meeting-finished";
+export const SCREEN_STATUS_EVENT = "screen-status";
+export const SCREEN_FINISHED_EVENT = "screen-finished";
+export const MIC_DEVICE_KEY = "recording.mic_device";
+
+export type ExportFormat = "md" | "txt" | "srt" | "vtt" | "json";
+export const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
+  { id: "md", label: "Markdown" },
+  { id: "txt", label: "Text" },
+  { id: "srt", label: "Subtitles (SRT)" },
+  { id: "vtt", label: "Subtitles (WebVTT)" },
+  { id: "json", label: "JSON" },
+];
+
+export interface MeetingStatus {
+  /** idle | arming | recording | paused | finalizing | processing | done | failed */
+  state: string;
+  meetingId?: string | null;
+  elapsedMs?: number;
+  level?: number;
+  paused?: boolean;
+  warnings?: string[];
+  micOnly?: boolean;
+  /** [done, total] chunks while transcribing. */
+  progress?: [number, number];
+}
+
+export interface Segment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  track: string;
+  speaker: string | null;
+  text: string;
+}
+
+export interface MeetingAudio {
+  id: string;
+  track: string;
+  mediaPath: string;
+  durationMs: number;
+  exists: boolean;
+}
+
+export interface MeetingDetail {
+  id: string;
+  title: string;
+  startedAt: string;
+  endedAt: string | null;
+  status: "recording" | "processing" | "ready" | "interrupted" | "failed";
+  source: "desktop" | "phone" | "import";
+  notes: string;
+  segments: Segment[];
+  audio: MeetingAudio[];
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface RecordingInfo {
+  micDevices: Device[];
+  systemAudio: boolean;
+  ffmpeg: string | null;
+  screenSupported: boolean;
+  videoDir: string;
+}
+
+export interface ScreenTarget {
+  id: string;
+  kind: "display" | "window" | "webcam";
+  name: string;
+  app: string | null;
+  width: number;
+  height: number;
+}
+
+export interface ScreenStatus {
+  state: string;
+  recordingId?: string | null;
+  elapsedMs: number;
+  level: number;
+  paused: boolean;
+  droppedFrames: number;
+  error?: string | null;
+}
+
+export interface ScreenRecording {
+  id: string;
+  startedAt: string;
+  durationMs: number;
+  state: string;
+  recovered: boolean;
+  mediaPath: string | null;
+  width: number;
+  height: number;
+  bytes: number;
+  meetingId: string | null;
+}
+
+export interface Region {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const meetingsApi = {
+  start: () => invoke<string>("meeting_start"),
+  stop: () => invoke<void>("meeting_stop"),
+  pause: (paused: boolean) => invoke<void>("meeting_pause", { paused }),
+  status: () => invoke<MeetingStatus>("meeting_status"),
+  get: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
+  update: (id: string, title: string, notes?: string) => invoke<void>("update_meeting", { id, title, notes }),
+  remove: (id: string) => invoke<void>("delete_meeting", { id }),
+  /** Opens a file dialog when `path` is omitted. Returns the new meeting id. */
+  importAudio: (path?: string) => invoke<string | null>("import_audio", { path: path ?? null }),
+  recover: (id: string) => invoke<void>("recover_meeting", { id }),
+  /** Native save dialog; returns the saved path. */
+  exportMeeting: (id: string, format: ExportFormat) => invoke<string | null>("export_meeting", { id, format }),
+  info: () => invoke<RecordingInfo>("recording_info"),
+  screenTargets: () => invoke<ScreenTarget[]>("screen_targets"),
+  screenStart: (targetId: string, region?: Region | null) => invoke<string>("screen_start", { targetId, region: region ?? null }),
+  screenStop: () => invoke<void>("screen_stop"),
+  screenPause: (paused: boolean) => invoke<void>("screen_pause", { paused }),
+  screenStatus: () => invoke<ScreenStatus>("screen_status"),
+  listRecordings: () => invoke<ScreenRecording[]>("list_recordings"),
+  transcribeRecording: (id: string) => invoke<string>("transcribe_recording", { id }),
+  deleteRecording: (id: string) => invoke<void>("delete_recording_files", { id }),
+  openScreenPermission: () => invoke<void>("open_screen_permission"),
+};
+
+export const ACTIVE_STATES = ["arming", "recording", "paused", "finalizing"];

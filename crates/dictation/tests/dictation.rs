@@ -508,6 +508,23 @@ fn insert_text_command_inserts_command_text() {
 }
 
 #[test]
+fn session_hook_adjusts_config_per_target() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("hallo wereld"), FakeMic::default(), vec![ins.clone()], false);
+    h.dictator.set_session_hook(Some(Arc::new(|c: &mut DictationConfig, t: Option<&TargetApp>| {
+        assert_eq!(t.map(|t| t.id.as_str()), Some("com.example.notes"));
+        c.languages = vec!["en".into()];
+        c.insert = false;
+    })));
+    h.record(80);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(ins.text(), "", "insert = false keeps the text in history only");
+    assert_eq!(dictation.language.as_deref(), Some("en"));
+    assert_eq!(dictation.insert_method, Some(InsertMethod::None));
+    assert_eq!(h.dictator.config().languages, ["nl"], "base config untouched");
+}
+
+#[test]
 fn start_errors() {
     let mic = FakeMic { fail: true, ..Default::default() };
     let h = harness(engine("x"), mic, vec![], false);

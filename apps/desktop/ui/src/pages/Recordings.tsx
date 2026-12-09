@@ -1,4 +1,226 @@
-// TODO(scaffold): page owned by one integration.
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { errorText, shortTime } from "../api";
+import {
+  SCREEN_FINISHED_EVENT,
+  SCREEN_STATUS_EVENT,
+  meetingsApi,
+  type ScreenRecording,
+  type ScreenStatus,
+  type ScreenTarget,
+} from "../api/meetings";
+import { formatBytes, timecode } from "../api/media";
+import { LevelMeter } from "../components/LevelMeter";
+import { Player } from "../components/Player";
+
+const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
+
 export function RecordingsPage() {
-  return <section className="page"><header className="page-header"><h1>Recordings</h1></header></section>;
+  const [targets, setTargets] = useState<ScreenTarget[]>([]);
+  const [target, setTarget] = useState("");
+  const [recordings, setRecordings] = useState<ScreenRecording[] | null>(null);
+  const [status, setStatus] = useState<ScreenStatus>({ state: "idle", elapsedMs: 0, level: 0, paused: false, droppedFrames: 0 });
+  const [error, setError] = useState<string | null>(null);
+  const [permission, setPermission] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [info, setInfo] = useState<string | null>(null);
+
+  const reload = useCallback(() => {
+    meetingsApi
+      .listRecordings()
+      .then(setRecordings)
+      .catch((e) => setError(errorText(e)));
+  }, []);
+
+  const loadTargets = useCallback(() => {
+    meetingsApi
+      .screenTargets()
+      .then((t) => {
+        setTargets(t);
+        setPermission(false);
+        setTarget((cur) => (cur && t.some((x) => x.id === cur) ? cur : (t[0]?.id ?? "")));
+      })
+      .catch((e) => {
+        const msg = errorText(e);
+        if (msg.includes("E_PERMISSION")) setPermission(true);
+        else setError(msg);
+      });
+  }, []);
+
+  useEffect(() => {
+    reload();
+    loadTargets();
+    meetingsApi.screenStatus().then(setStatus).catch(() => {});
+    const un1 = listen<ScreenStatus>(SCREEN_STATUS_EVENT, (e) => setStatus(e.payload));
+    const un2 = listen(SCREEN_FINISHED_EVENT, reload);
+    return () => {
+      un1.then((f) => f());
+      un2.then((f) => f());
+    };
+  }, [reload, loadTargets]);
+
+  const run = async (f: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await f();
+      setError(null);
+    } catch (e) {
+      const msg = errorText(e);
+      if (msg.includes("E_PERMISSION")) setPermission(true);
+      else setError(msg);
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  };
+
+  const live = LIVE.includes(status.state);
+  const displays = targets.filter((t) => t.kind === "display");
+  const windows = targets.filter((t) => t.kind === "window");
+
+  return (
+    <section className="page">
+      <header className="page-header">
+        <h1>Recordings</h1>
+      </header>
+      {permission && (
+        <div className="banner">
+          <span>Dint Voice needs permission to record the screen.</span>
+          <div className="spacer" />
+          <button className="btn small" onClick={() => meetingsApi.openScreenPermission().catch((e) => setError(errorText(e)))}>
+            Open System Settings
+          </button>
+          <button className="btn small ghost" onClick={loadTargets}>
+            Check again
+          </button>
+        </div>
+      )}
+      {error && <div className="error">{error}</div>}
+      {info && <div className="muted small">{info}</div>}
+      <div className="card screen-controls">
+        {live ? (
+          <div className="meeting-live-row">
+            <span className={`rec-dot${status.paused ? " paused" : ""}`} />
+            <strong className="meeting-timer">{timecode(status.elapsedMs)}</strong>
+            <span className="muted">{status.state === "processing" ? "Saving…" : status.paused ? "Paused" : "Recording screen"}</span>
+            <LevelMeter level={status.paused ? 0 : status.level} />
+            {status.droppedFrames > 0 && <span className="small warn-text">{status.droppedFrames} frames dropped</span>}
+            {status.state !== "processing" && (
+              <>
+                <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.screenPause(!status.paused))}>
+                  {status.paused ? "Resume" : "Pause"}
+                </button>
+                <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.screenStop)}>
+                  Stop
+                </button>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="setting-row">
+            <select value={target} onChange={(e) => setTarget(e.target.value)} disabled={targets.length === 0}>
+              {displays.length > 0 && (
+                <optgroup label="Screens">
+                  {displays.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.width}×{t.height})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {windows.length > 0 && (
+                <optgroup label="Windows">
+                  {windows.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.app ? `${t.app} – ` : ""}
+                      {t.name || "Untitled"}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <div className="btn-row">
+              <button className="btn ghost" onClick={loadTargets}>
+                Refresh
+              </button>
+              <button className="btn primary" disabled={busy || !target} onClick={() => run(() => meetingsApi.screenStart(target))}>
+                Record screen
+              </button>
+            </div>
+          </div>
+        )}
+        {status.error && <div className="error-text small">{status.error}</div>}
+        <div className="muted small">The screen is recorded with your microphone. System audio is not captured yet.</div>
+      </div>
+      <div className="list">
+        {recordings === null ? null : recordings.length === 0 ? (
+          <div className="empty">
+            <h2>No screen recordings yet</h2>
+            <p className="muted">Choose a screen or window above and press Record.</p>
+          </div>
+        ) : (
+          recordings.map((r) => (
+            <div className="row recording-row" key={r.id}>
+              <div className="row-main">
+                <div className="row-text">
+                  Screen recording · {shortTime(r.startedAt)}
+                  {r.recovered && <span className="tag">recovered</span>}
+                </div>
+                <div className="row-meta">
+                  {timecode(r.durationMs)}
+                  {r.width > 0 && ` · ${r.width}×${r.height}`} · {formatBytes(r.bytes)} · <span className={`status-${r.state}`}>{r.state}</span>
+                  {r.meetingId && " · transcribed"}
+                </div>
+                {open === r.id && r.mediaPath && (
+                  <div className="recording-player">
+                    <Player path={r.mediaPath} video />
+                  </div>
+                )}
+              </div>
+              <div className="btn-row">
+                {r.mediaPath && (
+                  <button className="btn small" onClick={() => setOpen(open === r.id ? null : r.id)}>
+                    {open === r.id ? "Hide" : "Play"}
+                  </button>
+                )}
+                {r.mediaPath &&
+                  (r.meetingId ? (
+                    <>
+                      <button className="btn small" onClick={() => run(async () => {
+                        const p = await meetingsApi.exportMeeting(r.meetingId!, "srt");
+                        if (p) setInfo(`Subtitles saved to ${p}`);
+                      })}>
+                        Subtitles (SRT)
+                      </button>
+                      <button className="btn small" onClick={() => run(async () => {
+                        const p = await meetingsApi.exportMeeting(r.meetingId!, "vtt");
+                        if (p) setInfo(`Subtitles saved to ${p}`);
+                      })}>
+                        WebVTT
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn small" disabled={busy} onClick={() => run(async () => {
+                      await meetingsApi.transcribeRecording(r.id);
+                      setInfo("Transcription started. It appears under Meetings when ready.");
+                    })}>
+                      Transcribe
+                    </button>
+                  ))}
+                {r.mediaPath && (
+                  <button
+                    className="btn small danger"
+                    onClick={() => window.confirm("Delete the video files of this recording?") && run(() => meetingsApi.deleteRecording(r.id))}
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </section>
+  );
 }

@@ -38,6 +38,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_snippet(&self, id: Id<Snippet>) -> Result<()> {
+        self.conn.execute("DELETE FROM snippets WHERE id = ?1", [key(id)])?;
+        Ok(())
+    }
+
     pub fn upsert_snippet(&self, s: &Snippet) -> Result<()> {
         self.conn.execute(
             "INSERT INTO snippets (id, trigger, expansion, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -142,6 +147,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.snippets().unwrap()[0].expansion, "Damrak 1, Amsterdam");
+        let id = s.snippets().unwrap()[0].id;
+        s.delete_snippet(id).unwrap();
+        assert!(s.snippets().unwrap().is_empty());
 
         assert_eq!(s.app_insert_method("com.apple.TextEdit").unwrap(), None);
         assert!(!s.app_screen_fix("com.apple.TextEdit").unwrap());

@@ -11,6 +11,7 @@ import { RecordingsPage } from "./pages/Recordings";
 import { VocabularyPage } from "./pages/Vocabulary";
 import { ModesPage } from "./pages/Modes";
 import { SettingsPage } from "./pages/Settings";
+import { followTheme } from "./api/shell";
 
 export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "plugins" | "settings";
 
@@ -30,9 +31,11 @@ const PAGES: { id: Page; label: string; icon: string }[] = [
 
 export function App({ initialPage = "dictations", standalone = false }: { initialPage?: Page; standalone?: boolean }) {
   const [page, setPage] = useState<Page>(initialPage);
-  void standalone;
   const [info, setInfo] = useState<AppInfo | null>(null);
   const updater = useUpdater(info);
+
+  // Theme (system/light/dark) as data-theme on <html>, in every window.
+  useEffect(() => followTheme(), []);
 
   // The backend can ask the main window to show a page (tray, deep links).
   useEffect(() => {
@@ -51,6 +54,18 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
   useEffect(() => {
     api.appInfo().then(setInfo).catch((e) => console.error("app_info failed", e));
   }, []);
+
+  // Standalone settings window: only the settings page, no sidebar.
+  if (standalone) {
+    return (
+      <div className="app standalone">
+        <main className="content">
+          <UpdateBanner updater={updater} onOpenSettings={() => {}} />
+          <SettingsPage info={info} updater={updater} />
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="app">

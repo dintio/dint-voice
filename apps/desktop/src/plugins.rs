@@ -31,6 +31,8 @@ pub struct Plugins {
     /// Shared with the vocabulary plugin; refresh it after dictionary edits.
     pub vocabulary: Arc<RwLock<VocabularyData>>,
     pub skipped: Vec<Skipped>,
+    /// Shared with the AI cleanup processor.
+    pub ai: Arc<crate::ai::config::AiShared>,
 }
 
 pub fn builtins(
@@ -55,7 +57,10 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
         snippets: store.snippets().unwrap_or_default(),
     }));
 
-    for p in builtins(dirs, &vocabulary) {
+    let ai = Arc::new(crate::ai::config::AiShared::new(vocabulary.clone()));
+    let mut all = builtins(dirs, &vocabulary);
+    all.push(Arc::new(crate::ai::processor::LlmCleanup::new(ai.clone())));
+    for p in all {
         if let Err(e) = registry.load(p) {
             tracing::error!(%e, "built-in plugin failed to load");
         }
@@ -85,7 +90,7 @@ pub fn load(dirs: &DataDirs, store: &Store) -> Plugins {
         }
     }
 
-    Plugins { registry, vocabulary, skipped }
+    Plugins { registry, vocabulary, skipped, ai }
 }
 
 /// Start and register one third-party plugin from `path`.

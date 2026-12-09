@@ -26,6 +26,20 @@ module_commands!(
     set_plugin_enabled,
     get_settings,
     set_setting,
+    history_page,
+    dictation_versions,
+    update_dictation_text,
+    copy_dictation,
+    paste_dictation,
+    improve_dictation,
+    export_dictations,
+    list_vocabulary,
+    save_dictionary_entry,
+    delete_dictionary_entry,
+    delete_snippet,
+    save_snippet,
+    import_vocabulary_csv,
+    export_vocabulary_csv,
 );
 
 /// Settings key: check for updates automatically on startup.
@@ -54,7 +68,7 @@ impl<E: std::fmt::Display> From<E> for CmdError {
 
 pub type CmdResult<T> = Result<T, CmdError>;
 
-fn iso(t: OffsetDateTime) -> String {
+pub fn iso(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_default()
 }
 
@@ -433,6 +447,582 @@ pub fn set_setting_impl(state: &AppState, key: &str, value: &Value) -> CmdResult
     Ok(())
 }
 
+// ---------- history ----------
+
+/// Filter from the UI. Dates are ISO 8601 (`2026-12-09` or full RFC 3339).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryFilterDto {
+    pub search: Option<String>,
+    pub voice_mode: Option<String>,
+    pub app: Option<String>,
+    pub language: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+fn parse_date(s: &str, end_of_day: bool) -> CmdResult<OffsetDateTime> {
+    if let Ok(t) = OffsetDateTime::parse(s, &Rfc3339) {
+        return Ok(t);
+    }
+    let fmt = time::macros::format_description!("[year]-[month]-[day]");
+    let d = time::Date::parse(s, &fmt).map_err(|_| CmdError(format!("invalid date: {s}")))?;
+    let d = if end_of_day { d.next_day().unwrap_or(d) } else { d };
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    Ok(d.midnight().assume_offset(offset))
+}
+
+impl HistoryFilterDto {
+    pub fn to_filter(&self) -> CmdResult<dint_store::HistoryFilter> {
+        let opt = |s: &Option<String>| s.as_ref().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        Ok(dint_store::HistoryFilter {
+            search: opt(&self.search),
+            voice_mode: opt(&self.voice_mode),
+            app: opt(&self.app),
+            language: opt(&self.language),
+            from: opt(&self.from).map(|s| parse_date(&s, false)).transpose()?,
+            to: opt(&self.to).map(|s| parse_date(&s, true)).transpose()?,
+            limit: self.limit.unwrap_or(50).clamp(1, 500),
+            offset: self.offset.unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItemDto {
+    #[serde(flatten)]
+    pub dictation: DictationDto,
+    pub voice_mode: Option<String>,
+    pub engine: Option<String>,
+    /// Search snippet with `[`/`]` around matches (only when searching).
+    pub snippet: Option<String>,
+    pub versions: u32,
+}
+
+impl From<dint_store::HistoryItem> for HistoryItemDto {
+    fn from(i: dint_store::HistoryItem) -> Self {
+        Self {
+            dictation: i.dictation.into(),
+            voice_mode: i.voice_mode,
+            engine: i.engine,
+            snippet: i.snippet,
+            versions: i.versions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPageDto {
+    pub items: Vec<HistoryItemDto>,
+    pub total: u64,
+    pub next_offset: Option<u32>,
+    /// Apps seen in the history (filter dropdown).
+    pub apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextVersionDto {
+    pub seq: i64,
+    pub text: String,
+    pub source: &'static str,
+    pub created_at: String,
+}
+
+impl From<dint_store::TextVersion> for TextVersionDto {
+    fn from(v: dint_store::TextVersion) -> Self {
+        Self { seq: v.seq, text: v.text, source: v.source.as_str(), created_at: iso(v.created_at) }
+    }
+}
+
+/// Filtered, paged history.
+#[tauri::command]
+pub async fn history_page(state: State<'_, AppState>, filter: HistoryFilterDto) -> CmdResult<HistoryPageDto> {
+    let f = filter.to_filter()?;
+    let store = state.store();
+    let page = store.history_page(&f)?;
+    let mut apps: Vec<String> =
+        store.recent_dictations(1000)?.into_iter().filter_map(|d| d.target_app).collect();
+    apps.sort();
+    apps.dedup();
+    Ok(HistoryPageDto {
+        items: page.items.into_iter().map(Into::into).collect(),
+        total: page.total,
+        next_offset: page.next_offset,
+        apps,
+    })
+}
+
+#[tauri::command]
+pub async fn dictation_versions(state: State<'_, AppState>, id: String) -> CmdResult<Vec<TextVersionDto>> {
+    Ok(state.store().text_versions(parse_id(&id)?)?.into_iter().map(Into::into).collect())
+}
+
+fn dictation_or_err(state: &AppState, id: &str) -> CmdResult<Dictation> {
+    state.store().dictation(parse_id(id)?)?.ok_or_else(|| CmdError("Dictation not found".into()))
+}
+
+/// Edit the text; the previous text stays as a version.
+#[tauri::command]
+pub async fn update_dictation_text(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> CmdResult<DictationDto> {
+    if text.trim().is_empty() {
+        return Err(CmdError("The text is empty".into()));
+    }
+    state.store().update_dictation_text(parse_id(&id)?, &text)?;
+    Ok(dictation_or_err(&state, &id)?.into())
+}
+
+/// Deliberate copy (stays on the clipboard).
+#[tauri::command]
+pub async fn copy_dictation(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let d = dictation_or_err(&state, &id)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let cb = dint_clipboard::ClipboardService::system().map_err(|e| e.to_string())?;
+        cb.copy_text(&d.final_text).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(CmdError::from)?
+    .map_err(CmdError::from)
+}
+
+/// Insert a dictation into the app that was active before Dint Voice: hide
+/// our window, then use the insertion plugins (the paste fallback snapshots
+/// and restores the clipboard).
+#[tauri::command]
+pub async fn paste_dictation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<&'static str> {
+    let d = dictation_or_err(&state, &id)?;
+    #[cfg(target_os = "macos")]
+    let _ = app.hide();
+    #[cfg(not(target_os = "macos"))]
+    if let Some(w) = tauri::Manager::get_webview_window(&app, crate::windows::MAIN) {
+        let _ = w.minimize();
+    }
+    let registry = state.registry.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || -> Result<&'static str, String> {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let target = dint_insertion::focused_target().unwrap_or_default();
+        insert_text(&registry, &target, &d.final_text)
+    })
+    .await
+    .map_err(CmdError::from)?;
+    if r.is_err() {
+        crate::windows::show_main(&app);
+    }
+    r.map_err(CmdError::from)
+}
+
+/// Try the inserters for `target` in priority order.
+pub fn insert_text(
+    registry: &std::sync::RwLock<dint_plugin::Registry>,
+    target: &dint_plugin::TargetApp,
+    text: &str,
+) -> Result<&'static str, String> {
+    if target.id.contains("io.dint.voice") {
+        return Err("Switch to the app you want to paste into first".into());
+    }
+    let inserters = registry.read().unwrap_or_else(|e| e.into_inner()).inserters_for(target);
+    let mut last = "No way to insert text is available".to_owned();
+    for (id, ins) in inserters {
+        if !ins.available(target) {
+            continue;
+        }
+        match ins.insert(target, text) {
+            Ok(()) => return Ok(ins.method().as_str()),
+            Err(e) => {
+                tracing::debug!(inserter = %id, %e, "insert failed, trying next");
+                last = e.to_string();
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Rewrite with AI (the dictation's voice mode prompt if it has one, else
+/// the generic cleanup) and store it as a new `llm` version.
+#[tauri::command]
+pub async fn improve_dictation(state: State<'_, AppState>, id: String) -> CmdResult<DictationDto> {
+    let d = dictation_or_err(&state, &id)?;
+    let mode = {
+        let store = state.store();
+        let item_mode = store
+            .history_page(&dint_store::HistoryFilter { limit: 500, ..Default::default() })?
+            .items
+            .into_iter()
+            .find(|i| i.dictation.id == d.id)
+            .and_then(|i| i.voice_mode);
+        item_mode.and_then(|m| dint_modes::mode_or_default(&store, &m).ok()).filter(|m| m.llm.is_some())
+    };
+    let shared = state.ai.clone();
+    let text = d.final_text.clone();
+    let improved = tauri::async_runtime::spawn_blocking(move || {
+        crate::ai::improve_text(&shared, "cleanup", &text, mode.as_ref())
+    })
+    .await
+    .map_err(CmdError::from)?
+    .map_err(CmdError::from)?;
+    state.store().update_dictation_text_from(d.id, &improved, dint_store::TextSource::Llm)?;
+    Ok(dictation_or_err(&state, &id)?.into())
+}
+
+/// Render dictations as plain text or Markdown.
+pub fn render_export(items: &[dint_store::HistoryItem], markdown: bool) -> String {
+    let mut out = String::new();
+    if markdown {
+        out.push_str("# Dictations\n\n");
+    }
+    for i in items {
+        let d = &i.dictation;
+        let when = d.created_at.format(&Rfc3339).unwrap_or_default();
+        let app = d.target_app.as_deref().unwrap_or("-");
+        if markdown {
+            out.push_str(&format!("## {when}\n\n*{app}*",));
+            if let Some(m) = &i.voice_mode {
+                out.push_str(&format!(" · *{m}*"));
+            }
+            out.push_str(&format!("\n\n{}\n\n", d.final_text.trim()));
+        } else {
+            out.push_str(&format!("[{when}] {app}\n{}\n\n", d.final_text.trim()));
+        }
+    }
+    out
+}
+
+/// Export the dictations matching `filter` (all pages) to a file the user picks.
+/// Returns the written path, or `None` when cancelled.
+#[tauri::command]
+pub async fn export_dictations(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    filter: HistoryFilterDto,
+    format: String,
+) -> CmdResult<Option<String>> {
+    let markdown = match format.as_str() {
+        "md" => true,
+        "txt" => false,
+        _ => return Err(CmdError(format!("unknown format {format:?}"))),
+    };
+    let mut f = filter.to_filter()?;
+    f.limit = 500;
+    f.offset = 0;
+    let mut items = Vec::new();
+    {
+        let store = state.store();
+        loop {
+            let page = store.history_page(&f)?;
+            items.extend(page.items);
+            match page.next_offset {
+                Some(o) if items.len() < 100_000 => f.offset = o,
+                _ => break,
+            }
+        }
+    }
+    let text = render_export(&items, markdown);
+    use tauri_plugin_dialog::DialogExt;
+    let ext = if markdown { "md" } else { "txt" };
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(if markdown { "Markdown" } else { "Text" }, &[ext])
+        .set_file_name(format!("dictations.{ext}"))
+        .blocking_save_file();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    std::fs::write(&path, text)?;
+    Ok(Some(path.display().to_string()))
+}
+
+// ---------- vocabulary ----------
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictionaryEntryDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub term: String,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default)]
+    pub learned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub trigger: String,
+    pub expansion: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VocabularyDto {
+    pub dictionary: Vec<DictionaryEntryDto>,
+    pub snippets: Vec<SnippetDto>,
+}
+
+fn vocabulary_dto(state: &AppState) -> CmdResult<VocabularyDto> {
+    let store = state.store();
+    Ok(VocabularyDto {
+        dictionary: store
+            .dictionary()?
+            .into_iter()
+            .map(|e| DictionaryEntryDto {
+                id: Some(e.id.to_string()),
+                term: e.term,
+                variants: e.variants,
+                learned: e.learned,
+            })
+            .collect(),
+        snippets: store
+            .snippets()?
+            .into_iter()
+            .map(|s| SnippetDto { id: Some(s.id.to_string()), trigger: s.trigger, expansion: s.expansion })
+            .collect(),
+    })
+}
+
+fn vocab_changed(state: &AppState) -> CmdResult<VocabularyDto> {
+    state.refresh_vocabulary()?;
+    vocabulary_dto(state)
+}
+
+#[tauri::command]
+pub async fn list_vocabulary(state: State<'_, AppState>) -> CmdResult<VocabularyDto> {
+    vocabulary_dto(&state)
+}
+
+fn clean_list(v: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in v.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(x)) {
+            out.push(x.to_owned());
+        }
+    }
+    out
+}
+
+pub fn save_entry(store: &dint_store::Store, e: &DictionaryEntryDto) -> CmdResult<()> {
+    let term = e.term.trim();
+    if term.is_empty() {
+        return Err(CmdError("The term is empty".into()));
+    }
+    let id = match &e.id {
+        Some(id) => {
+            let id: Id<dint_core::DictionaryEntry> = parse_id(id)?;
+            // A renamed term would hit the unique term index with the old id still present.
+            if store.dictionary()?.iter().any(|x| x.id == id && x.term != term) {
+                store.delete_dictionary_entry(id)?;
+            }
+            id
+        }
+        None => store
+            .dictionary()?
+            .into_iter()
+            .find(|x| x.term.eq_ignore_ascii_case(term))
+            .map(|x| x.id)
+            .unwrap_or_else(Id::new),
+    };
+    let variants: Vec<String> =
+        clean_list(&e.variants).into_iter().filter(|v| !v.eq_ignore_ascii_case(term)).collect();
+    store.upsert_dictionary_entry(&dint_core::DictionaryEntry {
+        id,
+        term: term.to_owned(),
+        variants,
+        learned: e.learned,
+        updated_at: dint_core::now(),
+    })?;
+    Ok(())
+}
+
+pub fn save_snippet_row(store: &dint_store::Store, s: &SnippetDto) -> CmdResult<()> {
+    let trigger = s.trigger.trim();
+    if trigger.is_empty() || s.expansion.trim().is_empty() {
+        return Err(CmdError("Trigger and text are required".into()));
+    }
+    let id = match &s.id {
+        Some(id) => parse_id(id)?,
+        None => store
+            .snippets()?
+            .into_iter()
+            .find(|x| x.trigger.eq_ignore_ascii_case(trigger))
+            .map(|x| x.id)
+            .unwrap_or_else(Id::new),
+    };
+    store.upsert_snippet(&dint_core::Snippet {
+        id,
+        trigger: trigger.to_owned(),
+        expansion: s.expansion.clone(),
+        updated_at: dint_core::now(),
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_dictionary_entry(
+    state: State<'_, AppState>,
+    entry: DictionaryEntryDto,
+) -> CmdResult<VocabularyDto> {
+    save_entry(&state.store(), &entry)?;
+    vocab_changed(&state)
+}
+
+#[tauri::command]
+pub async fn delete_dictionary_entry(state: State<'_, AppState>, id: String) -> CmdResult<VocabularyDto> {
+    state.store().delete_dictionary_entry(parse_id(&id)?)?;
+    vocab_changed(&state)
+}
+
+#[tauri::command]
+pub async fn delete_snippet(state: State<'_, AppState>, id: String) -> CmdResult<VocabularyDto> {
+    state.store().delete_snippet(parse_id(&id)?)?;
+    vocab_changed(&state)
+}
+
+#[tauri::command]
+pub async fn save_snippet(state: State<'_, AppState>, snippet: SnippetDto) -> CmdResult<VocabularyDto> {
+    save_snippet_row(&state.store(), &snippet)?;
+    vocab_changed(&state)
+}
+
+/// Parse one CSV line (RFC 4180 quoting, no embedded newlines).
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            ('"', true) => quoted = false,
+            ('"', false) if cur.is_empty() => quoted = true,
+            (',', false) => out.push(std::mem::take(&mut cur)),
+            (c, _) => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn csv_quote(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) || s.starts_with(['=', '+', '-', '@']) {
+        format!("\"{}\"", s.replace('"', "\"\"").replace(['\n', '\r'], " "))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// CSV: `type,term,value` with `term,<term>,<variant|variant>` and `snippet,<trigger>,<text>`.
+/// A file with just one column is read as a list of terms.
+pub fn vocabulary_to_csv(v: &VocabularyDto) -> String {
+    let mut out = String::from("type,term,value\n");
+    for e in &v.dictionary {
+        out.push_str(&format!("term,{},{}\n", csv_quote(&e.term), csv_quote(&e.variants.join("|"))));
+    }
+    for s in &v.snippets {
+        out.push_str(&format!("snippet,{},{}\n", csv_quote(&s.trigger), csv_quote(&s.expansion)));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvImport {
+    pub terms: usize,
+    pub snippets: usize,
+    pub skipped: usize,
+}
+
+pub fn import_csv(store: &dint_store::Store, text: &str) -> CsvImport {
+    let mut r = CsvImport::default();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim_start_matches('\u{feff}');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f = csv_fields(line);
+        let get = |i: usize| f.get(i).map(|s| s.trim().to_owned()).unwrap_or_default();
+        if n == 0 && get(0).eq_ignore_ascii_case("type") {
+            continue;
+        }
+        let ok = match (get(0).to_ascii_lowercase().as_str(), f.len()) {
+            ("snippet", _) => {
+                save_snippet_row(store, &SnippetDto { id: None, trigger: get(1), expansion: get(2) })
+                    .map(|_| r.snippets += 1)
+            }
+            ("term", _) => {
+                let variants = get(2).split('|').map(str::to_owned).collect::<Vec<_>>();
+                save_entry(store, &DictionaryEntryDto { id: None, term: get(1), variants, learned: false })
+                    .map(|_| r.terms += 1)
+            }
+            (_, 1) => save_entry(
+                store,
+                &DictionaryEntryDto { id: None, term: get(0), variants: vec![], learned: false },
+            )
+            .map(|_| r.terms += 1),
+            _ => Err(CmdError("unknown row".into())),
+        };
+        if ok.is_err() {
+            r.skipped += 1;
+        }
+    }
+    r
+}
+
+/// Import CSV `text`, or pick a file when `text` is `None`. `None` = cancelled.
+#[tauri::command]
+pub async fn import_vocabulary_csv(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    text: Option<String>,
+) -> CmdResult<Option<CsvImport>> {
+    let text = match text {
+        Some(t) => t,
+        None => {
+            use tauri_plugin_dialog::DialogExt;
+            let picked = app.dialog().file().add_filter("CSV", &["csv", "txt"]).blocking_pick_file();
+            let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+            std::fs::read_to_string(path)?
+        }
+    };
+    let r = import_csv(&state.store(), &text);
+    state.refresh_vocabulary()?;
+    Ok(Some(r))
+}
+
+/// Export as CSV to a file the user picks. Returns the path (None = cancelled).
+#[tauri::command]
+pub async fn export_vocabulary_csv(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<Option<String>> {
+    let csv = vocabulary_to_csv(&vocabulary_dto(&state)?);
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("CSV", &["csv"])
+        .set_file_name("dint-vocabulary.csv")
+        .blocking_save_file();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    std::fs::write(&path, csv)?;
+    Ok(Some(path.display().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +1145,125 @@ mod tests {
         assert_eq!(v["kind"], "segment");
         assert_eq!(v["meetingId"], "m");
         assert_eq!(v["startMs"], 1);
+    }
+
+    fn dictation(text: &str, app: &str) -> Dictation {
+        Dictation {
+            id: Id::new(),
+            created_at: dint_core::now(),
+            raw_text: text.into(),
+            final_text: text.into(),
+            language: Some("nl".into()),
+            target_app: Some(app.into()),
+            insert_method: Some(dint_core::InsertMethod::Accessibility),
+            duration_ms: 1200,
+            model: Some("m".into()),
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn history_dto_mapping_and_filter() {
+        let (_tmp, s) = state();
+        let d = dictation("hallo wereld", "com.apple.mail");
+        {
+            let store = s.store();
+            store.insert_dictation(&d).unwrap();
+            store.insert_dictation(&dictation("andere tekst", "com.apple.Notes")).unwrap();
+            store.set_dictation_meta(d.id, Some("email"), Some("io.dint.transcribe-cpp/local")).unwrap();
+            store.update_dictation_text(d.id, "Hallo wereld.").unwrap();
+        }
+        let f = HistoryFilterDto {
+            voice_mode: Some("email".into()),
+            from: Some("2000-01-01".into()),
+            ..Default::default()
+        };
+        let page = s.store().history_page(&f.to_filter().unwrap()).unwrap();
+        assert_eq!(page.total, 1);
+        let item = HistoryItemDto::from(page.items[0].clone());
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["finalText"], "Hallo wereld.");
+        assert_eq!(v["rawText"], "hallo wereld");
+        assert_eq!(v["voiceMode"], "email");
+        assert_eq!(v["versions"], 2);
+        assert_eq!(v["targetApp"], "com.apple.mail");
+
+        let versions: Vec<TextVersionDto> =
+            s.store().text_versions(d.id).unwrap().into_iter().map(Into::into).collect();
+        assert_eq!(versions.iter().map(|v| v.source).collect::<Vec<_>>(), ["original", "edit"]);
+
+        let empty = HistoryFilterDto {
+            search: Some("  ".into()),
+            to: Some("2000-01-01".into()),
+            ..Default::default()
+        };
+        let f = empty.to_filter().unwrap();
+        assert_eq!(f.search, None);
+        assert_eq!(s.store().history_page(&f).unwrap().total, 0);
+        assert!(
+            HistoryFilterDto { from: Some("gisteren".into()), ..Default::default() }.to_filter().is_err()
+        );
+
+        let all = s.store().history_page(&Default::default()).unwrap();
+        let md = render_export(&all.items, true);
+        assert!(md.starts_with("# Dictations") && md.contains("Hallo wereld.") && md.contains("*email*"));
+        assert!(render_export(&all.items, false).contains("com.apple.Notes\nandere tekst"));
+    }
+
+    #[test]
+    fn vocabulary_edit_and_csv_round_trip() {
+        let (_tmp, s) = state();
+        let store = s.store();
+        save_entry(
+            &store,
+            &DictionaryEntryDto {
+                id: None,
+                term: " Sevi ".into(),
+                variants: vec!["sevvy".into(), "Sevi".into(), "".into()],
+                learned: false,
+            },
+        )
+        .unwrap();
+        let e = store.dictionary().unwrap().remove(0);
+        assert_eq!((e.term.as_str(), e.variants.clone()), ("Sevi", vec!["sevvy".to_owned()]));
+        // Rename keeps one entry.
+        save_entry(
+            &store,
+            &DictionaryEntryDto {
+                id: Some(e.id.to_string()),
+                term: "Sevi BV".into(),
+                variants: vec![],
+                learned: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(store.dictionary().unwrap().len(), 1);
+        save_snippet_row(
+            &store,
+            &SnippetDto { id: None, trigger: "mijn adres".into(), expansion: "Straat 1, Amsterdam".into() },
+        )
+        .unwrap();
+        assert!(
+            save_snippet_row(&store, &SnippetDto { id: None, trigger: "x".into(), expansion: " ".into() })
+                .is_err()
+        );
+        drop(store);
+
+        let csv = vocabulary_to_csv(&vocabulary_dto(&s).unwrap());
+        assert!(csv.contains("snippet,mijn adres,\"Straat 1, Amsterdam\""), "{csv}");
+        let (_tmp2, s2) = state();
+        let r = import_csv(&s2.store(), &format!("{csv}bogus,a,b,c\nKubernetes\n"));
+        assert_eq!(r, CsvImport { terms: 2, snippets: 1, skipped: 1 });
+        s2.refresh_vocabulary().unwrap();
+        assert_eq!(s2.vocabulary.read().unwrap().snippets[0].expansion, "Straat 1, Amsterdam");
+        assert_eq!(csv_fields("a,\"b \"\"c\"\"\",d"), ["a", "b \"c\"", "d"]);
+        assert_eq!(csv_quote("=cmd"), "\"=cmd\"");
+    }
+
+    #[test]
+    fn llm_cleanup_plugin_is_builtin() {
+        let (_tmp, s) = state();
+        let ids: Vec<_> = plugins_dto(&s).loaded.into_iter().map(|p| p.id).collect();
+        assert!(ids.contains(&crate::ai::processor::PLUGIN_ID.to_owned()), "{ids:?}");
     }
 }

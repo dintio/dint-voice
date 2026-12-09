@@ -1,1 +1,324 @@
-/* shell styles */
+/* Shell: theme overrides, recording overlay, quick-action popup, settings window. */
+
+/* --- explicit theme (data-theme on <html>) overrides prefers-color-scheme --- */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --sidebar: #f4f4f6;
+  --fg: #1c1c1e;
+  --muted: #6e6e73;
+  --border: #e3e3e8;
+  --hover: rgba(0, 0, 0, 0.05);
+  --active: rgba(37, 99, 235, 0.12);
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --danger: #d70015;
+  --ok: #1f9d55;
+  --warn: #b25000;
+  --card: #fbfbfd;
+  --mark: rgba(255, 204, 0, 0.45);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1e1e20;
+  --sidebar: #252528;
+  --fg: #ececef;
+  --muted: #98989f;
+  --border: #3a3a3e;
+  --hover: rgba(255, 255, 255, 0.06);
+  --active: rgba(77, 138, 255, 0.22);
+  --accent: #4d8aff;
+  --accent-fg: #ffffff;
+  --danger: #ff6961;
+  --ok: #4cd07d;
+  --warn: #ffb340;
+  --card: #262629;
+  --mark: rgba(255, 204, 0, 0.3);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* --- standalone settings window --- */
+.app.standalone {
+  display: block;
+}
+.app.standalone .content {
+  height: 100vh;
+}
+
+.shell-general select {
+  min-width: 200px;
+}
+
+/* --- recording overlay (only the overlay window is transparent) --- */
+:root[data-window="overlay"],
+:root[data-window="overlay"] body,
+:root[data-window="overlay"] #root {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+/* The overlay has its own, slightly higher-contrast palette. */
+.overlay-root {
+  --ov-bg: rgba(28, 28, 30, 0.92);
+  --ov-fg: #f5f5f7;
+  --ov-muted: rgba(245, 245, 247, 0.65);
+  --ov-red: #ff453a;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px;
+  opacity: 0;
+  transform: scale(0.96);
+  transition:
+    opacity 90ms ease-in,
+    transform 90ms ease-in;
+  font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+.overlay-root.shown {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 120ms ease-out,
+    transform 120ms ease-out;
+}
+:root[data-theme="light"] .overlay-root {
+  --ov-bg: rgba(255, 255, 255, 0.95);
+  --ov-fg: #1c1c1e;
+  --ov-muted: rgba(28, 28, 30, 0.6);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .overlay-root {
+    --ov-bg: rgba(255, 255, 255, 0.95);
+    --ov-fg: #1c1c1e;
+    --ov-muted: rgba(28, 28, 30, 0.6);
+  }
+}
+
+.overlay-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  max-width: 100%;
+  padding: 0 8px 0 14px;
+  border-radius: 22px;
+  background: var(--ov-bg);
+  color: var(--ov-fg);
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.25),
+    0 0 0 0.5px rgba(127, 127, 127, 0.35);
+  transition:
+    background 150ms ease,
+    width 150ms ease;
+}
+.overlay-pill.state-error {
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.25),
+    0 0 0 1px var(--ov-red);
+}
+
+.overlay-icon {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ov-muted);
+}
+.overlay-icon.icon-recording {
+  background: var(--ov-red);
+  animation: overlay-pulse 1.4s ease-in-out infinite;
+}
+.overlay-icon.icon-paused {
+  background: var(--ov-muted);
+}
+.overlay-icon.icon-spinner {
+  background: none;
+  border: 2px solid var(--ov-muted);
+  border-top-color: var(--ov-fg);
+  width: 12px;
+  height: 12px;
+  animation: overlay-spin 0.8s linear infinite;
+}
+.overlay-icon.icon-check {
+  background: #30d158;
+}
+.overlay-icon.icon-error {
+  background: var(--ov-red);
+}
+.overlay-icon.icon-blocked {
+  background: #ff9f0a;
+}
+
+.overlay-meter {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  width: 120px;
+  flex: none;
+}
+.overlay-meter span {
+  flex: 1;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--ov-fg);
+  opacity: 0.85;
+  transform-origin: center;
+  transition: transform 60ms linear;
+}
+
+.overlay-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.overlay-timer {
+  font-variant-numeric: tabular-nums;
+  color: var(--ov-muted);
+  flex: none;
+}
+.overlay-buttons {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.overlay-btn {
+  border: none;
+  border-radius: 14px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ov-fg);
+  background: rgba(127, 127, 127, 0.22);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.overlay-btn:hover {
+  background: rgba(127, 127, 127, 0.36);
+}
+.overlay-btn.stop {
+  padding: 0;
+  width: 28px;
+  background: var(--ov-red);
+}
+.stop-square {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: #fff;
+}
+
+.overlay-balloon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--ov-bg);
+  color: var(--ov-fg);
+}
+.overlay-balloon.style-ghost {
+  font-style: italic;
+  color: var(--ov-muted);
+}
+
+@keyframes overlay-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+@keyframes overlay-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-root,
+  .overlay-root.shown {
+    transform: none;
+    transition: opacity 80ms linear;
+  }
+  .overlay-pill,
+  .overlay-meter span {
+    transition: none;
+  }
+  .overlay-icon.icon-recording,
+  .overlay-icon.icon-spinner {
+    animation: none;
+  }
+}
+
+/* --- quick-action popup --- */
+:root[data-window="quick"] body {
+  overflow: hidden;
+}
+.quick {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.quick-status {
+  padding: 10px 14px 6px;
+}
+.quick-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 6px;
+  flex: 1;
+  outline: none;
+}
+.quick-item {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.quick-item.active {
+  background: var(--active);
+}
+.quick-item.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.quick-message {
+  padding: 6px 14px;
+  color: var(--warn);
+}
+.quick-footer {
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .quick-item {
+    transition: background 80ms ease;
+  }
+}

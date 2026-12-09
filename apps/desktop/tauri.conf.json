@@ -19,7 +19,8 @@
         "minWidth": 720,
         "minHeight": 480,
         "center": true,
-        "visible": true
+        "visible": false,
+        "dragDropEnabled": true
       }
     ],
     "security": {

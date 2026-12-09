@@ -1,0 +1,859 @@
+//! AI: providers + keys (keychain), voice modes, the cleanup processor,
+//! cloud speech-to-text and the experimental CLIProxyAPI login.
+//!
+//! Secrets only live in the [`dint_secrets`] store; settings hold
+//! provider/model/URL choices. The webview never talks to a provider: every
+//! call goes through a command here.
+
+pub mod config;
+pub mod modes;
+pub mod processor;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dint_dictation::Dictator;
+use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, prompts};
+use dint_modes::{AppRule, VoiceMode};
+use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role, TextContext};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
+
+use crate::commands::{CmdError, CmdResult};
+use crate::state::AppState;
+use config::{AiConfig, AiSettings, AiShared, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS};
+
+module_commands!(
+    ai_settings_get,
+    ai_settings_set,
+    set_api_key,
+    has_api_key,
+    delete_api_key,
+    list_models,
+    test_provider,
+    ai_complete,
+    cliproxy_login_start,
+    cliproxy_login_status,
+    cliproxy_accounts,
+    cliproxy_remove,
+    list_modes,
+    save_mode,
+    delete_mode,
+    list_rules,
+    save_rules,
+    import_modes,
+    import_modes_text,
+    export_modes,
+    set_default_mode,
+    set_mode_override,
+    test_mode,
+);
+
+/// Emitted after AI settings, keys or modes change.
+pub const AI_CHANGED_EVENT: &str = "ai-changed";
+/// Plugin id prefix of the cloud STT engines.
+const STT_PLUGIN_PREFIX: &str = "io.dint.stt.";
+
+pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let state = app.state::<AppState>();
+    if let Err(e) = dint_modes::ensure_builtins(&state.store()) {
+        tracing::warn!(%e, "adding built-in voice modes failed");
+    }
+    // Opening the keychain can be slow (probe); do it off the startup path.
+    let handle = app.clone();
+    std::thread::Builder::new().name("dint-ai-setup".into()).spawn(move || {
+        let state = handle.state::<AppState>();
+        match dint_secrets::open_default(state.dirs.root()) {
+            Ok(s) => {
+                tracing::info!(backend = ?s.backend(), "secret store ready");
+                state.ai.set_secrets(Arc::from(s));
+            }
+            Err(e) => tracing::error!(%e, "secret store unavailable; AI keys cannot be used"),
+        }
+        refresh(&state);
+    })?;
+    Ok(())
+}
+
+/// Rebuild providers and (un)register the cloud STT engine.
+pub fn refresh(state: &AppState) -> AiConfig {
+    let mut cfg = state.ai.refresh(&state.store());
+    let secrets = state.ai.secrets();
+    let stt = config::build_stt(&cfg.settings, secrets.as_deref());
+    {
+        let mut reg = state.registry_mut();
+        let old: Vec<String> = reg
+            .plugins()
+            .filter(|p| p.manifest.id.starts_with(STT_PLUGIN_PREFIX))
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        for id in old {
+            reg.unload(&id);
+        }
+        match stt {
+            Ok(Some(p)) => {
+                if let Err(e) = reg.load(Arc::new(p)) {
+                    cfg.errors.insert("stt".into(), e.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                cfg.errors.insert("stt".into(), e);
+            }
+        }
+    }
+    *state.ai.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+    cfg
+}
+
+/// Run an LLM task (`"cleanup"`, `"autocorrect"`, `"summary"`) with the
+/// provider and model the user configured for that task. `req.model` may be
+/// empty: the configured model is used then. Blocking.
+#[allow(dead_code)] // contract for meetings (summaries) and other modules
+pub fn complete(app: &AppHandle, task: &str, req: CompletionRequest) -> Result<CompletionResponse, String> {
+    complete_with(&app.state::<AppState>().ai, task, req)
+}
+
+fn complete_with(
+    shared: &AiShared,
+    task: &str,
+    mut req: CompletionRequest,
+) -> Result<CompletionResponse, String> {
+    let cfg = shared.config();
+    let task = if config::TASKS.contains(&task) { task } else { "cleanup" };
+    let r = cfg.task(task)?;
+    if req.model.is_empty() {
+        req.model = r.model.clone();
+    }
+    if req.model.is_empty() {
+        return Err("No model chosen in Settings → AI".into());
+    }
+    r.provider.complete(&req).map_err(|e| e.to_string())
+}
+
+/// Per-session hook: pick the voice mode for the focused app and shape the config.
+pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
+    let handle = app.clone();
+    dictator.set_session_hook(Some(Arc::new(move |cfg, target| {
+        let state = handle.state::<AppState>();
+        let shared = &state.ai;
+        let mode = {
+            let store = state.store();
+            modes::select_for_target(&store, target, shared.mode_override().as_deref())
+        };
+        let settings = shared.config().settings;
+        {
+            let reg = state.registry();
+            modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
+        }
+        tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
+        *shared.active_engine.lock().unwrap_or_else(|e| e.into_inner()) = cfg.engine.clone();
+        shared.set_active_mode(Some(mode));
+    })));
+}
+
+/// Record mode + engine of a stored dictation (history filters).
+pub fn on_dictation_saved(app: &AppHandle, dictation: &dint_core::Dictation) {
+    let state = app.state::<AppState>();
+    let mode = state.ai.active_mode().map(|m| m.id);
+    let engine = state.ai.active_engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Err(e) = state.store().set_dictation_meta(dictation.id, mode.as_deref(), engine.as_deref()) {
+        tracing::warn!(%e, "saving dictation mode failed");
+    }
+}
+
+fn changed(app: &AppHandle) {
+    use tauri::Emitter;
+    let _ = app.emit(AI_CHANGED_EVENT, ());
+}
+
+async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> CmdResult<T> {
+    run_blocking(f).await.map_err(CmdError::from)
+}
+
+// ---------- settings & keys ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDto {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub default_base_url: &'static str,
+    pub needs_key: bool,
+    pub local: bool,
+    pub experimental: bool,
+}
+
+fn provider_dtos() -> Vec<ProviderDto> {
+    LLM_PROVIDERS
+        .iter()
+        .map(|&id| match Preset::parse(id) {
+            Some(p) => ProviderDto {
+                id,
+                name: p.display_name(),
+                default_base_url: p.base_url(),
+                needs_key: p.needs_key(),
+                local: p.is_local(),
+                experimental: false,
+            },
+            None => match id {
+                "anthropic" => ProviderDto {
+                    id,
+                    name: "Anthropic",
+                    default_base_url: "https://api.anthropic.com/v1",
+                    needs_key: true,
+                    local: false,
+                    experimental: false,
+                },
+                "cliproxy" => ProviderDto {
+                    id,
+                    name: "CLIProxyAPI (subscription)",
+                    default_base_url: "http://127.0.0.1:8317/v1",
+                    needs_key: false,
+                    local: true,
+                    experimental: true,
+                },
+                _ => ProviderDto {
+                    id,
+                    name: "None (no AI)",
+                    default_base_url: "",
+                    needs_key: false,
+                    local: true,
+                    experimental: false,
+                },
+            },
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettingsDto {
+    pub settings: AiSettings,
+    pub providers: Vec<ProviderDto>,
+    pub stt_providers: Vec<&'static str>,
+    /// `llm.openai` → key stored. Never the key itself.
+    pub keys: BTreeMap<String, bool>,
+    /// Task (`cleanup`, `stt`, ...) → why it is not available.
+    pub errors: BTreeMap<String, String>,
+    pub secret_backend: Option<String>,
+}
+
+fn settings_dto(state: &AppState) -> AiSettingsDto {
+    let cfg = state.ai.config();
+    let secrets = state.ai.secrets();
+    let mut keys = BTreeMap::new();
+    let accounts = LLM_PROVIDERS
+        .iter()
+        .filter(|p| **p != "none")
+        .map(|p| ("llm", *p))
+        .chain([("llm", CLIPROXY_MANAGEMENT)])
+        .chain(STT_PROVIDERS.iter().map(|p| ("stt", *p)));
+    for (scope, p) in accounts {
+        let has = match (&secrets, config::secret_ref(scope, p)) {
+            (Some(s), Ok(r)) => s.exists(&r).unwrap_or(false),
+            _ => false,
+        };
+        keys.insert(format!("{scope}.{p}"), has);
+    }
+    AiSettingsDto {
+        settings: cfg.settings,
+        providers: provider_dtos(),
+        stt_providers: STT_PROVIDERS.to_vec(),
+        keys,
+        errors: cfg.errors,
+        secret_backend: secrets.map(|s| format!("{:?}", s.backend()).to_lowercase()),
+    }
+}
+
+#[tauri::command]
+pub async fn ai_settings_get(state: State<'_, AppState>) -> CmdResult<AiSettingsDto> {
+    Ok(settings_dto(&state))
+}
+
+#[tauri::command]
+pub async fn ai_settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AiSettings,
+) -> CmdResult<AiSettingsDto> {
+    settings.save(&state.store()).map_err(CmdError::from)?;
+    refresh(&state);
+    changed(&app);
+    Ok(settings_dto(&state))
+}
+
+fn secrets(state: &AppState) -> CmdResult<Arc<dyn dint_secrets::SecretStore>> {
+    state.ai.secrets().ok_or_else(|| CmdError::from("The secure key store is not available"))
+}
+
+/// Store a key in the keychain. `scope` is `llm` or `stt`.
+#[tauri::command]
+pub async fn set_api_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    provider: String,
+    key: String,
+) -> CmdResult<()> {
+    config::write_key(secrets(&state)?.as_ref(), &scope, &provider, &key).map_err(CmdError::from)?;
+    tracing::info!(account = %format!("{scope}.{provider}"), "API key stored");
+    refresh(&state);
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn has_api_key(state: State<'_, AppState>, scope: String, provider: String) -> CmdResult<bool> {
+    let r = config::secret_ref(&scope, &provider).map_err(CmdError::from)?;
+    Ok(secrets(&state)?.exists(&r)?)
+}
+
+#[tauri::command]
+pub async fn delete_api_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    provider: String,
+) -> CmdResult<bool> {
+    let r = config::secret_ref(&scope, &provider).map_err(CmdError::from)?;
+    let removed = secrets(&state)?.delete(&r)?;
+    refresh(&state);
+    changed(&app);
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDto {
+    pub id: String,
+    pub name: String,
+}
+
+/// Provider from the current settings, optionally with another kind / base URL
+/// (the UI asks before saving).
+fn provider_for(
+    shared: &AiShared,
+    kind: Option<String>,
+    base_url: Option<String>,
+) -> Result<(Arc<dyn dint_plugin::LlmProvider>, String), String> {
+    let cfg = shared.config();
+    let kind = kind.filter(|k| !k.is_empty()).unwrap_or(cfg.settings.provider.clone());
+    let base = base_url
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| u.trim().to_owned())
+        .or_else(|| cfg.settings.base_url_for(&kind));
+    let secrets = shared.secrets();
+    let key = config::read_key(secrets.as_deref(), "llm", &kind);
+    let p = config::build_provider(&kind, base.as_deref(), key, &cfg.settings.net())?;
+    Ok((p, kind))
+}
+
+#[tauri::command]
+pub async fn list_models(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    base_url: Option<String>,
+) -> CmdResult<Vec<ModelDto>> {
+    let shared = state.ai.clone();
+    blocking(move || {
+        let (p, _) = provider_for(&shared, provider, base_url)?;
+        let models = p.models().map_err(|e| e.to_string())?;
+        Ok(models.into_iter().map(|m| ModelDto { id: m.id, name: m.name }).collect())
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Check a provider: list models, and with a model also run a tiny completion.
+#[tauri::command]
+pub async fn test_provider(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+) -> CmdResult<TestResult> {
+    let shared = state.ai.clone();
+    let r = run_blocking(move || {
+        let (p, _) = provider_for(&shared, provider, base_url)?;
+        let models = p.models().map(|m| m.len());
+        match model.filter(|m| !m.is_empty()) {
+            Some(model) => {
+                let req = CompletionRequest {
+                    model: model.clone(),
+                    messages: vec![Message::text(Role::User, "Reply with the single word OK.")],
+                    max_tokens: Some(8),
+                    temperature: Some(0.0),
+                    json_schema: None,
+                };
+                let started = std::time::Instant::now();
+                let resp = p.complete(&req).map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "{} answered in {} ms ({:?})",
+                    resp.model,
+                    started.elapsed().as_millis(),
+                    resp.text.chars().take(40).collect::<String>()
+                ))
+            }
+            None => models.map(|n| format!("Connected: {n} models available")).map_err(|e| e.to_string()),
+        }
+    })
+    .await;
+    Ok(match r {
+        Ok(message) => TestResult { ok: true, message },
+        Err(message) => TestResult { ok: false, message },
+    })
+}
+
+/// Run a task on `text` (history "Improve with AI", mode tests). Blocking thread.
+#[tauri::command]
+pub async fn ai_complete(state: State<'_, AppState>, task: String, text: String) -> CmdResult<String> {
+    let shared = state.ai.clone();
+    blocking(move || improve_text(&shared, &task, &text, None)).await
+}
+
+/// Clean up `text` with `mode`'s prompt (or the generic cleanup prompt).
+pub fn improve_text(
+    shared: &AiShared,
+    task: &str,
+    text: &str,
+    mode: Option<&VoiceMode>,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("Nothing to improve".into());
+    }
+    let vocab = shared.vocabulary_terms();
+    let ctx = TextContext::default();
+    if let Some(mode) = mode.filter(|m| m.llm.is_some()) {
+        let r = processor::resolve_for_mode(shared, mode)?;
+        let req =
+            processor::build_request(text, &ctx, mode, &r.model, &vocab).ok_or("This mode has no AI step")?;
+        return r.provider.complete(&req).map(|r| r.text.trim().to_owned()).map_err(|e| e.to_string());
+    }
+    let vars = [
+        ("language", "the language of the text".to_owned()),
+        ("style", "neutral".to_owned()),
+        ("vocabulary", if vocab.is_empty() { "none".to_owned() } else { vocab.join(", ") }),
+    ]
+    .into_iter()
+    .collect();
+    let req = CompletionRequest {
+        model: String::new(),
+        messages: vec![
+            Message::text(Role::System, prompts::render(prompts::CLEANUP, &vars)),
+            Message::text(Role::User, prompts::transcript_block(text)),
+        ],
+        max_tokens: Some(((text.len() / 2) as u32).clamp(256, 4096)),
+        temperature: Some(0.2),
+        json_schema: None,
+    };
+    let out = complete_with(shared, task, req)?.text;
+    processor::accept(text, &out, 10.0)
+}
+
+// ---------- CLIProxyAPI (experimental) ----------
+
+fn management(shared: &AiShared) -> Result<CliProxyManagement, String> {
+    let cfg = shared.config();
+    if !cfg.settings.cliproxy_enabled {
+        return Err("CLIProxyAPI is off in Settings → AI".into());
+    }
+    let secrets = shared.secrets();
+    let key = config::read_key(secrets.as_deref(), "llm", CLIPROXY_MANAGEMENT)
+        .ok_or("CLIProxyAPI management key missing")?;
+    CliProxyManagement::new(&cfg.settings.cliproxy_base_url, key, &cfg.settings.net())
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginStartDto {
+    pub state: String,
+    pub url: String,
+}
+
+/// Start an OAuth login in the proxy and open the login page in the browser.
+#[tauri::command]
+pub async fn cliproxy_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: LoginProvider,
+) -> CmdResult<LoginStartDto> {
+    let shared = state.ai.clone();
+    let start =
+        blocking(move || management(&shared)?.start_login(provider).map_err(|e| e.to_string())).await?;
+    if !(start.url.starts_with("https://") || start.url.starts_with("http://")) {
+        return Err(CmdError::from("CLIProxyAPI returned an invalid login URL"));
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(&start.url, None::<&str>).map_err(CmdError::from)?;
+    Ok(LoginStartDto { state: start.state, url: start.url })
+}
+
+#[tauri::command]
+pub async fn cliproxy_login_status(state: State<'_, AppState>, login: String) -> CmdResult<AuthStatus> {
+    let shared = state.ai.clone();
+    blocking(move || management(&shared)?.status(&login).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn cliproxy_accounts(state: State<'_, AppState>) -> CmdResult<Vec<dint_llm::AuthFile>> {
+    let shared = state.ai.clone();
+    blocking(move || management(&shared)?.auth_files().map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub async fn cliproxy_remove(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    let shared = state.ai.clone();
+    blocking(move || management(&shared)?.delete_auth_file(&name).map_err(|e| e.to_string())).await
+}
+
+// ---------- voice modes ----------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModesDto {
+    pub modes: Vec<VoiceMode>,
+    pub builtin_ids: Vec<&'static str>,
+    pub default_mode: String,
+    pub auto_select: bool,
+    pub override_mode: Option<String>,
+}
+
+fn modes_dto(state: &AppState) -> CmdResult<ModesDto> {
+    let store = state.store();
+    Ok(ModesDto {
+        modes: dint_modes::load_modes(&store)?,
+        builtin_ids: dint_modes::BUILTIN_IDS.to_vec(),
+        default_mode: dint_modes::default_mode_id(&store)?,
+        auto_select: store.get(&dint_store::keys::MODES_AUTO_SELECT)?,
+        override_mode: state.ai.mode_override(),
+    })
+}
+
+#[tauri::command]
+pub async fn list_modes(state: State<'_, AppState>) -> CmdResult<ModesDto> {
+    modes_dto(&state)
+}
+
+#[tauri::command]
+pub async fn save_mode(app: AppHandle, state: State<'_, AppState>, mode: VoiceMode) -> CmdResult<ModesDto> {
+    if let Some(llm) = &mode.llm
+        && (dint_store::looks_like_secret(&llm.prompt)
+            || llm.model.as_deref().is_some_and(dint_store::looks_like_secret))
+    {
+        return Err(CmdError::from("The mode contains something that looks like an API key"));
+    }
+    dint_modes::save_mode(&state.store(), &mode)?;
+    changed(&app);
+    modes_dto(&state)
+}
+
+#[tauri::command]
+pub async fn delete_mode(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<ModesDto> {
+    {
+        let store = state.store();
+        if dint_modes::default_mode_id(&store)? == id {
+            return Err(CmdError::from("This is the default mode; pick another default first"));
+        }
+        store.delete_voice_mode(&id)?;
+        let mut rules = dint_modes::load_rules(&store)?;
+        rules.retain(|r| r.mode != id);
+        dint_modes::save_rules(&store, &rules)?;
+    }
+    if state.ai.mode_override().as_deref() == Some(id.as_str()) {
+        state.ai.set_mode_override(None);
+    }
+    changed(&app);
+    modes_dto(&state)
+}
+
+#[tauri::command]
+pub async fn list_rules(state: State<'_, AppState>) -> CmdResult<Vec<AppRule>> {
+    Ok(dint_modes::load_rules(&state.store())?)
+}
+
+#[tauri::command]
+pub async fn save_rules(state: State<'_, AppState>, rules: Vec<AppRule>) -> CmdResult<Vec<AppRule>> {
+    let store = state.store();
+    let known: Vec<String> = dint_modes::load_modes(&store)?.into_iter().map(|m| m.id).collect();
+    if let Some(r) = rules.iter().find(|r| !known.contains(&r.mode)) {
+        return Err(CmdError::from(format!("rule points to unknown mode {:?}", r.mode)));
+    }
+    dint_modes::save_rules(&store, &rules)?;
+    Ok(rules)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub modes: usize,
+    pub rules: usize,
+}
+
+fn import_text(state: &AppState, text: &str) -> CmdResult<ImportResult> {
+    let bundle = dint_modes::import(text)?;
+    let store = state.store();
+    for m in &bundle.modes {
+        dint_modes::save_mode(&store, m)?;
+    }
+    if !bundle.rules.is_empty() {
+        let mut rules = dint_modes::load_rules(&store)?;
+        for r in &bundle.rules {
+            rules.retain(|x| x.when != r.when);
+            rules.push(r.clone());
+        }
+        dint_modes::save_rules(&store, &rules)?;
+    }
+    Ok(ImportResult { modes: bundle.modes.len(), rules: bundle.rules.len() })
+}
+
+/// Import TOML pasted in the UI.
+#[tauri::command]
+pub async fn import_modes_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> CmdResult<ImportResult> {
+    let r = import_text(&state, &text)?;
+    changed(&app);
+    Ok(r)
+}
+
+/// Pick a TOML file and import it. `None` when the user cancelled.
+#[tauri::command]
+pub async fn import_modes(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<ImportResult>> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app.dialog().file().add_filter("Voice modes", &["toml"]).blocking_pick_file();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    let text = std::fs::read_to_string(&path)?;
+    let r = import_text(&state, &text)?;
+    changed(&app);
+    Ok(Some(r))
+}
+
+/// Export modes (all, or `ids`) plus rules to a TOML file the user picks.
+/// Returns the TOML; `path` is the written file, if any.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub toml: String,
+    pub path: Option<String>,
+}
+
+#[tauri::command]
+pub async fn export_modes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    save: bool,
+) -> CmdResult<ExportResult> {
+    let toml = {
+        let store = state.store();
+        let mut modes = dint_modes::load_modes(&store)?;
+        let mut rules = dint_modes::load_rules(&store)?;
+        if let Some(ids) = &ids {
+            modes.retain(|m| ids.contains(&m.id));
+            rules.retain(|r| ids.contains(&r.mode));
+        }
+        dint_modes::export_bundle(&modes, &rules)?
+    };
+    let mut path = None;
+    if save {
+        use tauri_plugin_dialog::DialogExt;
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("Voice modes", &["toml"])
+            .set_file_name("dint-voice-modes.toml")
+            .blocking_save_file();
+        if let Some(p) = picked.and_then(|p| p.into_path().ok()) {
+            std::fs::write(&p, &toml)?;
+            path = Some(p.display().to_string());
+        }
+    }
+    Ok(ExportResult { toml, path })
+}
+
+#[tauri::command]
+pub async fn set_default_mode(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<ModesDto> {
+    {
+        let store = state.store();
+        if store.voice_mode(&id)?.is_none() {
+            return Err(CmdError::from(format!("unknown mode {id:?}")));
+        }
+        store.set(&dint_store::keys::MODES_DEFAULT, &id)?;
+    }
+    changed(&app);
+    modes_dto(&state)
+}
+
+/// Force a mode for the next dictations (`None` = automatic again).
+#[tauri::command]
+pub async fn set_mode_override(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> CmdResult<ModesDto> {
+    let id = id.filter(|s| !s.is_empty());
+    if let Some(id) = &id
+        && state.store().voice_mode(id)?.is_none()
+    {
+        return Err(CmdError::from(format!("unknown mode {id:?}")));
+    }
+    state.ai.set_mode_override(id);
+    changed(&app);
+    modes_dto(&state)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeTestResult {
+    pub prompt: Option<String>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Show the rendered prompt for `text` and (with `run`) the AI result.
+#[tauri::command]
+pub async fn test_mode(
+    state: State<'_, AppState>,
+    mode: VoiceMode,
+    text: String,
+    run: bool,
+) -> CmdResult<ModeTestResult> {
+    let shared = state.ai.clone();
+    let vocab = shared.vocabulary_terms();
+    let prompt = mode.render_prompt(&dint_modes::PromptVars {
+        text: &text,
+        language: mode.language.code(),
+        app: None,
+        vocabulary: &vocab,
+    });
+    if !run || mode.llm.is_none() {
+        return Ok(ModeTestResult { prompt, output: None, error: None });
+    }
+    let r = run_blocking(move || {
+        let resolved = processor::resolve_for_mode(&shared, &mode)?;
+        let budget = Duration::from_secs(30);
+        processor::cleanup(&text, &TextContext::default(), &mode, &resolved, &vocab, budget, 10.0)
+    })
+    .await;
+    Ok(match r {
+        Ok(out) => ModeTestResult { prompt, output: Some(out), error: None },
+        Err(e) => ModeTestResult { prompt, output: None, error: Some(e) },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dint_secrets::{MemoryStore, SecretStore};
+    use dint_store::Store;
+
+    #[test]
+    fn settings_round_trip_without_secrets() {
+        let store = Store::open_in_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let mut s =
+            AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
+        s.tasks.insert(
+            "summary".into(),
+            config::TaskOverride { provider: "anthropic".into(), model: "claude".into() },
+        );
+        s.save(&store).unwrap();
+        config::write_key(&secrets, "llm", "openai", "sk-test-1234567890abcdefghij").unwrap();
+        assert_eq!(AiSettings::load(&store), s);
+
+        for row in store.stored_settings().unwrap() {
+            assert!(!row.value.to_string().contains("sk-test"), "{}", row.key);
+        }
+        let leaky = AiSettings { model: "sk-abcdefghijklmnopqrstuvwxyz".into(), ..s.clone() };
+        assert!(leaky.save(&store).is_err(), "key-looking values are refused");
+        assert!(AiSettings { provider: "evil".into(), ..s.clone() }.save(&store).is_err());
+        assert!(AiSettings { base_url: "file:///etc".into(), ..s }.save(&store).is_err());
+        assert!(secrets.exists(&dint_secrets::SecretRef::app("llm.openai")).unwrap());
+        assert!(config::secret_ref("llm", "none").is_err());
+        assert!(config::secret_ref("llm", "../x").is_err());
+    }
+
+    #[test]
+    fn providers_are_built_from_settings_and_keys() {
+        let secrets = MemoryStore::new();
+        let mut s =
+            AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
+        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        assert!(cfg.task("cleanup").unwrap_err().contains("key missing"));
+
+        config::write_key(&secrets, "llm", "openai", "sk-xyz").unwrap();
+        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let r = cfg.task("cleanup").unwrap();
+        assert_eq!((r.kind.as_str(), r.model.as_str()), ("openai", "gpt-4o-mini"));
+        assert_eq!(r.provider.name(), "OpenAI");
+
+        s.tasks.insert(
+            "summary".into(),
+            config::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
+        );
+        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        assert_eq!(cfg.task("summary").unwrap().model, "llama3");
+        assert_eq!(cfg.task("summary").unwrap().kind, "ollama");
+
+        s.local_only = true;
+        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        assert!(cfg.task("cleanup").unwrap_err().contains("Local-only"));
+        assert!(cfg.task("summary").is_ok(), "ollama is local");
+
+        let none = AiConfig::build(AiSettings::default(), Some(&secrets));
+        assert!(none.task("cleanup").is_err());
+        assert!(
+            config::is_loopback("http://127.0.0.1:11434/v1") && config::is_loopback("http://localhost/x")
+        );
+        assert!(!config::is_loopback("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn cloud_stt_needs_opt_in_and_consent() {
+        let secrets = MemoryStore::new();
+        let mut s = AiSettings::default();
+        assert!(config::build_stt(&s, Some(&secrets)).unwrap().is_none(), "local by default");
+        s.stt_engine = "cloud".into();
+        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no consent");
+        s.stt_consent = true;
+        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no key");
+        config::write_key(&secrets, "stt", "openai", "sk-1").unwrap();
+        let stt = config::build_stt(&s, Some(&secrets)).unwrap().unwrap();
+        use dint_plugin::Plugin;
+        assert_eq!(stt.manifest().id, "io.dint.stt.openai");
+        assert_eq!(modes::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
+        s.local_only = true;
+        assert!(config::build_stt(&s, Some(&secrets)).is_err());
+    }
+
+    #[test]
+    fn complete_uses_task_model_and_reports_missing_config() {
+        let shared = AiShared::new(Default::default());
+        let req = CompletionRequest {
+            model: String::new(),
+            messages: vec![Message::text(Role::User, "x")],
+            max_tokens: None,
+            temperature: None,
+            json_schema: None,
+        };
+        assert!(complete_with(&shared, "summary", req).is_err());
+        assert!(improve_text(&shared, "cleanup", "  ", None).is_err());
+    }
+}

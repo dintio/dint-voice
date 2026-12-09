@@ -6,6 +6,7 @@ use dint_plugin::Registry;
 use dint_plugin::builtin::VocabularyData;
 use dint_store::{DataDirs, Store};
 
+use crate::ai::config::AiShared;
 use crate::plugins::{Plugins, Skipped};
 
 pub struct AppState {
@@ -15,10 +16,11 @@ pub struct AppState {
     /// Shared with the dictation pipeline once it is wired in.
     pub registry: Arc<RwLock<Registry>>,
     /// Shared with the vocabulary plugin; refresh it after dictionary edits.
-    #[allow(dead_code)] // used once the dictionary editor lands
     pub vocabulary: Arc<RwLock<VocabularyData>>,
     /// Plugins found on disk that are not loaded, with the reason.
     pub skipped: Mutex<Vec<Skipped>>,
+    /// AI config, active voice mode and secret store (shared with the cleanup processor).
+    pub ai: Arc<AiShared>,
 }
 
 impl AppState {
@@ -29,6 +31,7 @@ impl AppState {
             registry: Arc::new(RwLock::new(plugins.registry)),
             vocabulary: plugins.vocabulary,
             skipped: Mutex::new(plugins.skipped),
+            ai: plugins.ai,
         }
     }
 
@@ -48,5 +51,15 @@ impl AppState {
 
     pub fn skipped(&self) -> MutexGuard<'_, Vec<Skipped>> {
         self.skipped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl AppState {
+    /// Reload dictionary + snippets into the shared vocabulary after edits.
+    pub fn refresh_vocabulary(&self) -> dint_store::Result<()> {
+        let store = self.store();
+        let data = VocabularyData { dictionary: store.dictionary()?, snippets: store.snippets()? };
+        *self.vocabulary.write().unwrap_or_else(|e| e.into_inner()) = data;
+        Ok(())
     }
 }
