@@ -9,6 +9,7 @@ export const MEETING_TRANSCRIPT_EVENT = "meeting-transcript";
 export const MIC_DEVICE_KEY = "recording.mic_device";
 export const SYSTEM_AUDIO_KEY = "recording.system_audio";
 export const LIVE_TRANSCRIPT_KEY = "meetings.live_transcript";
+export const DIARIZE_KEY = "meetings.diarize";
 
 export type ExportFormat = "md" | "txt" | "srt" | "vtt" | "json";
 export const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
@@ -70,7 +71,19 @@ export interface Segment {
   endMs: number;
   track: string;
   speaker: string | null;
+  /** Diarized speaker id (see `MeetingDetail.speakers`). */
+  speakerId: string | null;
   text: string;
+}
+
+/** A diarized speaker of one meeting. */
+export interface Speaker {
+  id: string;
+  /** Diarization label, e.g. "S1". */
+  label: string;
+  /** Shown name: the user's name or "Speaker 1". */
+  name: string;
+  displayName: string | null;
 }
 
 export interface MeetingAudio {
@@ -90,6 +103,7 @@ export interface MeetingDetail {
   source: "desktop" | "phone" | "import";
   notes: string;
   segments: Segment[];
+  speakers: Speaker[];
   audio: MeetingAudio[];
 }
 
@@ -105,6 +119,8 @@ export interface RecordingInfo {
   ffmpeg: string | null;
   screenSupported: boolean;
   videoDir: string;
+  /** Speaker detection model. */
+  diarize: { model: string; name: string; sizeBytes: number; installed: boolean };
 }
 
 export interface ScreenTarget {
@@ -152,6 +168,9 @@ export const meetingsApi = {
   pause: (paused: boolean) => invoke<void>("meeting_pause", { paused }),
   status: () => invoke<MeetingStatus>("meeting_status"),
   get: (id: string) => invoke<MeetingDetail>("get_meeting", { id }),
+  /** Name a diarized speaker; an empty name restores "Speaker N". */
+  renameSpeaker: (meetingId: string, speakerId: string, name: string) =>
+    invoke<void>("rename_speaker", { meetingId, speakerId, name: name.trim() || null }),
   update: (id: string, title: string, notes?: string) => invoke<void>("update_meeting", { id, title, notes }),
   remove: (id: string) => invoke<void>("delete_meeting", { id }),
   /** Opens a file dialog when `path` is omitted. Returns the new meeting id. */

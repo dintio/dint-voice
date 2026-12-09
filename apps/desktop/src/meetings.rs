@@ -20,7 +20,7 @@ use dint_capture::{
 };
 use dint_core::{
     AudioFile, Id, Meeting, MeetingSource, MeetingStatus, MonotonicClock, RecordingState as CoreState,
-    Segment, SegmentState, StopReason as CoreStop, Track, TrackKind as CoreTrack,
+    Segment, SegmentState, Speaker, StopReason as CoreStop, Track, TrackKind as CoreTrack,
 };
 use dint_notify::{Lang, Notification, NotificationKind};
 use dint_plugin::{CompletionRequest, Event, MeetingExport, Message, Role, SpeechEngine, TranscribeOptions};
@@ -49,6 +49,9 @@ const MIC_SOURCE_ID: &str = "io.dint.microphone/default";
 pub const SYSTEM_AUDIO_KEY: &str = "recording.system_audio";
 /// Setting: live draft transcript while recording (default on).
 pub const LIVE_TRANSCRIPT_KEY: &str = "meetings.live_transcript";
+/// Setting: split the other participants into speakers (default on; only runs
+/// once the diarization model is downloaded).
+pub const DIARIZE_KEY: &str = "meetings.diarize";
 
 /// Live state shared by meeting and screen recordings.
 #[derive(Default)]
@@ -917,23 +920,38 @@ fn process_inner(
     };
     let opts = TranscribeOptions { languages: languages.clone(), vocabulary: Vec::new(), diarize: false };
     tracing::info!(meeting = %id, engine = %engine_id, "transcribing meeting");
-    // Each track separately (mic = "Me", system = "Others"), then merged by time.
+    let diarize_model = diarize_model(&state);
+    // Each track separately (mic = "Me", system = "Others" or one label per
+    // diarized speaker), then merged by time.
     let mut per_track = Vec::new();
     let mut failures = Vec::new();
     let tracks_total = audio.len();
     for (n, (track, path)) in audio.iter().enumerate() {
         let r = transcribe::load_16k(path).and_then(|samples| {
-            transcribe::transcribe_samples(&engine, &model, &opts, &samples, |done, total| {
-                // Overall progress across tracks.
-                let _ = app.emit(
-                    STATUS_EVENT,
-                    serde_json::json!({
-                        "state": "processing",
-                        "meetingId": id.to_string(),
-                        "progress": [n * total + done, tracks_total * total.max(1)],
-                    }),
-                );
-            })
+            let mut segs =
+                transcribe::transcribe_samples(&engine, &model, &opts, &samples, |done, total| {
+                    // Overall progress across tracks.
+                    let _ = app.emit(
+                        STATUS_EVENT,
+                        serde_json::json!({
+                            "state": "processing",
+                            "meetingId": id.to_string(),
+                            "progress": [n * total + done, tracks_total * total.max(1)],
+                        }),
+                    );
+                })?;
+            if let Some(dm) =
+                diarize_model.as_deref().filter(|_| *track != Track::Microphone && !segs.is_empty())
+            {
+                // Best effort: without speakers the transcript is still useful.
+                match dint_engine::diarize::diarize(&state.dirs.models(), dm, &samples) {
+                    Ok(turns) => label_speakers(&mut segs, &turns),
+                    Err(e) => {
+                        tracing::warn!(meeting = %id, track = track.as_str(), "diarization failed: {e}")
+                    }
+                }
+            }
+            Ok(segs)
         });
         match r {
             Ok(segs) => per_track.push((*track, segs)),
@@ -946,11 +964,14 @@ fn process_inner(
     if per_track.is_empty() {
         return Err(failures.pop().unwrap_or_else(|| "transcription failed".into()));
     }
-    let segments = merge_track_segments(id, per_track);
-    state.store().replace_with_final_segments(id, &segments).map_err(|e| e.to_string())?;
+    let (speakers, segments) = merge_with_speakers(id, per_track);
+    let speakers =
+        state.store().replace_with_final_transcript(id, &speakers, &segments).map_err(|e| e.to_string())?;
+    // Segments as stored (speaker ids may have been re-pointed to existing rows).
+    let segments = state.store().segments(id).map_err(|e| e.to_string())?;
 
     let mut meeting = state.store().meeting(id).map_err(|e| e.to_string())?.ok_or("meeting deleted")?;
-    let text = summary_transcript(&segments);
+    let text = summary_transcript(&segments, &speakers);
     if !text.trim().is_empty() {
         match summarise(app, &text, languages.first().map(String::as_str)) {
             Ok((title, notes)) => {
@@ -977,7 +998,7 @@ fn process_inner(
     let summary = (!meeting.notes.is_empty()).then(|| meeting.notes.clone());
     let reg = state.registry();
     reg.emit(&Event::MeetingReady { meeting: id, summary: summary.clone() });
-    for (plugin, err) in reg.export(&MeetingExport { meeting, segments, summary }) {
+    for (plugin, err) in reg.export(&MeetingExport { meeting, segments, summary, speakers }) {
         tracing::warn!(plugin, "exporter failed: {err}");
     }
     Ok(())
@@ -1054,24 +1075,81 @@ fn summarise(
     Ok(summary_markdown(&res.text))
 }
 
-/// Merge per-track transcripts into one final transcript ordered by time
-/// (ties: earlier end first, then microphone before system).
-pub fn merge_track_segments(
+/// The installed diarization model, when speaker detection is enabled.
+fn diarize_model(state: &AppState) -> Option<String> {
+    if setting::<bool>(state, DIARIZE_KEY) == Some(false) {
+        return None;
+    }
+    let id = dint_engine::default_diarize_model_id();
+    dint_engine::is_installed(&state.dirs.models(), id).then(|| id.to_owned())
+}
+
+/// Set `speaker` ("S1", "S2", ...) on each segment from diarization turns.
+/// With fewer than two speakers nothing is labelled: one voice on the system
+/// track is just "Others".
+pub fn label_speakers(segs: &mut [dint_plugin::TranscribedSegment], turns: &[dint_engine::SpeakerTurn]) {
+    let spans: Vec<(u64, u64)> = segs.iter().map(|s| (s.start_ms, s.end_ms)).collect();
+    let assigned = dint_engine::assign_speakers(&spans, turns);
+    if assigned.iter().flatten().max().copied().unwrap_or(0) < 2 {
+        return;
+    }
+    for (s, a) in segs.iter_mut().zip(assigned) {
+        s.speaker = a.map(|n| format!("S{n}"));
+    }
+}
+
+/// Merge per-track transcripts by time, with one [`Speaker`] per distinct
+/// `speaker` label.
+/// Labels are per track ("S1" on the system track); a mixed-track import and a
+/// system track never occur in the same meeting, so labels do not collide.
+pub fn merge_with_speakers(
     meeting: Id<Meeting>,
     per_track: Vec<(Track, Vec<dint_plugin::TranscribedSegment>)>,
-) -> Vec<Segment> {
-    let mut out: Vec<Segment> = per_track
+) -> (Vec<Speaker>, Vec<Segment>) {
+    let mut speakers: Vec<Speaker> = Vec::new();
+    for label in per_track.iter().flat_map(|(_, segs)| segs.iter().filter_map(|s| s.speaker.as_ref())) {
+        if !speakers.iter().any(|s| &s.label == label) {
+            speakers.push(Speaker { id: Id::new(), meeting, label: label.clone(), display_name: None });
+        }
+    }
+    speakers.sort_by_key(|s| speaker_order(&s.label));
+    let segments = merge_labelled(meeting, per_track)
+        .into_iter()
+        .map(|(seg, label)| Segment {
+            speaker: label.and_then(|l| speakers.iter().find(|s| s.label == l)).map(|s| s.id),
+            ..seg
+        })
+        .collect();
+    (speakers, segments)
+}
+
+/// "S2" → 2, for natural ordering (S2 before S10).
+fn speaker_order(label: &str) -> (u32, String) {
+    (label.strip_prefix('S').and_then(|n| n.parse().ok()).unwrap_or(u32::MAX), label.to_owned())
+}
+
+/// Per-track transcripts merged into one final transcript ordered by time
+/// (ties: earlier end first, then microphone before system), each segment
+/// with its engine speaker label.
+fn merge_labelled(
+    meeting: Id<Meeting>,
+    per_track: Vec<(Track, Vec<dint_plugin::TranscribedSegment>)>,
+) -> Vec<(Segment, Option<String>)> {
+    let mut out: Vec<(Segment, Option<String>)> = per_track
         .into_iter()
         .flat_map(|(track, segs)| {
-            segs.into_iter().map(move |s| Segment {
-                id: Id::new(),
-                meeting,
-                track,
-                speaker: None,
-                start_ms: s.start_ms,
-                end_ms: s.end_ms,
-                text: s.text,
-                state: SegmentState::Final,
+            segs.into_iter().map(move |s| {
+                let seg = Segment {
+                    id: Id::new(),
+                    meeting,
+                    track,
+                    speaker: None,
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    text: s.text,
+                    state: SegmentState::Final,
+                };
+                (seg, s.speaker)
             })
         })
         .collect();
@@ -1080,17 +1158,17 @@ pub fn merge_track_segments(
         Track::System => 1,
         Track::Mixed => 2,
     };
-    out.sort_by_key(|s| (s.start_ms, s.end_ms, rank(s.track)));
+    out.sort_by_key(|(s, _)| (s.start_ms, s.end_ms, rank(s.track)));
     out
 }
 
 /// Transcript text for the summary; speaker-labelled when several tracks
-/// ("Me" / "Others") contributed.
-pub fn summary_transcript(segments: &[Segment]) -> String {
-    let multi = segments.iter().any(|s| s.track != segments[0].track);
+/// ("Me" / "Others") or several diarized speakers contributed.
+pub fn summary_transcript(segments: &[Segment], speakers: &[Speaker]) -> String {
+    let multi = segments.iter().any(|s| s.track != segments[0].track || s.speaker.is_some());
     segments
         .iter()
-        .map(|s| match track_label(s.track).filter(|_| multi) {
+        .map(|s| match segment_label(s, speakers).filter(|_| multi) {
             Some(l) => format!("{l}: {}", s.text),
             None => s.text.clone(),
         })
@@ -1106,12 +1184,21 @@ fn track_label(t: Track) -> Option<String> {
     }
 }
 
+/// Label of a segment: its diarized speaker, else the track label.
+pub fn segment_label(seg: &Segment, speakers: &[Speaker]) -> Option<String> {
+    seg.speaker
+        .and_then(|id| speakers.iter().find(|s| s.id == id))
+        .map(Speaker::name)
+        .or_else(|| track_label(seg.track))
+}
+
 fn export_doc(state: &AppState, id: &str) -> Result<ExportDoc, String> {
     let store = state.store();
     if let Ok(mid) = id.parse::<Id<Meeting>>()
         && let Some(m) = store.meeting(mid).map_err(|e| e.to_string())?
     {
         let segments = store.segments(mid).map_err(|e| e.to_string())?;
+        let speakers = store.speakers(mid).map_err(|e| e.to_string())?;
         return Ok(ExportDoc {
             id: m.id.to_string(),
             kind: "meeting",
@@ -1126,7 +1213,7 @@ fn export_doc(state: &AppState, id: &str) -> Result<ExportDoc, String> {
                 .map(|s| ExportSegment {
                     start_ms: s.start_ms,
                     end_ms: s.end_ms,
-                    speaker: track_label(s.track),
+                    speaker: segment_label(&s, &speakers),
                     text: s.text,
                 })
                 .collect(),
@@ -1269,7 +1356,21 @@ pub struct SegmentDto {
     pub end_ms: u64,
     pub track: &'static str,
     pub speaker: Option<String>,
+    /// Diarized speaker (see [`MeetingDetailDto::speakers`]).
+    pub speaker_id: Option<String>,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerDto {
+    pub id: String,
+    /// Diarization label ("S1").
+    pub label: String,
+    /// Name shown in the transcript (user name or "Speaker 1").
+    pub name: String,
+    /// The name the user typed, if any.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1294,6 +1395,7 @@ pub struct MeetingDetailDto {
     pub source: &'static str,
     pub notes: String,
     pub segments: Vec<SegmentDto>,
+    pub speakers: Vec<SpeakerDto>,
     pub audio: Vec<AudioDto>,
 }
 
@@ -1402,6 +1504,7 @@ async fn get_meeting(state: State<'_, AppState>, id: String) -> CmdResult<Meetin
     let mid = parse_meeting(&id)?;
     let store = state.store();
     let m = store.meeting(mid)?.ok_or_else(|| CmdError::from("meeting not found"))?;
+    let speakers = store.speakers(mid)?;
     let segments = store
         .segments(mid)?
         .into_iter()
@@ -1410,10 +1513,21 @@ async fn get_meeting(state: State<'_, AppState>, id: String) -> CmdResult<Meetin
             start_ms: s.start_ms,
             end_ms: s.end_ms,
             track: s.track.as_str(),
-            speaker: track_label(s.track),
+            speaker: segment_label(&s, &speakers),
+            speaker_id: s.speaker.map(|id| id.to_string()),
             text: s.text,
         })
         .collect();
+    let mut speakers: Vec<SpeakerDto> = speakers
+        .iter()
+        .map(|s| SpeakerDto {
+            id: s.id.to_string(),
+            label: s.label.clone(),
+            name: s.name(),
+            display_name: s.display_name.clone(),
+        })
+        .collect();
+    speakers.sort_by_key(|s| speaker_order(&s.label));
     let audio = store
         .audio_files(mid)?
         .into_iter()
@@ -1434,8 +1548,28 @@ async fn get_meeting(state: State<'_, AppState>, id: String) -> CmdResult<Meetin
         source: m.source.as_str(),
         notes: m.notes,
         segments,
+        speakers,
         audio,
     })
+}
+
+/// Name (or, with an empty name, un-name) a diarized speaker of a meeting.
+#[tauri::command]
+async fn rename_speaker(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    speaker_id: String,
+    name: Option<String>,
+) -> CmdResult<()> {
+    let mid = parse_meeting(&meeting_id)?;
+    let sid: Id<Speaker> = speaker_id.parse().map_err(|_| CmdError::from("invalid speaker id"))?;
+    if name.as_deref().is_some_and(|n| n.chars().count() > 80) {
+        return Err(CmdError::from("Name is too long (80 characters at most)"));
+    }
+    if !state.store().rename_speaker(mid, sid, name.as_deref())? {
+        return Err(CmdError::from("speaker not found"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1564,6 +1698,17 @@ pub struct RecordingInfoDto {
     pub ffmpeg: Option<String>,
     pub screen_supported: bool,
     pub video_dir: String,
+    pub diarize: DiarizeInfoDto,
+}
+
+/// Speaker detection model state for Settings → Recording.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiarizeInfoDto {
+    pub model: &'static str,
+    pub name: &'static str,
+    pub size_bytes: u64,
+    pub installed: bool,
 }
 
 #[tauri::command]
@@ -1579,7 +1724,19 @@ async fn recording_info(state: State<'_, AppState>) -> CmdResult<RecordingInfoDt
         ffmpeg: dint_exec::find_on_path("ffmpeg").map(|p| p.display().to_string()),
         screen_supported: screen::SUPPORTED,
         video_dir: video_dir(&state).display().to_string(),
+        diarize: diarize_info(&state),
     })
+}
+
+fn diarize_info(state: &AppState) -> DiarizeInfoDto {
+    let id = dint_engine::default_diarize_model_id();
+    let m = dint_engine::diarize::find(id).expect("default diarization model in catalog");
+    DiarizeInfoDto {
+        model: m.id,
+        name: m.name,
+        size_bytes: m.size_bytes,
+        installed: dint_engine::is_installed(&state.dirs.models(), id),
+    }
 }
 
 module_commands!(
@@ -1588,6 +1745,7 @@ module_commands!(
     meeting_pause,
     meeting_status,
     get_meeting,
+    rename_speaker,
     update_meeting,
     delete_meeting,
     import_audio,
@@ -1746,7 +1904,7 @@ mod tests {
             speaker: None,
         };
         let mid: Id<Meeting> = Id::new();
-        let merged = merge_track_segments(
+        let (_, merged) = merge_with_speakers(
             mid,
             vec![
                 (Track::Microphone, vec![seg(0, 2_000, "hi"), seg(5_000, 6_000, "fine")]),
@@ -1759,11 +1917,70 @@ mod tests {
         let labels: Vec<_> = merged.iter().map(|s| track_label(s.track)).collect();
         assert_eq!(labels[0].as_deref(), Some("Me"));
         assert_eq!(labels[1].as_deref(), Some("Others"));
-        assert_eq!(summary_transcript(&merged), "Me: hi\nOthers: how are you\nOthers: ok\nMe: fine");
-        let mic_only =
-            merge_track_segments(mid, vec![(Track::Microphone, vec![seg(0, 1, "a"), seg(1, 2, "b")])]);
-        assert_eq!(summary_transcript(&mic_only), "a\nb");
-        assert_eq!(summary_transcript(&[]), "");
+        assert_eq!(summary_transcript(&merged, &[]), "Me: hi\nOthers: how are you\nOthers: ok\nMe: fine");
+        let (_, mic_only) =
+            merge_with_speakers(mid, vec![(Track::Microphone, vec![seg(0, 1, "a"), seg(1, 2, "b")])]);
+        assert_eq!(summary_transcript(&mic_only, &[]), "a\nb");
+        assert_eq!(summary_transcript(&[], &[]), "");
+    }
+
+    #[test]
+    fn diarized_system_track_gets_speakers() {
+        let seg = |a, b, t: &str| dint_plugin::TranscribedSegment {
+            start_ms: a,
+            end_ms: b,
+            text: t.into(),
+            speaker: None,
+        };
+        let turn = |start_ms, end_ms, speaker| dint_engine::SpeakerTurn { start_ms, end_ms, speaker };
+        let mut system =
+            vec![seg(1_000, 3_000, "hello"), seg(4_000, 6_000, "hi there"), seg(7_000, 8_000, "bye")];
+        // The model's speaker 2 talks first; labels follow order of appearance.
+        label_speakers(&mut system, &[turn(900, 3_100, 2), turn(3_900, 6_200, 1), turn(6_900, 8_000, 2)]);
+        let labels: Vec<_> = system.iter().map(|s| s.speaker.as_deref()).collect();
+        assert_eq!(labels, [Some("S1"), Some("S2"), Some("S1")]);
+
+        let mid: Id<Meeting> = Id::new();
+        let (speakers, merged) = merge_with_speakers(
+            mid,
+            vec![(Track::Microphone, vec![seg(3_200, 3_800, "me too")]), (Track::System, system)],
+        );
+        assert_eq!(speakers.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["S1", "S2"]);
+        assert!(speakers.iter().all(|s| s.meeting == mid));
+        assert_eq!(
+            summary_transcript(&merged, &speakers),
+            "Speaker 1: hello\nMe: me too\nSpeaker 2: hi there\nSpeaker 1: bye"
+        );
+        let named: Vec<Speaker> = speakers
+            .iter()
+            .map(|s| Speaker { display_name: (s.label == "S2").then(|| "Bob".into()), ..s.clone() })
+            .collect();
+        assert_eq!(segment_label(&merged[2], &named).as_deref(), Some("Bob"));
+        assert_eq!(segment_label(&merged[1], &named).as_deref(), Some("Me"));
+    }
+
+    #[test]
+    fn single_voice_is_not_split() {
+        let mut segs = vec![dint_plugin::TranscribedSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "solo".into(),
+            speaker: None,
+        }];
+        label_speakers(&mut segs, &[dint_engine::SpeakerTurn { start_ms: 0, end_ms: 1_000, speaker: 3 }]);
+        assert_eq!(segs[0].speaker, None);
+        label_speakers(&mut segs, &[]);
+        assert_eq!(segs[0].speaker, None);
+        let (speakers, merged) = merge_with_speakers(Id::new(), vec![(Track::System, segs)]);
+        assert!(speakers.is_empty());
+        assert_eq!(segment_label(&merged[0], &speakers).as_deref(), Some("Others"));
+    }
+
+    #[test]
+    fn speaker_labels_sort_naturally() {
+        let mut v = vec!["S10", "S2", "S1"];
+        v.sort_by_key(|l| speaker_order(l));
+        assert_eq!(v, ["S1", "S2", "S10"]);
     }
 
     #[test]

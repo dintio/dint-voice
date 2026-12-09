@@ -75,10 +75,12 @@ fn render(m: &MeetingExport, title: &str) -> String {
     let _ = writeln!(s, "## Transcript\n");
     for seg in m.segments.iter().filter(|s| s.state != SegmentState::Tentative) {
         let secs = seg.start_ms / 1000;
-        let who = match seg.track {
-            Track::Microphone => "Me",
-            Track::System => "Others",
-            Track::Mixed => "Speaker",
+        let speaker = seg.speaker.and_then(|id| m.speakers.iter().find(|s| s.id == id));
+        let who = match (speaker, seg.track) {
+            (Some(s), _) => s.name(),
+            (None, Track::Microphone) => "Me".into(),
+            (None, Track::System) => "Others".into(),
+            (None, Track::Mixed) => "Speaker".into(),
         };
         let _ = writeln!(s, "**[{:02}:{:02}] {who}:** {}\n", secs / 60, secs % 60, seg.text.trim());
     }
@@ -114,10 +116,30 @@ mod tests {
             text: "Goedemorgen".into(),
             state: SegmentState::Final,
         };
-        let export = MeetingExport { meeting, segments: vec![seg], summary: Some("Kort.".into()) };
+        let anna = Speaker {
+            id: Id::new(),
+            meeting: meeting.id,
+            label: "S1".into(),
+            display_name: Some("Anna".into()),
+        };
+        let seg2 = Segment {
+            id: Id::new(),
+            track: Track::System,
+            speaker: Some(anna.id),
+            start_ms: 70_000,
+            text: "Hoi".into(),
+            ..seg.clone()
+        };
+        let export = MeetingExport {
+            meeting,
+            segments: vec![seg, seg2],
+            summary: Some("Kort.".into()),
+            speakers: vec![anna],
+        };
         MarkdownExporter { folder: dir.path().into() }.export(&export).unwrap();
         let body = std::fs::read_to_string(dir.path().join("2026-12-09 Weekstart- plan-Q1.md")).unwrap();
         assert!(body.contains("## Summary\n\nKort."));
         assert!(body.contains("**[01:05] Me:** Goedemorgen"));
+        assert!(body.contains("**[01:10] Anna:** Hoi"));
     }
 }

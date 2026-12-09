@@ -185,6 +185,10 @@ pub struct MeetingExport {
     pub meeting: dint_core::Meeting,
     pub segments: Vec<dint_core::Segment>,
     pub summary: Option<String>,
+    /// Diarized speakers referenced by `segments[].speaker` (empty when the
+    /// meeting was not split into speakers).
+    #[serde(default)]
+    pub speakers: Vec<dint_core::Speaker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

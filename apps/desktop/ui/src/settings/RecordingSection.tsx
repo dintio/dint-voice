@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type Settings } from "../api";
+import { listen } from "@tauri-apps/api/event";
+import { api, errorText, type DownloadProgress, type Settings } from "../api";
 import {
+  DIARIZE_KEY,
   LIVE_TRANSCRIPT_KEY,
   MIC_DEVICE_KEY,
   SYSTEM_AUDIO_KEY,
@@ -10,11 +12,13 @@ import {
 } from "../api/meetings";
 import { formatBytes, mediaApi, type StorageInfo } from "../api/media";
 import { Switch } from "../pages/Plugins";
+import { UpdateProgress } from "../components/UpdateBanner";
 
 const KEYS = [
   MIC_DEVICE_KEY,
   SYSTEM_AUDIO_KEY,
   LIVE_TRANSCRIPT_KEY,
+  DIARIZE_KEY,
   "retention.audio_days",
   "retention.video_days",
   "recording.min_free_mb_audio",
@@ -37,6 +41,39 @@ export function RecordingSection() {
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+
+  // Progress of the speaker-detection model download (shared `model-download` event).
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<DownloadProgress>("model-download", (e) => {
+      if (e.payload.model !== info?.diarize.model) return;
+      if (e.payload.done) {
+        setProgress(null);
+        if (e.payload.error) setError(`Download failed: ${e.payload.error}`);
+        meetingsApi.info().then(setInfo).catch(() => {});
+      } else {
+        setProgress(e.payload);
+      }
+    }).then((u) => (disposed ? u() : (unlisten = u)));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [info?.diarize.model]);
+
+  const downloadDiarize = async () => {
+    if (!info) return;
+    try {
+      setError(null);
+      setProgress({ model: info.diarize.model, downloaded: 0, total: null, done: false, error: null });
+      await api.downloadModel(info.diarize.model);
+    } catch (e) {
+      setProgress(null);
+      setError(errorText(e));
+    }
+  };
 
   useEffect(() => {
     api.getSettings(KEYS).then(setS).catch((e) => setError(errorText(e)));
@@ -114,6 +151,34 @@ export function RecordingSection() {
           <Switch label="Live transcript" checked={s[LIVE_TRANSCRIPT_KEY] !== false} onChange={(v: boolean) => set(LIVE_TRANSCRIPT_KEY, v)} />
         </div>
         <div className="muted small">Draft text during the meeting; the accurate transcript replaces it when the meeting ends.</div>
+        <div className="setting-row">
+          <span>Detect speakers</span>
+          <Switch label="Detect speakers" checked={s[DIARIZE_KEY] !== false} onChange={(v: boolean) => set(DIARIZE_KEY, v)} />
+        </div>
+        {info && s[DIARIZE_KEY] !== false && (
+          <div className="setting-row">
+            <span className="muted small">
+              {info.diarize.installed
+                ? `${info.diarize.name}: installed.`
+                : `Needs the ${info.diarize.name} model (${formatBytes(info.diarize.sizeBytes)}).`}
+            </span>
+            {!info.diarize.installed &&
+              (progress ? (
+                <button className="btn ghost small" onClick={() => api.cancelDownload()}>
+                  Cancel
+                </button>
+              ) : (
+                <button className="btn small primary" onClick={downloadDiarize}>
+                  Download
+                </button>
+              ))}
+          </div>
+        )}
+        {progress && <UpdateProgress downloaded={progress.downloaded} total={progress.total} />}
+        <div className="muted small">
+          Splits the other participants (system audio, or an imported file) into Speaker 1, Speaker 2, … after the
+          meeting. Runs on this computer; you can rename speakers in the transcript.
+        </div>
       </div>
 
       <h2 className="section-title">Storage</h2>

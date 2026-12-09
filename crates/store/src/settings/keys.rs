@@ -335,6 +335,9 @@ pub static RECORDING_PAUSE_KEEP_SOURCES_S: SettingKey<u32> =
 pub static RECORDING_SYSTEM_AUDIO: SettingKey<bool> = SettingKey::device("recording.system_audio", yes);
 /// Draft transcript while a meeting records.
 pub static MEETINGS_LIVE_TRANSCRIPT: SettingKey<bool> = SettingKey::device("meetings.live_transcript", yes);
+/// Split the other participants into speakers after a meeting (needs the
+/// diarization model; nothing happens until it is downloaded).
+pub static MEETINGS_DIARIZE: SettingKey<bool> = SettingKey::device("meetings.diarize", yes);
 pub static RECORDING_MIN_FREE_MB_AUDIO: SettingKey<u64> =
     SettingKey::device("recording.min_free_mb_audio", || 200);
 pub static RECORDING_MIN_FREE_MB_VIDEO: SettingKey<u64> =
@@ -459,6 +462,7 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &RECORDING_PAUSE_KEEP_SOURCES_S,
     &RECORDING_SYSTEM_AUDIO,
     &MEETINGS_LIVE_TRANSCRIPT,
+    &MEETINGS_DIARIZE,
     &RECORDING_MIN_FREE_MB_AUDIO,
     &RECORDING_MIN_FREE_MB_VIDEO,
     &RECORDING_SILENCE_WARNING_S,

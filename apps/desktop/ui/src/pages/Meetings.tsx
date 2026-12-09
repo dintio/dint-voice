@@ -13,6 +13,7 @@ import {
   type LiveTranscriptEvent,
   type MeetingDetail,
   type MeetingStatus,
+  type Speaker,
 } from "../api/meetings";
 import { timecode } from "../api/media";
 import { LevelMeter } from "../components/LevelMeter";
@@ -322,6 +323,9 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
               <div className="meeting-notes selectable">{m.notes}</div>
             </div>
           )}
+          {m.speakers.length > 0 && m.status !== "processing" && (
+            <SpeakerNames meetingId={m.id} speakers={m.speakers} onSaved={load} onError={(e) => setError(errorText(e))} />
+          )}
           <div className="card">
             <h2 className="section-title">Transcript</h2>
             {m.status === "processing" ? (
@@ -333,5 +337,51 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
         </div>
       )}
     </section>
+  );
+}
+
+/** Rename the diarized speakers of a meeting ("Speaker 1" → "Anna"). */
+function SpeakerNames(props: {
+  meetingId: string;
+  speakers: Speaker[];
+  onSaved: () => void;
+  onError: (e: unknown) => void;
+}) {
+  const [names, setNames] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setNames(Object.fromEntries(props.speakers.map((s) => [s.id, s.displayName ?? ""])));
+  }, [props.speakers]);
+
+  const save = async (s: Speaker) => {
+    const name = (names[s.id] ?? "").trim();
+    if (name === (s.displayName ?? "")) return;
+    try {
+      await meetingsApi.renameSpeaker(props.meetingId, s.id, name);
+      props.onSaved();
+    } catch (e) {
+      props.onError(e);
+    }
+  };
+
+  return (
+    <div className="card">
+      <h2 className="section-title">Speakers</h2>
+      {props.speakers.map((s, i) => (
+        <label key={s.id} className="setting-row">
+          <span>Speaker {s.label.replace(/^S/, "") || i + 1}</span>
+          <input
+            value={names[s.id] ?? ""}
+            placeholder="Name"
+            maxLength={80}
+            onChange={(e) => setNames((n) => ({ ...n, [s.id]: e.target.value }))}
+            onBlur={() => save(s)}
+            onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+            aria-label={`Name of speaker ${s.label}`}
+          />
+        </label>
+      ))}
+      <div className="muted small">Detected from the voices of the other participants. Names are stored on this computer only.</div>
+    </div>
   );
 }

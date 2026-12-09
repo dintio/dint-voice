@@ -181,6 +181,38 @@ pub struct Speaker {
     pub display_name: Option<String>,
 }
 
+impl Speaker {
+    /// Name to show: the user's name, else "Speaker N" for a label "SN",
+    /// else the raw label.
+    pub fn name(&self) -> String {
+        if let Some(n) = self.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            return n.to_owned();
+        }
+        match self.label.strip_prefix('S').filter(|n| n.parse::<u32>().is_ok()) {
+            Some(n) => format!("Speaker {n}"),
+            None => self.label.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+
+    #[test]
+    fn speaker_names() {
+        let mut s = Speaker { id: Id::new(), meeting: Id::new(), label: "S2".into(), display_name: None };
+        assert_eq!(s.name(), "Speaker 2");
+        s.display_name = Some("  ".into());
+        assert_eq!(s.name(), "Speaker 2");
+        s.display_name = Some(" Anna ".into());
+        assert_eq!(s.name(), "Anna");
+        s.display_name = None;
+        s.label = "Sam".into();
+        assert_eq!(s.name(), "Sam");
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictionaryEntry {
     pub id: Id<DictionaryEntry>,

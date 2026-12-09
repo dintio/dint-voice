@@ -13,7 +13,8 @@ Working in the desktop app today:
 - **Text pipeline**: filler-word cleanup, personal dictionary and snippets (CSV import/export), simple voice commands ("send it", "press enter")
 - **Voice modes**: per app or website, pick language, speech engine, processors and an optional AI prompt (email, code, chat, meeting notes...); TOML import/export
 - **Any LLM** for cleanup, auto-correction and summaries: OpenAI, OpenRouter, Groq, Anthropic, LiteLLM, any OpenAI-compatible server, local models (Ollama, LM Studio), or [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental, see the warning below)
-- **Meetings**: record the microphone, import audio files (drag and drop), transcribe, summarise, export as Markdown, text, SRT, WebVTT or JSON; crash-safe recording with recovery. System-audio capture is not there yet.
+- **Meetings**: record the microphone and system audio (the other participants, no bot joins) as separate tracks, import audio files (drag and drop), transcribe, summarise, export as Markdown, text, SRT, WebVTT or JSON; crash-safe recording with recovery
+- **Speaker detection** (on-device, opt-out): the other participants are split into Speaker 1, Speaker 2, … (up to 8) with [Nemotron 3 Diarization](https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf); rename them per meeting. Labels are per meeting; voices are not remembered across meetings.
 - **Screen recording** (macOS, ScreenCaptureKit; needs `ffmpeg`) with playback in the app
 - **History and search**: full-text search over dictations and meetings (diacritics-insensitive), versions of edited dictations
 - **Sync** (opt-in): resumable upload queue to your own server or a synced folder
@@ -21,7 +22,7 @@ Working in the desktop app today:
 - **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
 - Tray app, autostart (off by default), notifications with quiet hours, redacted diagnostics bundle, signed auto-updates
 
-Planned: system audio from calls (no bot joins), screen-aware auto-correction, phone app with QR pairing over [iroh](https://github.com/n0-computer/iroh), self-hosted Dint Server for teams, text-to-speech.
+Planned: recognising voices across meetings (opt-in), per-app audio capture, screen-aware auto-correction, phone app with QR pairing over [iroh](https://github.com/n0-computer/iroh), self-hosted Dint Server for teams, text-to-speech.
 
 Stack: Rust, [Tauri 2](https://tauri.app) + React/TypeScript (desktop), Expo/React Native + Rust core (mobile, planned), axum (server, planned).
 

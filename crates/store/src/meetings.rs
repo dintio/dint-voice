@@ -181,6 +181,7 @@ impl Store {
     }
 
     /// Replace the live transcript with the accurate post-recording pass, atomically.
+    /// Keeps the meeting's speakers (see [`Self::replace_with_final_transcript`]).
     pub fn replace_with_final_segments(&self, meeting: Id<Meeting>, segments: &[Segment]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [key(meeting)])?;
@@ -191,6 +192,79 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replace the transcript and its speakers, atomically. A speaker whose
+    /// label already exists keeps its stored id and display name (a re-run
+    /// does not lose names the user typed); segments are re-pointed to it.
+    /// Speakers no longer used are removed. Returns the meeting's speakers.
+    pub fn replace_with_final_transcript(
+        &self,
+        meeting: Id<Meeting>,
+        speakers: &[Speaker],
+        segments: &[Segment],
+    ) -> Result<Vec<Speaker>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing = self.speakers(meeting)?;
+        let mut stored: Vec<Speaker> = Vec::with_capacity(speakers.len());
+        let mut remap: Vec<(Id<Speaker>, Id<Speaker>)> = Vec::new();
+        for s in speakers {
+            debug_assert_eq!(s.meeting, meeting);
+            match existing.iter().find(|e| e.label == s.label) {
+                Some(e) => {
+                    remap.push((s.id, e.id));
+                    stored.push(Speaker {
+                        display_name: e.display_name.clone().or_else(|| s.display_name.clone()),
+                        ..e.clone()
+                    });
+                }
+                None => stored.push(s.clone()),
+            }
+        }
+        tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [key(meeting)])?;
+        for e in existing.iter().filter(|e| !stored.iter().any(|s| s.id == e.id)) {
+            tx.execute("DELETE FROM speakers WHERE id = ?1", [key(e.id)])?;
+        }
+        for s in &stored {
+            self.upsert_speaker(s)?;
+        }
+        for seg in segments {
+            debug_assert_eq!(seg.meeting, meeting);
+            debug_assert_eq!(seg.state, SegmentState::Final);
+            let speaker =
+                seg.speaker.map(|id| remap.iter().find(|(from, _)| *from == id).map_or(id, |r| r.1));
+            self.upsert_segment(&Segment { speaker, ..seg.clone() })?;
+        }
+        tx.commit()?;
+        stored.sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(stored)
+    }
+
+    /// Speakers of a meeting, ordered by label.
+    pub fn speakers(&self, meeting: Id<Meeting>) -> Result<Vec<Speaker>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, meeting_id, label, display_name FROM speakers WHERE meeting_id = ?1 ORDER BY label",
+        )?;
+        let rows = stmt.query_map([key(meeting)], |r| {
+            Ok(Speaker {
+                id: get_id(r, 0)?,
+                meeting: get_id(r, 1)?,
+                label: r.get(2)?,
+                display_name: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Error::from)
+    }
+
+    /// Set (or clear, with `None` or an empty name) a speaker's display name.
+    /// Returns false when the speaker does not belong to `meeting`.
+    pub fn rename_speaker(&self, meeting: Id<Meeting>, id: Id<Speaker>, name: Option<&str>) -> Result<bool> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let n = self.conn.execute(
+            "UPDATE speakers SET display_name = ?1 WHERE id = ?2 AND meeting_id = ?3",
+            params![name, key(id), key(meeting)],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn segments(&self, meeting: Id<Meeting>) -> Result<Vec<Segment>> {
@@ -291,6 +365,46 @@ pub(crate) mod tests {
         ];
         s.replace_with_final_segments(m.id, &finals).unwrap();
         assert_eq!(s.segments(m.id).unwrap(), finals);
+    }
+
+    fn speaker(m: Id<Meeting>, label: &str) -> Speaker {
+        Speaker { id: Id::new(), meeting: m, label: label.into(), display_name: None }
+    }
+
+    #[test]
+    fn final_transcript_with_speakers_keeps_names_across_reruns() {
+        let s = Store::open_in_memory().unwrap();
+        let m = meeting();
+        s.insert_meeting(&m).unwrap();
+        let (s1, s2) = (speaker(m.id, "S1"), speaker(m.id, "S2"));
+        let mut a = segment(m.id, 0, "Hallo", SegmentState::Final);
+        a.speaker = Some(s1.id);
+        let mut b = segment(m.id, 1000, "Hoi", SegmentState::Final);
+        b.speaker = Some(s2.id);
+        let stored = s.replace_with_final_transcript(m.id, &[s1.clone(), s2.clone()], &[a, b]).unwrap();
+        assert_eq!(stored, vec![s1.clone(), s2.clone()]);
+        assert_eq!(s.speakers(m.id).unwrap(), stored);
+        assert!(s.rename_speaker(m.id, s1.id, Some(" Anna ")).unwrap());
+        assert!(!s.rename_speaker(meeting().id, s1.id, Some("x")).unwrap(), "wrong meeting");
+
+        // Re-run: new ids, only S1 is still present. S1 keeps id and name; S2 goes.
+        let s1b = speaker(m.id, "S1");
+        let mut c = segment(m.id, 0, "Hallo allemaal", SegmentState::Final);
+        c.speaker = Some(s1b.id);
+        let stored = s.replace_with_final_transcript(m.id, &[s1b], &[c]).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, s1.id);
+        assert_eq!(stored[0].display_name.as_deref(), Some("Anna"));
+        assert_eq!(s.speakers(m.id).unwrap(), stored);
+        let segs = s.segments(m.id).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].speaker, Some(s1.id), "segment re-pointed to the stored speaker");
+
+        assert!(s.rename_speaker(m.id, s1.id, Some("  ")).unwrap());
+        assert_eq!(s.speakers(m.id).unwrap()[0].display_name, None);
+        // No speakers at all clears them.
+        s.replace_with_final_transcript(m.id, &[], &[segment(m.id, 0, "x", SegmentState::Final)]).unwrap();
+        assert!(s.speakers(m.id).unwrap().is_empty());
     }
 
     #[test]

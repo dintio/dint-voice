@@ -139,9 +139,14 @@ pub fn default_model_id() -> &'static str {
     DEFAULT_MODEL
 }
 
-/// Looks up a catalog entry by id.
+/// Looks up a speech-model catalog entry by id.
 pub fn find(id: &str) -> Option<CatalogModel> {
     catalog().into_iter().find(|m| m.id == id)
+}
+
+/// Looks up any downloadable model (speech or diarization) by id.
+fn find_any(id: &str) -> Option<CatalogModel> {
+    find(id).or_else(|| crate::diarize::find(id))
 }
 
 /// Path where a model lives (whether or not it is installed).
@@ -152,12 +157,12 @@ pub fn model_path(models_dir: &Path, model: &CatalogModel) -> PathBuf {
 /// True when the model file is present with the expected size. (The SHA-256 is
 /// verified once at download time, not on every check.)
 pub fn is_installed(models_dir: &Path, id: &str) -> bool {
-    find(id).is_some_and(|m| {
+    find_any(id).is_some_and(|m| {
         fs::metadata(model_path(models_dir, &m)).is_ok_and(|md| md.is_file() && md.len() == m.size_bytes)
     })
 }
 
-/// Downloads a catalog model into `models_dir` and returns its path.
+/// Downloads a catalog model (speech or diarization) into `models_dir` and returns its path.
 ///
 /// Writes to `<file>.part`, verifies size and SHA-256, then renames atomically.
 /// A `.part` left by an interrupted or cancelled download is resumed with an
@@ -170,7 +175,7 @@ pub fn download(
     progress: &mut dyn FnMut(u64, Option<u64>),
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    let model = find(id).ok_or_else(|| PluginError::Failed(format!("unknown speech model '{id}'")))?;
+    let model = find_any(id).ok_or_else(|| PluginError::Failed(format!("unknown speech model '{id}'")))?;
     let target = model_path(models_dir, &model);
     if is_installed(models_dir, id) {
         progress(model.size_bytes, Some(model.size_bytes));
