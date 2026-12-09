@@ -175,7 +175,7 @@ pub fn download(
     progress: &mut dyn FnMut(u64, Option<u64>),
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    let model = find_any(id).ok_or_else(|| PluginError::Failed(format!("unknown speech model '{id}'")))?;
+    let model = find_any(id).ok_or_else(|| PluginError::Failed(format!("unknown model '{id}'")))?;
     let target = model_path(models_dir, &model);
     if is_installed(models_dir, id) {
         progress(model.size_bytes, Some(model.size_bytes));
@@ -384,7 +384,7 @@ mod tests {
     fn download_unknown_model_fails() {
         let dir = tempfile::tempdir().unwrap();
         let err = download(dir.path(), "nope", &mut |_, _| {}, &AtomicBool::new(false)).unwrap_err();
-        assert!(err.to_string().contains("unknown speech model"));
+        assert!(err.to_string().contains("unknown model"));
     }
 
     /// Minimal HTTP/1.1 server returning `body`; honours `Range: bytes=N-`.

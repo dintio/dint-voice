@@ -925,6 +925,9 @@ fn process_inner(
     // diarized speaker), then merged by time.
     let mut per_track = Vec::new();
     let mut failures = Vec::new();
+    // Whether speakers were actually detected on some track; when not (model
+    // missing, setting off, failure) the stored speakers are left alone.
+    let mut diarized = false;
     let tracks_total = audio.len();
     for (n, (track, path)) in audio.iter().enumerate() {
         let r = transcribe::load_16k(path).and_then(|samples| {
@@ -940,12 +943,16 @@ fn process_inner(
                         }),
                     );
                 })?;
+            clear_speakers(&mut segs);
             if let Some(dm) =
                 diarize_model.as_deref().filter(|_| *track != Track::Microphone && !segs.is_empty())
             {
                 // Best effort: without speakers the transcript is still useful.
-                match dint_engine::diarize::diarize(&state.dirs.models(), dm, &samples) {
-                    Ok(turns) => label_speakers(&mut segs, &turns),
+                match dint_engine::diarize::diarize(&state.dirs.models(), dm, &samples, None) {
+                    Ok(turns) => {
+                        label_speakers(&mut segs, &turns);
+                        diarized = true;
+                    }
                     Err(e) => {
                         tracing::warn!(meeting = %id, track = track.as_str(), "diarization failed: {e}")
                     }
@@ -965,8 +972,10 @@ fn process_inner(
         return Err(failures.pop().unwrap_or_else(|| "transcription failed".into()));
     }
     let (speakers, segments) = merge_with_speakers(id, per_track);
-    let speakers =
-        state.store().replace_with_final_transcript(id, &speakers, &segments).map_err(|e| e.to_string())?;
+    let speakers = state
+        .store()
+        .replace_with_final_transcript(id, diarized.then_some(&speakers[..]), &segments)
+        .map_err(|e| e.to_string())?;
     // Segments as stored (speaker ids may have been re-pointed to existing rows).
     let segments = state.store().segments(id).map_err(|e| e.to_string())?;
 
@@ -1084,12 +1093,21 @@ fn diarize_model(state: &AppState) -> Option<String> {
     dint_engine::is_installed(&state.dirs.models(), id).then(|| id.to_owned())
 }
 
+/// Speaker labels come from diarization only: an engine's own labels (cloud
+/// STT) would relabel "Me" or collide across tracks.
+fn clear_speakers(segs: &mut [dint_plugin::TranscribedSegment]) {
+    for s in segs {
+        s.speaker = None;
+    }
+}
+
 /// Set `speaker` ("S1", "S2", ...) on each segment from diarization turns.
 /// With fewer than two speakers nothing is labelled: one voice on the system
 /// track is just "Others".
 pub fn label_speakers(segs: &mut [dint_plugin::TranscribedSegment], turns: &[dint_engine::SpeakerTurn]) {
     let spans: Vec<(u64, u64)> = segs.iter().map(|s| (s.start_ms, s.end_ms)).collect();
     let assigned = dint_engine::assign_speakers(&spans, turns);
+    clear_speakers(segs);
     if assigned.iter().flatten().max().copied().unwrap_or(0) < 2 {
         return;
     }
@@ -1112,7 +1130,7 @@ pub fn merge_with_speakers(
             speakers.push(Speaker { id: Id::new(), meeting, label: label.clone(), display_name: None });
         }
     }
-    speakers.sort_by_key(|s| speaker_order(&s.label));
+    speakers.sort_by_key(|s| dint_store::speaker_order(&s.label));
     let segments = merge_labelled(meeting, per_track)
         .into_iter()
         .map(|(seg, label)| Segment {
@@ -1121,11 +1139,6 @@ pub fn merge_with_speakers(
         })
         .collect();
     (speakers, segments)
-}
-
-/// "S2" → 2, for natural ordering (S2 before S10).
-fn speaker_order(label: &str) -> (u32, String) {
-    (label.strip_prefix('S').and_then(|n| n.parse().ok()).unwrap_or(u32::MAX), label.to_owned())
 }
 
 /// Per-track transcripts merged into one final transcript ordered by time
@@ -1527,7 +1540,7 @@ async fn get_meeting(state: State<'_, AppState>, id: String) -> CmdResult<Meetin
             display_name: s.display_name.clone(),
         })
         .collect();
-    speakers.sort_by_key(|s| speaker_order(&s.label));
+    speakers.sort_by_key(|s| dint_store::speaker_order(&s.label));
     let audio = store
         .audio_files(mid)?
         .into_iter()
@@ -1563,10 +1576,17 @@ async fn rename_speaker(
 ) -> CmdResult<()> {
     let mid = parse_meeting(&meeting_id)?;
     let sid: Id<Speaker> = speaker_id.parse().map_err(|_| CmdError::from("invalid speaker id"))?;
-    if name.as_deref().is_some_and(|n| n.chars().count() > 80) {
-        return Err(CmdError::from("Name is too long (80 characters at most)"));
+    let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if let Some(n) = name {
+        // Names go into SRT/Markdown lines and the summary prompt verbatim.
+        if n.chars().any(char::is_control) {
+            return Err(CmdError::from("Name cannot contain line breaks or control characters"));
+        }
+        if n.chars().count() > 80 {
+            return Err(CmdError::from("Name is too long (80 characters at most)"));
+        }
     }
-    if !state.store().rename_speaker(mid, sid, name.as_deref())? {
+    if !state.store().rename_speaker(mid, sid, name)? {
         return Err(CmdError::from("speaker not found"));
     }
     Ok(())
@@ -1709,10 +1729,12 @@ pub struct DiarizeInfoDto {
     pub name: &'static str,
     pub size_bytes: u64,
     pub installed: bool,
+    /// A model download is running (shared slot with speech models).
+    pub downloading: bool,
 }
 
 #[tauri::command]
-async fn recording_info(state: State<'_, AppState>) -> CmdResult<RecordingInfoDto> {
+async fn recording_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RecordingInfoDto> {
     let mic_devices = dint_plugin::AudioSource::devices(&CpalMicrophone)
         .unwrap_or_default()
         .into_iter()
@@ -1724,11 +1746,11 @@ async fn recording_info(state: State<'_, AppState>) -> CmdResult<RecordingInfoDt
         ffmpeg: dint_exec::find_on_path("ffmpeg").map(|p| p.display().to_string()),
         screen_supported: screen::SUPPORTED,
         video_dir: video_dir(&state).display().to_string(),
-        diarize: diarize_info(&state),
+        diarize: diarize_info(&state, app.state::<crate::dictation::Runtime>().is_downloading()),
     })
 }
 
-fn diarize_info(state: &AppState) -> DiarizeInfoDto {
+fn diarize_info(state: &AppState, downloading: bool) -> DiarizeInfoDto {
     let id = dint_engine::default_diarize_model_id();
     let m = dint_engine::diarize::find(id).expect("default diarization model in catalog");
     DiarizeInfoDto {
@@ -1736,6 +1758,7 @@ fn diarize_info(state: &AppState) -> DiarizeInfoDto {
         name: m.name,
         size_bytes: m.size_bytes,
         installed: dint_engine::is_installed(&state.dirs.models(), id),
+        downloading,
     }
 }
 
@@ -1961,12 +1984,16 @@ mod tests {
 
     #[test]
     fn single_voice_is_not_split() {
+        // An engine label ("A") never survives: one voice is just "Others".
         let mut segs = vec![dint_plugin::TranscribedSegment {
             start_ms: 0,
             end_ms: 1_000,
             text: "solo".into(),
-            speaker: None,
+            speaker: Some("A".into()),
         }];
+        clear_speakers(&mut segs);
+        assert_eq!(segs[0].speaker, None);
+        segs[0].speaker = Some("A".into());
         label_speakers(&mut segs, &[dint_engine::SpeakerTurn { start_ms: 0, end_ms: 1_000, speaker: 3 }]);
         assert_eq!(segs[0].speaker, None);
         label_speakers(&mut segs, &[]);
@@ -1979,7 +2006,7 @@ mod tests {
     #[test]
     fn speaker_labels_sort_naturally() {
         let mut v = vec!["S10", "S2", "S1"];
-        v.sort_by_key(|l| speaker_order(l));
+        v.sort_by_key(|l| dint_store::speaker_order(l));
         assert_eq!(v, ["S1", "S2", "S10"]);
     }
 

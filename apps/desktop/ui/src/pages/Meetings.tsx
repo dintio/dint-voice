@@ -349,8 +349,19 @@ function SpeakerNames(props: {
 }) {
   const [names, setNames] = useState<Record<string, string>>({});
 
+  // Sync only entries whose stored name changed, so a reload after saving one
+  // speaker does not wipe what is being typed for another.
+  const stored = useRef<Record<string, string>>({});
   useEffect(() => {
-    setNames(Object.fromEntries(props.speakers.map((s) => [s.id, s.displayName ?? ""])));
+    setNames((cur) => {
+      const next: Record<string, string> = {};
+      for (const s of props.speakers) {
+        const name = s.displayName ?? "";
+        next[s.id] = s.id in cur && stored.current[s.id] === name ? cur[s.id] : name;
+      }
+      stored.current = Object.fromEntries(props.speakers.map((s) => [s.id, s.displayName ?? ""]));
+      return next;
+    });
   }, [props.speakers]);
 
   const save = async (s: Speaker) => {

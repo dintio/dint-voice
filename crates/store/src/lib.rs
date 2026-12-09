@@ -14,6 +14,7 @@ mod error;
 mod history;
 mod jobs;
 mod meetings;
+pub use meetings::speaker_order;
 mod paths;
 mod recordings;
 mod search;

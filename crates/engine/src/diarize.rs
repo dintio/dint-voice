@@ -52,10 +52,21 @@ fn failed(msg: impl Into<String>) -> PluginError {
     PluginError::Failed(msg.into())
 }
 
+/// Audio fed to the model per call. The stream API keeps memory bounded (a
+/// whole-file `run` builds the features of the entire recording at once,
+/// roughly 0.6 GB per hour); after `flush` the result equals a `run`.
+const FEED_SAMPLES: usize = 30 * crate::SAMPLE_RATE as usize;
+
 /// Diarize a whole recording of 16 kHz mono f32 audio with the installed
 /// model `id`. Loads the model for this call only (about 100 MB, well under a
-/// second); blocking, run it on a background thread. Turns are sorted by start.
-pub fn diarize(models_dir: &Path, id: &str, samples: &[f32]) -> Result<Vec<SpeakerTurn>> {
+/// second); blocking, run it on a background thread. Setting `cancel` aborts
+/// with an error. Turns are sorted by start.
+pub fn diarize(
+    models_dir: &Path,
+    id: &str,
+    samples: &[f32],
+    cancel: Option<&tc::CancelToken>,
+) -> Result<Vec<SpeakerTurn>> {
     let entry = find(id).ok_or_else(|| failed(format!("unknown diarization model '{id}'")))?;
     if !models::is_installed(models_dir, entry.id) {
         return Err(failed(format!("diarization model '{}' is not downloaded", entry.id)));
@@ -72,9 +83,19 @@ pub fn diarize(models_dir: &Path, id: &str, samples: &[f32]) -> Result<Vec<Speak
     let started = std::time::Instant::now();
     let mut session =
         model.diarize_session().map_err(|e| failed(format!("cannot start diarization: {e}")))?;
-    let raw = session
-        .run(samples, &tc::DiarizeOptions::default())
-        .map_err(|e| failed(format!("diarization with '{}' failed: {e}", entry.id)))?;
+    if let Some(c) = cancel {
+        session.set_cancel_token(c);
+    }
+    let err = |e: tc::Error| failed(format!("diarization with '{}' failed: {e}", entry.id));
+    let raw = if model.diarize_info().is_ok_and(|i| i.supports_streaming) {
+        let mut stream = session.stream(&tc::DiarizeOptions::default()).map_err(err)?;
+        for chunk in samples.chunks(FEED_SAMPLES) {
+            stream.feed(chunk).map_err(err)?;
+        }
+        stream.flush().map_err(err)?.segments
+    } else {
+        session.run(samples, &tc::DiarizeOptions::default()).map_err(err)?
+    };
     let turns = to_turns(&raw);
     tracing::info!(
         model = entry.id,
@@ -109,9 +130,14 @@ pub fn speaker_count(turns: &[SpeakerTurn]) -> usize {
     ids.len()
 }
 
+/// A span no turn overlaps takes the nearest turn's speaker when that turn is
+/// at most this far away (speech just outside a detected turn).
+const NEAREST_MAX_GAP_MS: u64 = 2_000;
+
 /// For each `(start_ms, end_ms)` span, the speaker whose turns overlap it the
-/// most; `None` when no turn overlaps. Speakers are renumbered 1.. in order of
-/// first appearance among the assigned spans, so labels read naturally.
+/// most; without overlap, the nearest turn within [`NEAREST_MAX_GAP_MS`];
+/// else `None`. Speakers are renumbered 1.. in order of first appearance among
+/// the assigned spans, so labels read naturally.
 pub fn assign_speakers(spans: &[(u64, u64)], turns: &[SpeakerTurn]) -> Vec<Option<u32>> {
     let raw: Vec<Option<u32>> = spans
         .iter()
@@ -132,7 +158,14 @@ pub fn assign_speakers(spans: &[(u64, u64)], turns: &[SpeakerTurn]) -> Vec<Optio
                     best = Some((o, speaker));
                 }
             }
-            best.map(|(_, s)| s)
+            best.map(|(_, s)| s).or_else(|| {
+                turns
+                    .iter()
+                    .map(|t| (if t.end_ms <= start { start - t.end_ms } else { t.start_ms - end }, t.speaker))
+                    .filter(|(gap, _)| *gap <= NEAREST_MAX_GAP_MS)
+                    .min()
+                    .map(|(_, s)| s)
+            })
         })
         .collect();
     let mut order: Vec<u32> = Vec::new();
@@ -178,9 +211,9 @@ mod tests {
     #[test]
     fn errors_are_clear() {
         let dir = tempfile::tempdir().unwrap();
-        let e = diarize(dir.path(), "nope", &[0.0; 10]).unwrap_err().to_string();
+        let e = diarize(dir.path(), "nope", &[0.0; 10], None).unwrap_err().to_string();
         assert!(e.contains("unknown diarization model"), "{e}");
-        let e = diarize(dir.path(), default_diarize_model_id(), &[0.0; 10]).unwrap_err().to_string();
+        let e = diarize(dir.path(), default_diarize_model_id(), &[0.0; 10], None).unwrap_err().to_string();
         assert!(e.contains("not downloaded"), "{e}");
     }
 
@@ -198,6 +231,14 @@ mod tests {
         let turns = [turn(0, 4000, 1), turn(4000, 9000, 2), turn(9000, 12_000, 1)];
         let spans = [(500, 3500), (3000, 8000), (8500, 11_000), (20_000, 21_000)];
         assert_eq!(assign_speakers(&spans, &turns), vec![Some(1), Some(2), Some(1), None]);
+    }
+
+    #[test]
+    fn spans_without_overlap_take_the_nearest_close_turn() {
+        let turns = [turn(0, 1000, 1), turn(5000, 6000, 2)];
+        // 1.5 s after speaker 1; 0.5 s before speaker 2; 2.5 s after speaker 2.
+        let spans = [(2500, 2600), (4000, 4500), (8500, 8600)];
+        assert_eq!(assign_speakers(&spans, &turns), vec![Some(1), Some(2), None]);
     }
 
     #[test]

@@ -59,7 +59,7 @@ fn tells_two_voices_apart() {
         audio.extend_from_slice(&gap);
     }
 
-    let turns = diarize(&dir, default_diarize_model_id(), &audio).expect("diarize");
+    let turns = diarize(&dir, default_diarize_model_id(), &audio, None).expect("diarize");
     println!("turns: {turns:?}");
     assert!(speaker_count(&turns) >= 2, "expected two speakers, got {turns:?}");
     let assigned = assign_speakers(&spans, &turns);

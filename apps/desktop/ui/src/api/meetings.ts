@@ -120,7 +120,7 @@ export interface RecordingInfo {
   screenSupported: boolean;
   videoDir: string;
   /** Speaker detection model. */
-  diarize: { model: string; name: string; sizeBytes: number; installed: boolean };
+  diarize: { model: string; name: string; sizeBytes: number; installed: boolean; downloading: boolean };
 }
 
 export interface ScreenTarget {

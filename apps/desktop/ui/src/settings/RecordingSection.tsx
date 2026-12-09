@@ -163,7 +163,7 @@ export function RecordingSection() {
                 : `Needs the ${info.diarize.name} model (${formatBytes(info.diarize.sizeBytes)}).`}
             </span>
             {!info.diarize.installed &&
-              (progress ? (
+              (progress || info.diarize.downloading ? (
                 <button className="btn ghost small" onClick={() => api.cancelDownload()}>
                   Cancel
                 </button>

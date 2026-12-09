@@ -149,9 +149,11 @@ Newline-delimited **JSON-RPC 2.0** over stdin/stdout. One request at a time. Wri
 | `command.match` | `{ text, context }` | `{ action }` or `{ action: null }` |
 | `llm.models` | `{}` | `{ models: [{ id, name, vision, languages, streaming }] }` |
 | `llm.complete` | `{ model, messages, max_tokens, temperature, json_schema }` | `{ text, model }` |
-| `export.meeting` | `{ meeting, segments, summary }` | `{}` |
+| `export.meeting` | `{ meeting, segments, summary, speakers }` | `{}` |
 | `event` | event object, e.g. `{ "type": "dictation.finished", ... }` | `{}` |
 | `shutdown` | `{}` | `{}`, then exit |
+
+In `export.meeting`, `speakers` lists the meeting's detected speakers (`{ id, meeting, label, display_name }`, label `S1`, `S2`, …); a segment's `speaker` is one of their ids. `display_name` is what the user typed, so exporter plugins receive those names. Older plugins can ignore the field.
 
 `context` is `{ mode: "dictation" | "meeting" | "command", language, target: { id, name, window_title, url_host }, text_before }`.
 

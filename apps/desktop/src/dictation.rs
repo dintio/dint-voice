@@ -196,6 +196,11 @@ impl Runtime {
     }
 
     /// (Re)apply settings: dictation config and the global shortcut.
+    /// A model download (speech or diarization; one at a time) is running.
+    pub fn is_downloading(&self) -> bool {
+        lock(&self.download_cancel).is_some()
+    }
+
     pub fn apply(&self, app: &AppHandle) {
         let state = app.state::<AppState>();
         let p = prefs(&state);
@@ -341,7 +346,7 @@ fn setup(app: &AppHandle) -> DictationSetup {
                 default: m.id == dint_engine::default_model_id(),
             })
             .collect(),
-        downloading: lock(&runtime.download_cancel).is_some(),
+        downloading: runtime.is_downloading(),
     }
 }
 
