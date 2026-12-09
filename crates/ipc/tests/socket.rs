@@ -161,6 +161,8 @@ fn not_running_without_an_instance() {
 
 fn raw(handle: &ServerHandle) -> BufReader<Stream> {
     let stream = Stream::connect(handle.endpoint_name()).unwrap();
+    // Windows named pipes have no I/O timeouts (Unsupported).
+    #[cfg(unix)]
     stream.set_recv_timeout(Some(T)).unwrap();
     BufReader::new(stream)
 }
@@ -232,6 +234,8 @@ fn oversized_messages_are_rejected_and_the_connection_closed() {
     assert!(IpcClient::for_data_dir(dir.path()).call(ControlRequest::Status, T).is_ok());
 }
 
+// The idle timeout needs socket I/O timeouts, which Windows named pipes lack.
+#[cfg(unix)]
 #[test]
 fn idle_connections_are_closed() {
     let dir = tempfile::tempdir().unwrap();
@@ -276,6 +280,8 @@ fn concurrent_clients() {
     assert_eq!(api.calls().len(), 80);
 }
 
+// Relies on the idle timeout freeing the slot (Unix only, see above).
+#[cfg(unix)]
 #[test]
 fn connection_limit_queues_instead_of_failing() {
     let dir = tempfile::tempdir().unwrap();

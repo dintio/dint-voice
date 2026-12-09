@@ -9,9 +9,9 @@ use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use interprocess::local_socket::traits::Listener as _;
 #[cfg(unix)]
 use interprocess::local_socket::traits::StreamCommon as _;
-use interprocess::local_socket::traits::{Listener as _, Stream as _};
 use interprocess::local_socket::{Listener, Stream};
 use serde_json::Value;
 
@@ -259,12 +259,25 @@ impl ServerHandle {
     fn stop_now(&mut self) {
         let Some(accept) = self.accept.take() else { return };
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept with a throw-away connection.
-        if let Ok(name) = self.endpoint.name() {
-            let _ = Stream::connect(name);
+        // Wake the blocking accept with throw-away connections. One attempt is not enough:
+        // a Windows pipe can be briefly busy (no free instance), so retry until the thread
+        // ends, and never wait forever (that would hang app shutdown).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !accept.is_finished() && std::time::Instant::now() < deadline {
+            if let Ok(name) = self.endpoint.name() {
+                let _ = interprocess::local_socket::ConnectOptions::new()
+                    .name(name)
+                    .wait_mode(interprocess::ConnectWaitMode::Timeout(Duration::from_millis(100)))
+                    .connect_sync();
+            }
+            thread::sleep(Duration::from_millis(10));
         }
-        if accept.join().is_err() {
-            tracing::error!("ipc accept thread panicked");
+        if accept.is_finished() {
+            if accept.join().is_err() {
+                tracing::error!("ipc accept thread panicked");
+            }
+        } else {
+            tracing::warn!("ipc accept thread did not stop in time; detaching it");
         }
         self.lock.take();
     }
