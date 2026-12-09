@@ -209,9 +209,12 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // --- macOS panels -------------------------------------------------------------
+// The values below are pure so they are unit-tested on every platform; only
+// macOS uses them at runtime.
 
 /// Which floating surface a [`PanelConfig`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum PanelKind {
     /// Recording overlay: never key, above full-screen apps and the menu bar.
     Overlay,
@@ -223,6 +226,7 @@ pub enum PanelKind {
 /// AppKit configuration of a floating panel, as raw values so it can be
 /// unit-tested on every platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct PanelConfig {
     /// Bits OR-ed into the window's `styleMask`.
     pub style_mask: u64,
@@ -236,25 +240,33 @@ pub struct PanelConfig {
 }
 
 /// `NSWindowStyleMaskNonactivatingPanel`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const STYLE_NONACTIVATING_PANEL: u64 = 1 << 7;
 /// `NSWindowCollectionBehaviorCanJoinAllSpaces`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_CAN_JOIN_ALL_SPACES: u64 = 1 << 0;
 /// `NSWindowCollectionBehaviorStationary`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_STATIONARY: u64 = 1 << 4;
 /// `NSWindowCollectionBehaviorIgnoresCycle`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_IGNORES_CYCLE: u64 = 1 << 6;
 /// `NSWindowCollectionBehaviorFullScreenAuxiliary`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const BEHAVIOR_FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
 /// `NSPopUpMenuWindowLevel`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEVEL_POP_UP_MENU: i64 = 101;
 /// `kCGScreenSaverWindowLevel - 1`: above full-screen apps, below the
 /// screen saver.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEVEL_BELOW_SCREEN_SAVER: i64 = 1000 - 1;
 
 /// Panel settings for the overlay and the quick popup.
 ///
 /// The quick popup uses `becomes_key_only_if_needed = false` so a click on
 /// one of its buttons keeps it key (it is made key explicitly when shown).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const fn panel_config(kind: PanelKind) -> PanelConfig {
     let collection_behavior = BEHAVIOR_CAN_JOIN_ALL_SPACES
         | BEHAVIOR_FULL_SCREEN_AUXILIARY
@@ -283,6 +295,7 @@ pub const fn panel_config(kind: PanelKind) -> PanelConfig {
 /// Window level and Spaces behaviour for short-lived floating windows (the
 /// region picker): above full-screen apps on every Space, but still a normal
 /// key-capable window (pure; tested).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const fn floating_window_config() -> (i64, u64) {
     (
         LEVEL_POP_UP_MENU,
