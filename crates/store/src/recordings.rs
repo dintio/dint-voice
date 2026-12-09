@@ -46,17 +46,9 @@ impl RecordingState {
     }
 }
 
-text_enum! {
-    pub enum StopReason {
-        User = "user",
-        DiskFull = "disk_full",
-        AllSourcesLost = "all_sources_lost",
-        Sleep = "sleep",
-        Shutdown = "shutdown",
-        Error = "error",
-        Recovered = "recovered",
-    }
-}
+/// Why a session stopped: the same type (and text values) as the capture
+/// state machine, so no conversion is needed.
+pub use dint_core::StopReason;
 
 text_enum! {
     /// Kind of a recorded track. (Audio-only `dint_core::Track` maps onto the first three.)
@@ -66,6 +58,70 @@ text_enum! {
         Mixed = "mixed",
         Screen = "screen",
         Camera = "camera",
+    }
+}
+
+// --- the one place that converts between capture (`dint_core`) and store enums ---
+//
+// `RecordingState` and `TrackKind` stay separate types: core has an extra `Idle`
+// state that is never stored, and core spells the camera track `"webcam"` while
+// the `recording_tracks.kind` column says `"camera"`.
+
+impl TryFrom<dint_core::RecordingState> for RecordingState {
+    /// `Idle` has no row representation.
+    type Error = dint_core::RecordingState;
+
+    fn try_from(s: dint_core::RecordingState) -> std::result::Result<Self, Self::Error> {
+        use dint_core::RecordingState as C;
+        Ok(match s {
+            C::Idle => return Err(s),
+            C::Arming => Self::Arming,
+            C::Recording => Self::Recording,
+            C::Paused => Self::Paused,
+            C::Finalizing => Self::Finalizing,
+            C::Done => Self::Done,
+            C::Failed => Self::Failed,
+            C::Interrupted => Self::Interrupted,
+        })
+    }
+}
+
+impl From<RecordingState> for dint_core::RecordingState {
+    fn from(s: RecordingState) -> Self {
+        match s {
+            RecordingState::Arming => Self::Arming,
+            RecordingState::Recording => Self::Recording,
+            RecordingState::Paused => Self::Paused,
+            RecordingState::Finalizing => Self::Finalizing,
+            RecordingState::Done => Self::Done,
+            RecordingState::Failed => Self::Failed,
+            RecordingState::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+impl From<dint_core::TrackKind> for TrackKind {
+    fn from(k: dint_core::TrackKind) -> Self {
+        use dint_core::TrackKind as C;
+        match k {
+            C::Microphone => Self::Microphone,
+            C::System => Self::System,
+            C::Mixed => Self::Mixed,
+            C::Screen => Self::Screen,
+            C::Camera => Self::Camera,
+        }
+    }
+}
+
+impl From<TrackKind> for dint_core::TrackKind {
+    fn from(k: TrackKind) -> Self {
+        match k {
+            TrackKind::Microphone => Self::Microphone,
+            TrackKind::System => Self::System,
+            TrackKind::Mixed => Self::Mixed,
+            TrackKind::Screen => Self::Screen,
+            TrackKind::Camera => Self::Camera,
+        }
     }
 }
 
@@ -613,6 +669,31 @@ fn read_recording(r: &rusqlite::Row<'_>) -> rusqlite::Result<Recording> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_conversions_round_trip() {
+        for &c in dint_core::RecordingState::ALL {
+            match RecordingState::try_from(c) {
+                Ok(s) => {
+                    assert_eq!(s.as_str(), c.as_str());
+                    assert_eq!(dint_core::RecordingState::from(s), c);
+                }
+                Err(e) => assert_eq!(e, dint_core::RecordingState::Idle),
+            }
+        }
+        for &c in dint_core::TrackKind::ALL {
+            let s = TrackKind::from(c);
+            assert_eq!(dint_core::TrackKind::from(s), c);
+        }
+        assert_eq!(TrackKind::from(dint_core::TrackKind::Camera).as_str(), "camera");
+        // One StopReason type for both layers; the column check lists the same values.
+        for &r in StopReason::ALL {
+            assert!(
+                ["user", "disk_full", "all_sources_lost", "sleep", "shutdown", "error", "recovered"]
+                    .contains(&r.as_str())
+            );
+        }
+    }
     use crate::jobs::JobKind;
     use crate::meetings::tests::meeting;
 
