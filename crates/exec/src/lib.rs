@@ -113,7 +113,10 @@ pub fn approve_from_path(id: impl Into<ToolId>, name: &str, version: Option<Stri
 pub fn path_arg(path: &Path) -> OsString {
     let s = path.as_os_str();
     if s.as_encoded_bytes().first() == Some(&b'-') {
-        Path::new(".").join(path).into_os_string()
+        // `./` on every platform (Windows accepts `/` too).
+        let mut out = OsString::from("./");
+        out.push(s);
+        out
     } else {
         s.to_os_string()
     }
