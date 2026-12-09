@@ -11,6 +11,7 @@ import {
   type CameraDevice,
   type CameraStatus,
 } from "../api/media";
+import { ErrorNote } from "./ErrorNote";
 import { LevelMeter } from "./LevelMeter";
 
 const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
@@ -106,9 +107,9 @@ export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void
           )}
         </div>
       ) : (
-        <div className="setting-row">
-          <div className="btn-row">
-            <select value={device} onChange={(e) => setDevice(e.target.value)} disabled={!devices?.length}>
+        <div className="capture-row">
+          <div className="btn-row capture-selects">
+            <select className="capture-target" value={device} onChange={(e) => setDevice(e.target.value)} disabled={!devices?.length}>
               {devices === null && <option>Looking for cameras…</option>}
               {devices?.length === 0 && <option value="">No camera found</option>}
               {devices?.map((d) => (
@@ -129,7 +130,7 @@ export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void
               <option value={15}>15 fps</option>
             </select>
           </div>
-          <div className="btn-row">
+          <div className="btn-row capture-actions">
             <button className="btn ghost" onClick={load}>
               Refresh
             </button>
@@ -143,8 +144,8 @@ export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void
           </div>
         </div>
       )}
-      {status.error && <div className="error-text small">{status.error}</div>}
-      {error && <div className="error-text small">{error}</div>}
+      {status.error && <ErrorNote text={status.error} />}
+      {error && <ErrorNote text={error} />}
       <div className="muted small">The camera is recorded with your microphone.</div>
     </div>
   );
