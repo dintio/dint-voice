@@ -1,5 +1,6 @@
 [package]
 name = "dint-ipc"
+description = "Single-instance lock, control IPC (JSON-RPC 2.0 over local sockets), deep links and the `dint` CLI for Dint Voice."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +11,35 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+directories.workspace = true
+interprocess = "2.4"
+fs4 = "1.1"
+clap = { version = "4.6", features = ["derive", "env"] }
+url = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+
+[features]
+# Exposes `dint_ipc::api::fake::FakeApi` for tests in other crates.
+fake = []
+
+[dev-dependencies]
+# Enables the `fake` feature for the integration tests.
+dint-ipc = { path = ".", features = ["fake"] }
+tempfile.workspace = true
+
+# Command-line client that talks to the running app (`dint toggle`, `dint status --json`, ...).
+[[bin]]
+name = "dint"
+path = "src/bin/dint.rs"
+test = false
+doc = false
