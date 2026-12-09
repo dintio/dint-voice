@@ -499,12 +499,14 @@ impl SubscriptionAuth {
                 return Ok(stored);
             }
             let next = refresh_at(self.subscription, &stored, &self.token_url, &self.net)?;
-            self.store.save(&next).map_err(|e| {
-                PluginError::Failed(format!(
+            if let Err(e) = self.store.save(&next) {
+                // The old refresh token is spent: keep the new one in memory at least.
+                *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.clone());
+                return Err(PluginError::Failed(format!(
                     "Saving the refreshed {} login failed: {e}",
                     self.subscription.display_name()
-                ))
-            })?;
+                )));
+            }
             tracing::info!(subscription = ?self.subscription, "subscription token refreshed");
             Ok(next)
         })?;
@@ -583,7 +585,7 @@ impl SubscriptionProvider {
 
     fn err(&self, e: dint_net::NetError) -> PluginError {
         match e.status() {
-            Some(401 | 403) => PluginError::Failed(format!(
+            Some(401) => PluginError::Failed(format!(
                 "{}: the login was rejected ({e}). Sign in again under Settings → AI.",
                 self.who()
             )),
@@ -1123,8 +1125,10 @@ mod tests {
     fn unauthorized_uses_token_refreshed_elsewhere_and_stops_after_one_retry() {
         let api = MockServer::start(vec![Reply::json(401, "{}"), Reply::json(401, "{}")]);
         let store = mem(Some(tokens(None)));
-        let auth =
-            Arc::new(SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default()));
+        let auth = Arc::new(
+            SubscriptionAuth::new(Subscription::Claude, store.clone(), &NetConfig::default())
+                .with_token_url("http://127.0.0.1:9/never"),
+        );
         auth.tokens().unwrap();
         // Another instance rotated the login meanwhile: use it, no refresh call.
         let mut newer = tokens(None);

@@ -610,10 +610,11 @@ pub async fn subscription_login_finish(
     // so a double submit must not send it twice.
     let pending = {
         let mut logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
-        logins.remove(&login).filter(|(_, at)| at.elapsed() < LOGIN_TTL).map(|(p, _)| p).ok_or_else(|| {
+        logins.remove(&login).filter(|(_, at)| at.elapsed() < LOGIN_TTL).ok_or_else(|| {
             CmdError::from("This login expired or is already being finished. Click “Sign in” again.")
         })?
     };
+    let (pending, started) = pending;
     let secrets = secrets(&state)?;
     let net = state.ai.config().settings.net();
     let sub = pending.subscription;
@@ -632,17 +633,19 @@ pub async fn subscription_login_finish(
                     .pending_logins
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(login, (pending, std::time::Instant::now()));
+                    .insert(login, (pending, started));
             }
             return Err(CmdError::from(e));
         }
     };
-    sub.with_login_lock(|| config::save_subscription(secrets.as_ref(), sub, &tokens))
-        .map_err(CmdError::from)?;
+    let email = tokens.email.clone();
+    // Off the async thread: the lock may be held by a refresh doing network I/O.
+    blocking(move || sub.with_login_lock(|| config::save_subscription(secrets.as_ref(), sub, &tokens)))
+        .await?;
     tracing::info!(subscription = ?sub, "subscription signed in");
     refresh(&state);
     changed(&app);
-    Ok(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email: tokens.email })
+    Ok(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -674,7 +677,9 @@ pub async fn subscription_logout(
 ) -> CmdResult<bool> {
     let r = config::secret_ref("llm", subscription.provider_id()).map_err(CmdError::from)?;
     let store = secrets(&state)?;
-    let removed = subscription.with_login_lock(|| store.delete(&r))?;
+    let removed =
+        blocking(move || subscription.with_login_lock(|| store.delete(&r)).map_err(|e| e.to_string()))
+            .await?;
     refresh(&state);
     changed(&app);
     Ok(removed)
