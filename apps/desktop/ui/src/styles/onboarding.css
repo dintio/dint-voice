@@ -240,6 +240,17 @@
 .onb-model-actions {
   flex-shrink: 0;
 }
+.onb-bg-download {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.onb-bg-download progress {
+  width: 120px;
+  flex-shrink: 0;
+}
 .onb-others summary {
   cursor: pointer;
   color: var(--muted);
