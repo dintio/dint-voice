@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { OnboardingGate } from "./onboarding/Onboarding";
 import { listen } from "@tauri-apps/api/event";
 import { api, type AppInfo } from "./api";
 import { useUpdater } from "./updates";
@@ -73,6 +74,7 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
   }
 
   return (
+    <OnboardingGate>
     <div className="app">
       <nav className="sidebar">
         <div className="brand">
@@ -111,5 +113,6 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
         {page === "settings" && <SettingsPage info={info} updater={updater} />}
       </main>
     </div>
+    </OnboardingGate>
   );
 }

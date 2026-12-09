@@ -35,6 +35,7 @@ mod dictation;
 mod lifecycle;
 mod media;
 mod meetings;
+mod onboarding;
 mod ops;
 mod plugins;
 mod state;
@@ -89,6 +90,7 @@ fn main() -> anyhow::Result<()> {
             tray::setup(handle)?;
             media::setup(handle)?;
             meetings::setup(handle)?;
+            onboarding::setup(handle)?;
             sync::setup(handle)?;
             lifecycle::setup(handle)?;
             control::setup(handle, control_server)?;
@@ -166,6 +168,7 @@ const HANDLERS: &[(Names, Handler)] = &[
     (media::COMMANDS, media::handler),
     (meetings::COMMANDS, meetings::handler),
     (sync::COMMANDS, sync::handler),
+    (onboarding::COMMANDS, onboarding::handler),
 ];
 
 #[cfg(test)]
