@@ -26,6 +26,18 @@ pub struct PluginInfo {
     pub capabilities: Vec<&'static str>,
 }
 
+/// A text processor as seen by a pipeline filter ([`Registry::run_pipeline_where`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessorRef<'a> {
+    /// Full id, `plugin-id/processor-id`.
+    pub id: &'a str,
+    /// Id of the plugin that registered it.
+    pub plugin: &'a str,
+    pub stage: Stage,
+    /// Registered by a built-in plugin.
+    pub builtin: bool,
+}
+
 struct Entry<T: ?Sized> {
     plugin: String,
     id: String,
@@ -302,9 +314,22 @@ impl Registry {
     /// Run the text pipeline. A failing processor is skipped and reported;
     /// `only` limits the run to stages (e.g. skip LLM correction offline).
     pub fn run_pipeline(&self, text: &str, ctx: &TextContext, only: Option<&[Stage]>) -> PipelineOutput {
+        self.run_pipeline_where(text, ctx, &|p| only.is_none_or(|s| s.contains(&p.stage)))
+    }
+
+    /// Run the text pipeline with only the processors `keep` accepts (stage
+    /// and voice-mode selection). Same failure handling as [`Self::run_pipeline`].
+    pub fn run_pipeline_where(
+        &self,
+        text: &str,
+        ctx: &TextContext,
+        keep: &dyn Fn(&ProcessorRef<'_>) -> bool,
+    ) -> PipelineOutput {
         let mut out = PipelineOutput { text: text.to_owned(), ..Default::default() };
         for e in self.active(&self.processors) {
-            if only.is_some_and(|s| !s.contains(&e.item.stage())) {
+            let builtin = self.plugins.iter().any(|(_, i)| i.manifest.id == e.plugin && i.builtin);
+            let r = ProcessorRef { id: &e.id, plugin: &e.plugin, stage: e.item.stage(), builtin };
+            if !keep(&r) {
                 continue;
             }
             match guarded(&e.plugin, || e.item.process(&out.text, ctx)) {

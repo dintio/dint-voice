@@ -31,6 +31,9 @@ pub struct TextContext {
     pub target: Option<TargetApp>,
     /// Text before the cursor in the target field, when available.
     pub text_before: Option<String>,
+    /// Id of the voice mode the text is processed for (e.g. `email`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
