@@ -276,6 +276,8 @@ mod tests {
         let subject = Uuid::now_v7();
         let mut j = Job::new(JobKind::Summarize, Some(subject), serde_json::json!({ "template": "default" }));
         j.max_attempts = 2;
+        // Due exactly at `now` (Job::new reads the clock again, maybe a ms later).
+        j.next_attempt_at = now;
         s.enqueue_job(&j).unwrap();
         let later = Job::new(JobKind::Transcribe, None, serde_json::json!({}));
         let mut later = later;
