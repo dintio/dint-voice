@@ -28,7 +28,7 @@ Workspace members: `apps/desktop` and `crates/*` (root `Cargo.toml`).
 | `plugin` | Plugin API (extension points), `Registry`/`Registrar`, text pipeline, events, built-ins (`normalize`, `vocabulary`, `commands`, `markdown-export`), process-plugin host | plugin API |
 | `capture` | Microphone capture (cpal), downmix + resampling, reliable recording (lock, `session.json` sidecar, WAV writer) | built-in plugin (`audio-source`) |
 | `engine` | On-device speech recognition with transcribe-cpp (GGUF), model catalogue and downloads | built-in plugin (`speech-engine`) |
-| `dictation` | Dictation session: shortcut → audio → speech → text pipeline → insertion → history event. No platform code. | orchestration |
+| `dictation` | Dictation session: shortcut → audio → speech → text pipeline → insertion → history event; insert-with-fallback over the `text-inserter`s (`Inserter`). No platform code. | orchestration |
 | `insertion` | Live typing into the focused field without activating any app (macOS Accessibility; enigo elsewhere), paste fallback | built-in plugin (`text-inserter`) |
 | `shortcuts` | Global shortcuts incl. modifier-only push-to-talk and key-up (handy-keys) | built-in plugin (`shortcut-source`) |
 | `shell` | Desktop shell logic: geometry, overlay placement, window state, tray menu model, ordered shutdown, autostart, overlay state machine, power/keep-awake | host service |
