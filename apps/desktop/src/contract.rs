@@ -73,6 +73,7 @@ pub const EVENTS: &[EventSpec] = events![
     crate::meetings::screen::camera::FINISHED_EVENT => dint_meetings::FinishedPayload,
     crate::sync::STATUS_EVENT => crate::sync::SyncStatusDto,
     crate::onboarding::RESET_EVENT => crate::onboarding::OnboardingState,
+    crate::local_ai::DOWNLOAD_EVENT => crate::local_ai::LocalDownloadProgress,
 ];
 
 /// Collects the declarations of a set of root types and all their dependencies.
@@ -129,7 +130,9 @@ fn config() -> Config {
 
 /// `types.ts`: command arguments/results and event payloads.
 fn types_ts() -> String {
-    use crate::{ai, commands, control, dictation, media, meetings, onboarding, ops, sync, windows};
+    use crate::{
+        ai, commands, control, dictation, local_ai, media, meetings, onboarding, ops, sync, windows,
+    };
     let cfg = config();
     let mut d = Decls::default();
     roots!(d, cfg;
@@ -152,6 +155,7 @@ fn types_ts() -> String {
         meetings::screen::TargetDto, meetings::screen::RegionArg, meetings::screen::ScreenStatusDto,
         meetings::screen::RecordingDto, meetings::screen::PickedRegionDto,
         meetings::screen::camera::CameraStatusDto,
+        local_ai::LocalModelsDto, local_ai::LocalDownloadProgress,
     );
     let mut s = String::from(HEADER);
     for decl in d.out.values() {

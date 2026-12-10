@@ -79,6 +79,13 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }));
     }
+    {
+        let app = app.clone();
+        coordinator.register(FnParticipant::new("local-ai", order::SIDECAR, move |_| {
+            crate::local_ai::shutdown(&app);
+            Ok(())
+        }));
+    }
     app.manage(Lifecycle { quitting: AtomicBool::new(false), coordinator, keep_awake: Mutex::new(None) });
 
     // Mirror the real login-item state into settings (shown in Settings → General).
@@ -182,6 +189,7 @@ pub fn shutdown(app: &AppHandle) {
             runtime.shutdown();
         }
         app.state::<AppState>().registry_mut().shutdown();
+        crate::local_ai::shutdown(app);
         return;
     };
     lc.quitting.store(true, Ordering::SeqCst);

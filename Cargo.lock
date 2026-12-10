@@ -1306,6 +1306,7 @@ version = "0.1.0"
 dependencies = [
  "dint-core",
  "dint-llm",
+ "dint-localai",
  "dint-modes",
  "dint-net",
  "dint-plugin",
@@ -1718,6 +1719,7 @@ dependencies = [
  "dint-insertion",
  "dint-ipc",
  "dint-llm",
+ "dint-localai",
  "dint-media",
  "dint-meetings",
  "dint-modes",

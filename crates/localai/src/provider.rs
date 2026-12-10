@@ -35,7 +35,8 @@ impl LocalProvider {
         {
             return Ok(p.clone());
         }
-        let p = OpenAiCompatible::new(Preset::Custom, Some(&ep.base_url), Some(ep.key.clone()), &self.net).provider();
+        let p = OpenAiCompatible::new(Preset::Custom, Some(&ep.base_url), Some(ep.key.clone()), &self.net)
+            .provider();
         *g = Some((ep, p.clone()));
         Ok(p)
     }
