@@ -159,8 +159,28 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = recover_all(&handle) {
             tracing::warn!("meeting recovery: {e}");
         }
+        // Meetings started from the tray or a shortcut do not ask first; ask
+        // once at launch so their system track does not record silence.
+        if let Some(state) = handle.try_state::<AppState>()
+            && setting(&state, &dint_store::keys::RECORDING_SYSTEM_AUDIO)
+            && dint_capture::system_audio_needs_prompt()
+        {
+            let granted = dint_capture::request_system_audio_permission();
+            tracing::info!(granted, "system audio permission asked at launch");
+        }
     })?;
     Ok(())
+}
+
+/// Ask for System Audio Recording when never asked (a tap created while the
+/// prompt is open records silence). `Ok(false)` = denied.
+async fn ask_system_audio_first() -> CmdResult<bool> {
+    if !dint_capture::system_audio_needs_prompt() {
+        return Ok(true);
+    }
+    tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
+        .await
+        .map_err(|e| CmdError::from(e.to_string()))
 }
 
 // --- contract ---------------------------------------------------------------
@@ -889,6 +909,12 @@ fn parse_meeting(id: &str) -> CmdResult<Id<Meeting>> {
 
 #[tauri::command]
 async fn meeting_start(app: AppHandle) -> CmdResult<String> {
+    let wants_system =
+        app.try_state::<AppState>().is_some_and(|s| setting(&s, &dint_store::keys::RECORDING_SYSTEM_AUDIO));
+    if wants_system {
+        // Denied is fine: the optional system track reports it and the mic still records.
+        ask_system_audio_first().await?;
+    }
     let control = crate::recording::control(&app);
     control.start(dint_recording::Mode::Recording(Kind::Meeting)).map_err(|e| CmdError::from(e.message))
 }
@@ -897,18 +923,12 @@ async fn meeting_start(app: AppHandle) -> CmdResult<String> {
 /// listen to) and transcribe it like a meeting. No microphone.
 #[tauri::command]
 async fn system_audio_start(app: AppHandle) -> CmdResult<String> {
-    // Ask first: a tap created while the prompt is open records silence.
-    if dint_capture::system_audio_needs_prompt() {
-        let granted = tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
-            .await
-            .map_err(|e| CmdError::from(e.to_string()))?;
-        if !granted {
-            return Err(CmdError::from(
-                "Dint Voice is not allowed to record system audio. Allow it under System Settings > Privacy & \
-                 Security > Screen & System Audio Recording > System Audio Recording Only."
-                    .to_owned(),
-            ));
-        }
+    if !ask_system_audio_first().await? {
+        return Err(CmdError::from(
+            "Dint Voice is not allowed to record system audio. Allow it under System Settings > Privacy & \
+             Security > Screen & System Audio Recording > System Audio Recording Only."
+                .to_owned(),
+        ));
     }
     let handle = app.clone();
     crate::recording::control(&app)

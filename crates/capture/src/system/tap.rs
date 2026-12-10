@@ -447,7 +447,12 @@ unsafe extern "C-unwind" fn io_proc(
 }
 
 fn process_input(state: &Mutex<IoState>, input: NonNull<AudioBufferList>) {
-    let Ok(mut st) = state.try_lock() else { return };
+    // A poisoned lock (earlier panic) is fine: the buffers are cleared below.
+    let mut st = match state.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     let st = &mut *st;
     // SAFETY: Core Audio hands a valid buffer list for this callback.
     let list = unsafe { input.as_ref() };
