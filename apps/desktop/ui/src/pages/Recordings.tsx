@@ -10,6 +10,8 @@ import {
   type ScreenTarget,
 } from "../api/meetings";
 import { formatBytes, mediaApi, timecode, type PickedRegion } from "../api/media";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { onboardingApi } from "../onboarding/api";
 import { CameraPanel } from "../components/CameraPanel";
 import { ErrorNote } from "../components/ErrorNote";
 import { LevelMeter } from "../components/LevelMeter";
@@ -28,6 +30,8 @@ export function RecordingsPage() {
   const [status, setStatus] = useState<ScreenStatus>({ state: "idle", elapsedMs: 0, level: 0, paused: false, droppedFrames: 0 });
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState(false);
+  /** The user went through the allow flow; macOS applies the grant only after a restart. */
+  const [asked, setAsked] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
@@ -81,6 +85,23 @@ export function RecordingsPage() {
     }
   };
 
+  /** Ask macOS for Screen Recording: shows the system prompt the first time;
+   *  once asked, macOS no longer prompts, so open System Settings instead. */
+  const allowScreen = async () => {
+    try {
+      const s = await onboardingApi.requestPermission("screen");
+      // Granted or not, this process may only see it after a restart.
+      setAsked(true);
+      if (s.state === "granted") {
+        loadTargets();
+        return;
+      }
+      await onboardingApi.openPermissionSettings("screen");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const live = LIVE.includes(status.state);
   const displays = targets.filter((t) => t.kind === "display");
   const targetIsDisplay = displays.some((t) => t.id === target);
@@ -112,8 +133,21 @@ export function RecordingsPage() {
       </header>
       {permission && (
         <div className="banner">
-          <span>Dint Voice needs permission to record the screen.</span>
+          <span>
+            {asked
+              ? "Turn on Dint Voice under Screen & System Audio Recording, then restart Dint Voice: macOS only applies the permission after a restart."
+              : "Dint Voice needs permission to record the screen."}
+          </span>
           <div className="spacer" />
+          {asked ? (
+            <button className="btn small primary" onClick={() => relaunch().catch((e) => setError(errorText(e)))}>
+              Restart Dint Voice
+            </button>
+          ) : (
+            <button className="btn small primary" onClick={allowScreen}>
+              Allow access
+            </button>
+          )}
           <button className="btn small" onClick={() => meetingsApi.openScreenPermission().catch((e) => setError(errorText(e)))}>
             Open System Settings
           </button>

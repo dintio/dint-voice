@@ -42,8 +42,18 @@ impl SckSource {
 fn map_err(e: SCError) -> VideoError {
     match e {
         SCError::PermissionDenied(_) => VideoError::PermissionDenied,
+        // `SCShareableContent` reports a missing Screen Recording grant as
+        // "no shareable content" with a TCC message, not as PermissionDenied.
+        SCError::NoShareableContent(msg) if is_tcc_denial(&msg) => VideoError::PermissionDenied,
         other => VideoError::Source(other.to_string()),
     }
+}
+
+/// Whether a ScreenCaptureKit error message means the Screen Recording
+/// permission (TCC) is missing (pure; tested).
+fn is_tcc_denial(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("tcc") || m.contains("declined") || m.contains("not authorized")
 }
 
 fn target_id(kind: TargetKind, id: u32) -> String {
@@ -206,6 +216,13 @@ impl Drop for SckStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcc_denial_maps_to_permission_denied() {
+        let msg = "Content unavailable: The user declined TCCs for application, window, display capture";
+        assert!(matches!(map_err(SCError::NoShareableContent(msg.into())), VideoError::PermissionDenied));
+        assert!(matches!(map_err(SCError::NoShareableContent("timeout".into())), VideoError::Source(_)));
+    }
 
     #[test]
     #[ignore = "needs a display and the Screen Recording permission"]
