@@ -246,7 +246,9 @@ mod tests {
         let mut stale = Vec::new();
         for (name, content) in files() {
             let path = dir.join(name);
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            // Ignore line endings: git may check the files out with CRLF (Windows).
+            let current = std::fs::read_to_string(&path).ok().map(|s| s.replace("\r\n", "\n"));
+            if current.as_deref() != Some(content.as_str()) {
                 std::fs::write(&path, &content).unwrap();
                 stale.push(name);
             }
