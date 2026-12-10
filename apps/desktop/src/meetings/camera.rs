@@ -63,12 +63,6 @@ fn choose_encoder(state: &AppState, program: &std::path::Path) -> String {
 
 /// Start recording `device` at `fps` and `size` (`"1280x720"`); returns the recording id.
 pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>) -> Result<String, String> {
-    if super::super::is_recording(app) {
-        return Err("A meeting is recording; stop it first".into());
-    }
-    if super::is_busy(app) {
-        return Err("A screen recording is running; stop it first".into());
-    }
     let adapter = CameraAdapter {
         app: app.clone(),
         device: device.to_owned(),

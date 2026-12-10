@@ -4,8 +4,9 @@
 //! - Closing the last window never quits the app (it lives in the tray);
 //!   only an explicit quit ([`request_quit`]: tray, CLI, `quit_app`) does.
 //! - On exit, a `dint_shell::lifecycle::ShutdownCoordinator` runs the
-//!   participants in order: meeting recording → dictation runtime → plugins.
-//! - While a meeting records, a `dint_shell::power` keep-awake assertion is held.
+//!   participants in order: recordings (meeting/screen/camera, one
+//!   controller, `StopReason::Shutdown`, bounded wait) → dictation runtime → plugins.
+//! - While any recording runs, a `dint_shell::power` keep-awake assertion is held.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -47,12 +48,6 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         coordinator.register(FnParticipant::new("recording", order::RECORDING, move |_| {
             crate::recording::shutdown(&app);
             Ok(())
-        }));
-    }
-    {
-        let app = app.clone();
-        coordinator.register(FnParticipant::new("meeting", order::RECORDING, move |_| {
-            if crate::meetings::is_recording(&app) { crate::meetings::stop_meeting(&app) } else { Ok(()) }
         }));
     }
     {

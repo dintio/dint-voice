@@ -40,11 +40,6 @@ pub const PERMISSION_URL: &str =
 const FFMPEG_HINT: &str =
     "ffmpeg is required for screen recording. Install it with `brew install ffmpeg` and try again.";
 
-/// True while a screen recording runs or is starting.
-pub(crate) fn is_busy(app: &AppHandle) -> bool {
-    crate::recording::controller(app).active_kind() == Some(Kind::Screen)
-}
-
 /// Audio offset for the mux in seconds (pure; tested): how much later the
 /// microphone timeline (`mic_t0_ns`) started than the video
 /// (`video_t0_ns`). Positive delays the audio, negative advances it.
@@ -156,12 +151,6 @@ pub async fn screen_start(app: AppHandle, target_id: String, region: Option<Regi
 }
 
 fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<String, String> {
-    if super::is_recording(app) {
-        return Err("A meeting is recording; stop it first".into());
-    }
-    if crate::recording::controller(app).active_kind() == Some(Kind::Camera) {
-        return Err("A camera recording is running; stop it first".into());
-    }
     let adapter = ScreenAdapter { app: app.clone(), target_id: target_id.to_owned(), region };
     let info =
         crate::recording::controller(app).start(Box::new(adapter)).map_err(crate::recording::message)?;
