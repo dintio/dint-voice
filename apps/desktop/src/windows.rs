@@ -1291,6 +1291,22 @@ pub fn shortcut_conflict(
     (mine == theirs).then(|| format!("{mine} is already the {} shortcut", other.label()))
 }
 
+/// Error when the dictation shortcut `binding` is the same shortcut as the
+/// quick-action or meeting shortcut (`stored`: their stored setting values,
+/// as for [`shortcut_conflict`]). Compared as parsed bindings, so the order
+/// of modifiers does not matter.
+pub fn dictation_shortcut_conflict(
+    binding: &str,
+    stored: impl Fn(ShellShortcut) -> Option<serde_json::Value>,
+) -> Option<String> {
+    let mine = dint_shortcuts::parse_binding(binding.trim()).ok()?;
+    [ShellShortcut::Quick, ShellShortcut::Meeting].into_iter().find_map(|other| {
+        let theirs = other.wanted(stored(other).as_ref())?;
+        let theirs = dint_shortcuts::parse_binding(&theirs).ok()?;
+        (theirs == mine).then(|| format!("{mine} is already the {} shortcut", other.label()))
+    })
+}
+
 /// Start a meeting, or stop the one that is recording. Returns the new
 /// meeting id, or `"stopped"`.
 pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
@@ -1850,6 +1866,17 @@ mod tests {
         use serde_json::json;
         // Quick unset = its default ctrl+alt+d.
         assert!(shortcut_conflict("alt+ctrl+d", ShellShortcut::Quick, None).is_some());
+        // The dictation shortcut against both shell shortcuts.
+        let stored = |meeting: &'static str| {
+            move |w: ShellShortcut| match w {
+                ShellShortcut::Quick => None,
+                ShellShortcut::Meeting => Some(json!(meeting)),
+            }
+        };
+        assert!(dictation_shortcut_conflict("alt+ctrl+d", stored("")).unwrap().contains("quick actions"));
+        assert!(dictation_shortcut_conflict("ctrl+alt+m", stored("alt+ctrl+m")).unwrap().contains("meeting"));
+        assert!(dictation_shortcut_conflict("alt+space", stored("ctrl+alt+m")).is_none());
+        assert!(dictation_shortcut_conflict("ctrl+alt+m", stored("")).is_none(), "meeting off");
         assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Quick, None).is_none());
         assert!(shortcut_conflict("ctrl+alt+d", ShellShortcut::Quick, Some(&json!(""))).is_none());
         assert!(shortcut_conflict("", ShellShortcut::Quick, None).is_none());

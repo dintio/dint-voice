@@ -581,6 +581,10 @@ pub fn set_setting_impl(state: &AppState, key: &str, value: &Value) -> CmdResult
     let value = if key == keys::DICTATION_SHORTCUT.key() {
         let b = value.as_str().map(str::trim).unwrap_or_default();
         dint_shortcuts::parse_binding(b).map_err(|e| CmdError(format!("invalid shortcut: {e}")))?;
+        let stored = |w: crate::windows::ShellShortcut| state.store().get_json(w.setting()).ok();
+        if let Some(e) = crate::windows::dictation_shortcut_conflict(b, stored) {
+            return Err(CmdError(e));
+        }
         Value::from(b)
     } else {
         value.clone()
@@ -1308,6 +1312,13 @@ mod tests {
         assert!(set_setting_impl(&s, "video.fps", &json!("fast")).is_err());
         assert!(set_setting_impl(&s, "dictation.live", &json!("yes")).is_err());
         assert!(set_setting_impl(&s, "dictation.shortcut_mode", &json!("double_tap")).is_err());
+        // The dictation shortcut may not shadow the quick-action / meeting shortcut.
+        let quick = s.store().get_or_default(&keys::SHORTCUTS_QUICK);
+        let e = set_setting_impl(&s, "dictation.shortcut", &json!(quick)).unwrap_err();
+        assert!(e.0.contains("quick actions"), "{}", e.0);
+        s.store().set(&keys::SHORTCUTS_MEETING, &Some("ctrl+alt+m".to_owned())).unwrap();
+        assert!(set_setting_impl(&s, "dictation.shortcut", &json!("alt+ctrl+m")).is_err());
+        assert_ne!(s.store().get_or_default(&keys::DICTATION_SHORTCUT), "alt+ctrl+m");
         assert!(set_setting_impl(&s, "dictation.shortcut", &json!("not a key")).is_err());
         assert!(set_setting_impl(&s, "retention.audio_days", &json!(-3)).is_err());
         // Secrets.
