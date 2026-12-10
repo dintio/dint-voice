@@ -98,6 +98,7 @@ export const COMMANDS = [
   "region_pick",
   "region_done",
   "meeting_start",
+  "system_audio_start",
   "meeting_stop",
   "meeting_pause",
   "meeting_status",

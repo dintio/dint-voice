@@ -246,13 +246,14 @@ pub fn av_state(status: isize) -> PermState {
     }
 }
 
-/// Screen & System Audio Recording from the capture crate's status.
-pub fn screen_state(status: &dint_capture::SystemAudioStatus) -> PermState {
-    match status {
-        dint_capture::SystemAudioStatus::Available => PermState::Granted,
+/// Screen recording (macOS: "Screen & System Audio Recording"; on 14.2+
+/// system audio has its own "System Audio Recording Only" permission).
+pub fn screen_recording_state(macos: bool, permitted: bool) -> PermState {
+    match (macos, permitted) {
+        (false, _) => PermState::Unsupported,
+        (true, true) => PermState::Granted,
         // macOS cannot tell "denied" from "not asked" without prompting.
-        dint_capture::SystemAudioStatus::NeedsPermission { .. } => PermState::NotDetermined,
-        dint_capture::SystemAudioStatus::Unsupported { .. } => PermState::Unsupported,
+        (true, false) => PermState::NotDetermined,
     }
 }
 
@@ -281,7 +282,9 @@ fn status_of(app: &AppHandle, id: PermId) -> PermissionStatus {
                 bool_state(dint_shortcuts::has_permission())
             }
         }
-        PermId::Screen => screen_state(&dint_capture::system_audio_status()),
+        PermId::Screen => {
+            screen_recording_state(cfg!(target_os = "macos"), dint_capture::screen_recording_permitted())
+        }
         PermId::Notifications => {
             app.notification().permission_state().map(notification_state).unwrap_or(PermState::Unsupported)
         }
@@ -318,7 +321,7 @@ async fn request_permission(app: AppHandle, id: String) -> CmdResult<PermissionS
             crate::dictation::request_accessibility().await?;
         }
         PermId::Screen => {
-            tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
+            tauri::async_runtime::spawn_blocking(dint_capture::request_screen_recording)
                 .await
                 .map_err(CmdError::from)?;
         }
@@ -608,15 +611,9 @@ mod tests {
         assert_eq!(av_state(2), PermState::Denied);
         assert_eq!(av_state(3), PermState::Granted);
         assert_eq!(av_state(9), PermState::Unsupported);
-        assert_eq!(screen_state(&dint_capture::SystemAudioStatus::Available), PermState::Granted);
-        assert_eq!(
-            screen_state(&dint_capture::SystemAudioStatus::NeedsPermission { message: String::new() }),
-            PermState::NotDetermined
-        );
-        assert_eq!(
-            screen_state(&dint_capture::SystemAudioStatus::Unsupported { message: String::new() }),
-            PermState::Unsupported
-        );
+        assert_eq!(screen_recording_state(true, true), PermState::Granted);
+        assert_eq!(screen_recording_state(true, false), PermState::NotDetermined);
+        assert_eq!(screen_recording_state(false, false), PermState::Unsupported);
         use tauri::plugin::PermissionState as P;
         assert_eq!(notification_state(P::Granted), PermState::Granted);
         assert_eq!(notification_state(P::Denied), PermState::Denied);

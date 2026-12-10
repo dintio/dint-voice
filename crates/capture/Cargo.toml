@@ -27,8 +27,16 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# System audio via ScreenCaptureKit (macOS 13+).
+# System audio via ScreenCaptureKit (macOS 13+, fallback).
 screencapturekit = "12.0.1"
+# System audio via Core Audio process taps (macOS 14.2+): needs only the
+# "System Audio Recording Only" permission, not screen recording.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFString", "CFDictionary", "CFArray", "CFNumber"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-foundation", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 
 [dev-dependencies]
 tempfile.workspace = true

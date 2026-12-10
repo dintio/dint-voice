@@ -15,7 +15,7 @@ use screencapturekit::prelude::*;
 
 use super::{
     GuardedSink, MACOS_PERMISSION_MESSAGE, MonoPipeline, SYSTEM_DEVICE_NAME, SampleEncoding, accepts_device,
-    parse_major_version, system_device,
+    parse_version, system_device,
 };
 use crate::source::{OpenedSource, SessionSource, SourceEvent, SourceEventSink};
 
@@ -59,6 +59,11 @@ pub(crate) fn request_screen_capture() -> bool {
 
 /// Major macOS version from `kern.osproductversion`, `None` if unknown.
 pub(crate) fn macos_major_version() -> Option<u32> {
+    macos_version().map(|(major, _)| major)
+}
+
+/// `(major, minor)` macOS version from `kern.osproductversion`, `None` if unknown.
+pub(crate) fn macos_version() -> Option<(u32, u32)> {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: `buf`/`len` describe a valid writable buffer; the name is NUL-terminated.
@@ -75,7 +80,7 @@ pub(crate) fn macos_major_version() -> Option<u32> {
         return None;
     }
     let s = CStr::from_bytes_until_nul(&buf[..len.min(buf.len())]).ok()?.to_str().ok()?;
-    parse_major_version(s)
+    parse_version(s)
 }
 
 fn failed(msg: impl std::fmt::Display) -> PluginError {

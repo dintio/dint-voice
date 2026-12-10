@@ -55,8 +55,8 @@ pub use session::{
 };
 pub use source::{OpenedSource, PlainSource, SessionSource, SourceEvent, SourceEventSink, choose_device};
 pub use system::{
-    SYSTEM_SOURCE_ID, SystemAudioStatus, request_system_audio_permission, system_audio_source,
-    system_audio_status,
+    SYSTEM_SOURCE_ID, SystemAudioStatus, request_screen_recording, request_system_audio_permission,
+    screen_recording_permitted, system_audio_needs_restart, system_audio_source, system_audio_status,
 };
 pub use watcher::{DeviceChange, DeviceWatcher};
 pub use wav::{

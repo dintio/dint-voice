@@ -6,7 +6,9 @@
 //! delivers mono f32 at the requested sample rate.
 //!
 //! Backends:
-//! - macOS 13+: ScreenCaptureKit audio capture (needs the Screen & System
+//! - macOS 14.2+: Core Audio process tap (needs only the "System Audio
+//!   Recording Only" permission, no screen recording, no restart).
+//! - macOS 13–14.1: ScreenCaptureKit audio capture (needs the Screen & System
 //!   Audio Recording permission).
 //! - Windows: WASAPI loopback of the default output device via cpal.
 //! - Linux: a PulseAudio/PipeWire "monitor" input device via cpal.
@@ -46,6 +48,8 @@ use crate::source::{SourceEvent, SourceEventSink};
 mod loopback;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod tap;
 
 /// Source id of the system-audio track in recording manifests.
 pub const SYSTEM_SOURCE_ID: &str = "io.dint.system-audio";
@@ -102,12 +106,43 @@ pub fn system_audio_status() -> SystemAudioStatus {
 /// Ask the OS for the permission system-audio capture needs; call it from a
 /// user action. Returns whether the permission is granted now.
 ///
-/// - macOS: `CGRequestScreenCaptureAccess` (shows the Screen & System Audio
-///   Recording prompt once). A permission granted in System Settings only
-///   takes effect after the app restarts, so `false` here may still turn into
-///   "granted" after a restart.
+/// - macOS 14.2+: the "System Audio Recording Only" prompt (process tap);
+///   applies right away.
+/// - macOS 13–14.1: `CGRequestScreenCaptureAccess` (Screen & System Audio
+///   Recording prompt). A permission granted in System Settings only takes
+///   effect after the app restarts.
 /// - Other platforms: no permission is needed (`true`).
 pub fn request_system_audio_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if uses_process_tap(macos::macos_version()) {
+            tap::request_permission()
+        } else {
+            macos::request_screen_capture()
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Whether the screen-recording permission is granted (macOS; `true`
+/// elsewhere). Separate from system audio on macOS 14.2+.
+pub fn screen_recording_permitted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::screen_capture_permitted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Ask for the screen-recording permission (macOS; shows the prompt once,
+/// applies after a restart). Returns whether it is granted now.
+pub fn request_screen_recording() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::request_screen_capture()
@@ -118,14 +153,54 @@ pub fn request_system_audio_permission() -> bool {
     }
 }
 
+/// Whether a newly granted system-audio permission only applies after the
+/// app restarts (macOS before 14.2, where ScreenCaptureKit is used).
+pub fn system_audio_needs_restart() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        !uses_process_tap(macos::macos_version())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Process taps exist from macOS 14.2; unknown versions use them too, since
+/// the app needs macOS 13+ anyway and older systems report their version.
+pub(crate) fn uses_process_tap(version: Option<(u32, u32)>) -> bool {
+    version.is_none_or(|v| v >= (14, 2))
+}
+
 #[cfg(target_os = "macos")]
 fn platform_source() -> Option<Arc<dyn SessionSource>> {
-    Some(Arc::new(macos::SckSystemAudio))
+    if uses_process_tap(macos::macos_version()) {
+        Some(Arc::new(tap::TapSystemAudio))
+    } else {
+        Some(Arc::new(macos::SckSystemAudio))
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn platform_status() -> SystemAudioStatus {
-    macos_status(macos::macos_major_version(), macos::screen_capture_permitted())
+    let version = macos::macos_version();
+    if uses_process_tap(version) {
+        tap_status(tap::permission() != tap::TapPermission::Denied)
+    } else {
+        macos_status(version.map(|(major, _)| major), macos::screen_capture_permitted())
+    }
+}
+
+/// Status of the process-tap backend (pure; tested). Only an explicit denial
+/// blocks it: when the permission was not asked yet, the first tap shows
+/// the prompt.
+#[cfg(target_os = "macos")]
+pub(crate) fn tap_status(allowed: bool) -> SystemAudioStatus {
+    if allowed {
+        SystemAudioStatus::Available
+    } else {
+        SystemAudioStatus::NeedsPermission { message: tap::TAP_PERMISSION_MESSAGE.into() }
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -169,8 +244,17 @@ pub(crate) fn macos_status(major: Option<u32>, permitted: bool) -> SystemAudioSt
 }
 
 /// Parse the major version out of a `kern.osproductversion` string ("14.5" → 14).
+#[allow(dead_code)]
 pub(crate) fn parse_major_version(version: &str) -> Option<u32> {
-    version.trim().split('.').next()?.parse().ok()
+    parse_version(version).map(|(major, _)| major)
+}
+
+/// Parse `(major, minor)` out of a `kern.osproductversion` string ("14.2.1" → (14, 2)).
+pub(crate) fn parse_version(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |m| m.parse().ok())?;
+    Some((major, minor))
 }
 
 /// Linux status: available when a monitor source exists.
@@ -447,6 +531,19 @@ mod tests {
         assert!(matches!(macos_status(Some(12), false), SystemAudioStatus::Unsupported { .. }));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn status_mapping_tap() {
+        assert!(tap_status(true).is_available());
+        match tap_status(false) {
+            SystemAudioStatus::NeedsPermission { message } => {
+                assert!(message.contains("System Audio Recording Only"), "{message}");
+                assert!(!message.contains("restart"), "taps apply without a restart");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     #[test]
     fn status_mapping_linux_windows() {
         assert!(linux_status(Some("Monitor of Built-in Audio")).is_available());
@@ -469,6 +566,13 @@ mod tests {
         assert_eq!(parse_major_version("13.0.1\n"), Some(13));
         assert_eq!(parse_major_version("26"), Some(26));
         assert_eq!(parse_major_version(""), None);
+        assert_eq!(parse_version("14.2.1"), Some((14, 2)));
+        assert_eq!(parse_version("26"), Some((26, 0)));
+        assert!(uses_process_tap(Some((14, 2))));
+        assert!(uses_process_tap(Some((26, 0))));
+        assert!(uses_process_tap(None));
+        assert!(!uses_process_tap(Some((14, 1))));
+        assert!(!uses_process_tap(Some((13, 6))));
         assert!(is_monitor_name("Monitor of Built-in Audio Analog Stereo"));
         assert!(is_monitor_name("alsa_output.pci.analog-stereo.monitor"));
         assert!(!is_monitor_name("Built-in Microphone"));

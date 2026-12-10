@@ -76,6 +76,16 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
           Import audio…
         </button>
         {!active && (
+          <button
+            className="btn"
+            disabled={busy}
+            title="Record only what your Mac plays (a video, a webinar), without your microphone"
+            onClick={() => run(meetingsApi.startSystemAudio)}
+          >
+            Record system audio
+          </button>
+        )}
+        {!active && (
           <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.start)}>
             Start meeting
           </button>
@@ -93,7 +103,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
                 <LevelMeter key={l.track} label={l.track === "system" ? "Others" : "Me"} level={status.paused ? 0 : l.level} />
               ))
             ) : (
-              <LevelMeter level={status.paused ? 0 : status.level} />
+              <LevelMeter level={status.paused ? 0 : (levels[0]?.level ?? status.level)} />
             )}
             <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
               {status.paused ? "Resume" : "Pause"}

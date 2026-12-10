@@ -176,6 +176,12 @@ pub fn system_track(source: Arc<dyn SessionSource>) -> TrackSpec {
     TrackSpec::new(CoreTrack::System, SYSTEM_SOURCE_ID, source).optional()
 }
 
+/// The only track of a system-audio-only recording (pure; tested): required,
+/// so the recording fails clearly when system audio cannot start.
+pub fn system_only_track(source: Arc<dyn SessionSource>) -> TrackSpec {
+    TrackSpec::new(CoreTrack::System, SYSTEM_SOURCE_ID, source)
+}
+
 /// All tracks of a meeting (pure; tested): the microphone plus, when
 /// enabled and available, the system audio.
 pub fn track_specs(
@@ -197,10 +203,37 @@ pub fn start_meeting_with(
     app: &AppHandle,
     precheck: &dyn Fn() -> Result<(), RecordingError>,
 ) -> Result<String, RecordingError> {
+    start_with_sources(app, precheck, Sources::MicAndSystem)
+}
+
+/// What a meeting recording captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sources {
+    /// Microphone plus (when enabled and available) system audio.
+    MicAndSystem,
+    /// Only what the Mac plays (a video, a call you only listen to): no
+    /// microphone.
+    SystemOnly,
+}
+
+/// Title of a new recording (pure; tested).
+fn default_title(now: time::OffsetDateTime, sources: Sources) -> String {
+    let t = dint_meetings::default_title(now);
+    match sources {
+        Sources::MicAndSystem => t,
+        Sources::SystemOnly => t.replacen("Meeting", "System audio", 1),
+    }
+}
+
+fn start_with_sources(
+    app: &AppHandle,
+    precheck: &dyn Fn() -> Result<(), RecordingError>,
+    sources: Sources,
+) -> Result<String, RecordingError> {
     let now = dint_core::now();
     let meeting = Meeting {
         id: Id::new(),
-        title: dint_meetings::default_title(now),
+        title: default_title(now, sources),
         started_at: now,
         ended_at: None,
         status: MeetingStatus::Recording,
@@ -209,7 +242,7 @@ pub fn start_meeting_with(
         updated_at: now,
     };
     let id = meeting.id;
-    let adapter = MeetingAdapter { app: app.clone(), meeting };
+    let adapter = MeetingAdapter { app: app.clone(), meeting, sources };
     crate::recording::controller(app).start_with(Box::new(adapter), precheck)?;
     tracing::info!(meeting = %id, "meeting recording started");
     Ok(id.to_string())
@@ -220,6 +253,7 @@ pub fn start_meeting_with(
 struct MeetingAdapter {
     app: AppHandle,
     meeting: Meeting,
+    sources: Sources,
 }
 
 impl KindAdapter<StatusPayload> for MeetingAdapter {
@@ -235,13 +269,26 @@ impl KindAdapter<StatusPayload> for MeetingAdapter {
         let state = self.app.state::<AppState>();
         let media_dir = state.dirs.audio().join(year_month(self.meeting.started_at));
         std::fs::create_dir_all(&media_dir).map_err(|e| format!("creating audio folder: {e}"))?;
-        let system_enabled = setting(&state, &dint_store::keys::RECORDING_SYSTEM_AUDIO);
+        let system_only = self.sources == Sources::SystemOnly;
+        // Asking for a system-audio-only recording overrides the setting.
+        let system_enabled = system_only || setting(&state, &dint_store::keys::RECORDING_SYSTEM_AUDIO);
         let live_enabled = setting(&state, &dint_store::keys::MEETINGS_LIVE_TRANSCRIPT);
         let system_source = if system_enabled { dint_capture::system_audio_source() } else { None };
+        if system_only && system_source.is_none() {
+            let why = match dint_capture::system_audio_status() {
+                SystemAudioStatus::Unsupported { message }
+                | SystemAudioStatus::NeedsPermission { message } => message,
+                SystemAudioStatus::Available => "System audio capture is not available.".into(),
+            };
+            return Err(why.into());
+        }
         let cfg = ctx.session_config(media_dir);
         let live_tracks: Vec<live::LiveTrack> = [CoreTrack::Microphone, CoreTrack::System]
             .into_iter()
-            .filter(|k| *k == CoreTrack::Microphone || system_source.is_some())
+            .filter(|k| match k {
+                CoreTrack::Microphone => !system_only,
+                _ => system_source.is_some(),
+            })
             .filter_map(|k| {
                 Some(live::LiveTrack {
                     track: k.audio_track()?,
@@ -252,13 +299,17 @@ impl KindAdapter<StatusPayload> for MeetingAdapter {
             })
             .collect();
         let device = ctx.settings.mic_device.clone();
-        let specs = track_specs(mic_track(device.clone()), system_source, system_enabled);
+        let specs = match (system_only, system_source) {
+            (true, Some(src)) => vec![system_only_track(src)],
+            (_, src) => track_specs(mic_track(device.clone()), src, system_enabled),
+        };
         let session = RecordingSession::new(cfg, specs, ctx.clock.clone()).map_err(|e| e.to_string())?;
         let active = ActiveMeeting {
             app: self.app.clone(),
             meeting: self.meeting,
             device,
             system_enabled,
+            system_only,
             tracks: Vec::new(),
             live_tracks: live_enabled.then_some(live_tracks),
             live: None,
@@ -276,6 +327,8 @@ struct ActiveMeeting {
     /// Configured microphone (`None` = default), for the track row.
     device: Option<String>,
     system_enabled: bool,
+    /// Recording only the system audio (no microphone track).
+    system_only: bool,
     /// Store rows of the audio tracks, by capture track kind.
     tracks: Vec<(CoreTrack, Id<RecordingTrack>)>,
     /// Tracks for the live draft worker (`None` = live transcript off).
@@ -316,7 +369,7 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
 
     fn persist_after(&mut self, rec: &Recording, session: &RecordingSession) -> Result<(), String> {
         let system_ok = system_recording(session.track_status(CoreTrack::System));
-        self.tracks = vec![(CoreTrack::Microphone, Id::new())];
+        self.tracks = if self.system_only { Vec::new() } else { vec![(CoreTrack::Microphone, Id::new())] };
         if system_ok {
             self.tracks.push((CoreTrack::System, Id::new()));
         }
@@ -343,7 +396,7 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
                 .map_err(|e| format!("saving meeting: {e}"))?;
             }
         }
-        if !system_ok {
+        if !system_ok && !self.system_only {
             let status = dint_capture::system_audio_status();
             let note = match (&status, self.system_enabled) {
                 (SystemAudioStatus::Available, true) => {
@@ -375,6 +428,10 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
 
     fn on_notices(&mut self, notices: &[SessionNotice]) {
         for n in notices {
+            // Silence on the system track just means nothing is playing.
+            if self.system_only && matches!(n, SessionNotice::Level { .. }) {
+                continue;
+            }
             apply_notice(&mut self.warnings, n);
             if let SessionNotice::DiskLow { remaining, .. } = n
                 && !self.disk_notified
@@ -401,7 +458,7 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
             Phase::Idle => idle_dto(),
             _ => MeetingStatusDto {
                 state: phase.as_str().into(),
-                mic_only: self.tracks.len() < 2,
+                mic_only: !self.system_only && self.tracks.len() < 2,
                 ..Default::default()
             },
         })
@@ -804,6 +861,16 @@ async fn meeting_start(app: AppHandle) -> CmdResult<String> {
     control.start(dint_recording::Mode::Recording(Kind::Meeting)).map_err(|e| CmdError::from(e.message))
 }
 
+/// Record only the system audio (a YouTube video, a webinar, a call you
+/// listen to) and transcribe it like a meeting. No microphone.
+#[tauri::command]
+async fn system_audio_start(app: AppHandle) -> CmdResult<String> {
+    let handle = app.clone();
+    crate::recording::control(&app)
+        .start_recording(Kind::Meeting, |precheck| start_with_sources(&handle, precheck, Sources::SystemOnly))
+        .map_err(|e| CmdError::from(e.message))
+}
+
 #[tauri::command]
 async fn meeting_stop(app: AppHandle) -> CmdResult<()> {
     crate::recording::control(&app).stop(Some(Kind::Meeting)).map_err(|e| CmdError::from(e.message))
@@ -857,11 +924,12 @@ pub struct SystemAudioPermissionDto {
 }
 
 /// Follow-up text after a permission request (pure; tested).
-fn permission_message(granted: bool, status: &SystemAudioStatus) -> Option<String> {
+/// `needs_restart`: a grant only applies after a restart (macOS < 14.2).
+fn permission_message(granted: bool, status: &SystemAudioStatus, needs_restart: bool) -> Option<String> {
     match status {
         SystemAudioStatus::Unsupported { message } => Some(message.clone()),
         _ if granted && status.is_available() => None,
-        _ if cfg!(target_os = "macos") => Some(
+        _ if needs_restart => Some(
             "Allow Dint Voice under System Settings > Privacy & Security > Screen & System Audio Recording, \
              then quit and restart Dint Voice: macOS only applies the permission after a restart."
                 .into(),
@@ -879,7 +947,7 @@ async fn request_system_audio_permission() -> CmdResult<SystemAudioPermissionDto
         .await
         .map_err(|e| CmdError::from(e.to_string()))?;
     let status = dint_capture::system_audio_status();
-    let message = permission_message(granted, &status);
+    let message = permission_message(granted, &status, dint_capture::system_audio_needs_restart());
     Ok(SystemAudioPermissionDto { granted, status, message })
 }
 
@@ -1153,6 +1221,7 @@ fn diarize_info(state: &AppState, downloading: bool) -> DiarizeInfoDto {
 
 module_commands!(
     meeting_start,
+    system_audio_start,
     meeting_stop,
     meeting_pause,
     meeting_status,
@@ -1194,18 +1263,17 @@ mod tests {
 
     #[test]
     fn permission_messages() {
-        assert_eq!(permission_message(true, &SystemAudioStatus::Available), None);
+        assert_eq!(permission_message(true, &SystemAudioStatus::Available, true), None);
         let unsupported = SystemAudioStatus::Unsupported { message: "old".into() };
-        assert_eq!(permission_message(true, &unsupported).as_deref(), Some("old"));
+        assert_eq!(permission_message(true, &unsupported, true).as_deref(), Some("old"));
         let needs = SystemAudioStatus::NeedsPermission { message: "allow".into() };
-        let m = permission_message(false, &needs).unwrap();
-        if cfg!(target_os = "macos") {
-            assert!(m.contains("restart"), "{m}");
-            // Granted but preflight still false until restart.
-            assert!(permission_message(true, &needs).unwrap().contains("restart"));
-        } else {
-            assert_eq!(m, "allow");
-        }
+        // ScreenCaptureKit (macOS < 14.2): grants apply after a restart.
+        let m = permission_message(false, &needs, true).unwrap();
+        assert!(m.contains("restart"), "{m}");
+        assert!(permission_message(true, &needs, true).unwrap().contains("restart"));
+        // Process taps / other platforms: the status message, no restart.
+        assert_eq!(permission_message(false, &needs, false).as_deref(), Some("allow"));
+        assert_eq!(permission_message(true, &SystemAudioStatus::Available, false), None);
     }
 
     #[test]
@@ -1233,6 +1301,19 @@ mod tests {
         assert_eq!(track_specs(mic_track(None), None, true).len(), 1, "unsupported platform");
         assert_eq!(TrackKind::from(CoreTrack::System), TrackKind::System);
         assert_eq!(TrackKind::from(CoreTrack::Microphone), TrackKind::Microphone);
+    }
+
+    #[test]
+    fn system_only_recording() {
+        use dint_capture::testing::ScriptedSource;
+        let sys: Arc<dyn SessionSource> = Arc::new(ScriptedSource::new(Track::System, &[("out", true)]));
+        let t = system_only_track(sys);
+        assert_eq!(t.kind, CoreTrack::System);
+        assert!(t.required, "the only track must start");
+        assert!(matches!(t.idle, dint_capture::IdlePolicy::FillSilence { .. }));
+        let now = dint_core::now();
+        assert!(default_title(now, Sources::MicAndSystem).starts_with("Meeting "));
+        assert!(default_title(now, Sources::SystemOnly).starts_with("System audio "));
     }
 
     #[test]

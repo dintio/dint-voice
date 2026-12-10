@@ -1321,11 +1321,17 @@ dependencies = [
 name = "dint-capture"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "cpal",
  "dint-core",
  "dint-plugin",
  "fs4",
  "hound",
+ "objc2",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-foundation",
  "screencapturekit",
  "serde",
  "serde_json",

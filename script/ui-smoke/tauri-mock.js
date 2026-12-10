@@ -170,6 +170,8 @@
       diarize: { model: "pyannote-seg", name: "Speaker detection", sizeBytes: 32e6, installed: false, downloading: false },
     }),
     system_audio_status: () => ({ state: "available", enabled: true }),
+    system_audio_start: () => "m-system",
+    request_system_audio_permission: () => ({ granted: true, state: "available", message: null }),
     storage_info: () => ({ freeBytes: 182e9, audioDir: "/Users/demo/audio", videoDir: "/Users/demo/Movies/Dint" }),
     list_recordings: () => [
       { id: "r1", startedAt: iso(200), durationMs: 125000, state: "done", recovered: false, mediaPath: null, width: 2560, height: 1600, bytes: 48e6, meetingId: null },

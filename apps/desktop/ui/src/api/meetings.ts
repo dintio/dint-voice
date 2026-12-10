@@ -9,6 +9,7 @@ import type {
   ScreenRecording,
   ScreenStatus,
   ScreenTarget,
+  SystemAudioPermission,
   SystemAudioStatus,
 } from "../gen/types";
 import { invoke } from "../ipc";
@@ -41,6 +42,7 @@ export type {
   ScreenTarget,
   Segment,
   Speaker,
+  SystemAudioPermission,
   SystemAudioStatus,
   TrackLevel,
 } from "../gen/types";
@@ -63,6 +65,10 @@ export const meetingsApi = {
   exportMeeting: (id: string, format: ExportFormat) => invoke<string | null>("export_meeting", { id, format }),
   info: () => invoke<RecordingInfo>("recording_info"),
   systemAudioStatus: () => invoke<SystemAudioStatus>("system_audio_status"),
+  /** Shows the OS prompt for system audio (macOS 14.2+: "System Audio Recording Only"). */
+  requestSystemAudioPermission: () => invoke<SystemAudioPermission>("request_system_audio_permission"),
+  /** Record only the system audio (no microphone); transcribed like a meeting. */
+  startSystemAudio: () => invoke<string>("system_audio_start"),
   screenTargets: () => invoke<ScreenTarget[]>("screen_targets"),
   screenStart: (targetId: string, region?: Region | null) => invoke<string>("screen_start", { targetId, region: region ?? null }),
   screenStop: () => invoke<void>("screen_stop"),

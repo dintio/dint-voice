@@ -4,6 +4,7 @@ import { onboardingApi } from "../onboarding/api";
 import { useAction, useLiveStatus } from "../hooks";
 import { meetingsApi, type ScreenRecording, type ScreenStatus, type ScreenTarget } from "../api/meetings";
 import { mediaApi, type PickedRegion } from "../api/media";
+import { SystemAudioPanel } from "../components/SystemAudioPanel";
 import { CameraPanel } from "../components/CameraPanel";
 import { ErrorNote } from "../components/ErrorNote";
 import { LevelMeter } from "../components/LevelMeter";
@@ -213,6 +214,7 @@ export function RecordingsPage() {
         {status.error && <ErrorNote text={status.error} />}
         <div className="muted small">The screen is recorded with your microphone. System audio is not captured yet.</div>
       </div>
+      <SystemAudioPanel busyElsewhere={live} />
       <CameraPanel screenBusy={live} onFinished={reload} />
       <div className="list">
         {recordings === null ? null : recordings.length === 0 ? (
