@@ -41,6 +41,7 @@ dint-sync.workspace = true
 dint-clipboard.workspace = true
 dint-video.workspace = true
 dint-exec.workspace = true
+dint-recording.workspace = true
 uuid.workspace = true
 anyhow.workspace = true
 serde.workspace = true

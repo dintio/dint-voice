@@ -563,6 +563,45 @@ fn video_writer_can_be_attached_and_is_finalized() {
 }
 
 #[test]
+fn attached_writers_begin_at_t0() {
+    struct Begin(std::path::PathBuf, Arc<std::sync::Mutex<Vec<u64>>>);
+    impl TrackWriter for Begin {
+        fn kind(&self) -> TrackKind {
+            TrackKind::Screen
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes_written(&self) -> u64 {
+            0
+        }
+        fn media_ns(&self) -> u64 {
+            0
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finalize(self: Box<Self>) -> std::io::Result<FinishedTrack> {
+            Ok(FinishedTrack { kind: TrackKind::Screen, path: self.0, bytes: 0, duration_ms: 0 })
+        }
+        fn begin(&mut self, t0_ns: u64) {
+            self.1.lock().unwrap().push(t0_ns);
+        }
+    }
+    let rig = Rig::new();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = rig.session(false);
+    s.attach_writer(Box::new(Begin(rig.dir.join("audio/v.part"), calls.clone())), "v").unwrap();
+    s.start().unwrap();
+    assert!(calls.lock().unwrap().is_empty(), "not while arming");
+    rig.run(&mut s, 10, 0.1);
+    assert_eq!(s.state(), RecordingState::Recording);
+    assert_eq!(*calls.lock().unwrap(), vec![s.manifest().t0_clock_ns.unwrap()], "once, with the session t0");
+    rig.run(&mut s, 50, 0.1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn invalid_configs_are_rejected() {
     let rig = Rig::new();
     let clock: Arc<dyn dint_core::RecordingClock> = Arc::new(rig.clock.clone());

@@ -43,4 +43,4 @@ pub use sck::SckSource;
 pub use source::{CaptureOptions, FrameSink, TargetKind, VideoSource, VideoStream, VideoTarget};
 pub use sync::{DriftMeter, SyncPoint};
 pub use synthetic::{COUNTER_BITS, SyntheticSource, read_counter, test_pattern};
-pub use writer::{VideoTrackStats, VideoTrackWriter};
+pub use writer::{VideoStatsHandle, VideoTrackStats, VideoTrackWriter};

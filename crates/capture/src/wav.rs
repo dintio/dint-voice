@@ -284,6 +284,9 @@ pub trait TrackWriter: Send {
     fn sync(&mut self) -> io::Result<()>;
     /// Close the file and move it to its final name.
     fn finalize(self: Box<Self>) -> io::Result<FinishedTrack>;
+    /// The session reached `Recording`: its timeline starts at `t0_ns`
+    /// (recording clock). Video writers start their pacer and pump here.
+    fn begin(&mut self, _t0_ns: u64) {}
     /// The session paused: stop advancing media time (video pacers). Audio
     /// writers need nothing here because the session stops feeding them.
     fn pause(&mut self) {}

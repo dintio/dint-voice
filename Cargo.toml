@@ -33,6 +33,7 @@ dint-media = { path = "crates/media" }
 dint-modes = { path = "crates/modes" }
 dint-sync = { path = "crates/sync" }
 dint-video = { path = "crates/video" }
+dint-recording = { path = "crates/recording" }
 
 anyhow = "1"
 thiserror = "2"

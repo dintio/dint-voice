@@ -740,6 +740,9 @@ impl RecordingSession {
             t.last_sync_ns = now;
         }
         self.t0_ns = Some(now);
+        for w in &mut self.external {
+            w.begin(now);
+        }
         self.apply(RecordingEvent::Armed)?;
         Ok(())
     }

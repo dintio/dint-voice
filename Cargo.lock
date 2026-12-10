@@ -1528,6 +1528,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dint-recording"
+version = "0.1.0"
+dependencies = [
+ "dint-capture",
+ "dint-core",
+ "dint-store",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "dint-secrets"
 version = "0.1.0"
 dependencies = [
@@ -1633,6 +1645,7 @@ dependencies = [
  "dint-notify",
  "dint-plugin",
  "dint-probe",
+ "dint-recording",
  "dint-secrets",
  "dint-shell",
  "dint-shortcuts",

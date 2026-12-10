@@ -1,0 +1,21 @@
+[package]
+name = "dint-recording"
+description = "One recording session controller (meeting, screen, camera) and the RecordingControl behind every start/stop entry point. Framework neutral."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-core.workspace = true
+dint-capture.workspace = true
+dint-store.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
