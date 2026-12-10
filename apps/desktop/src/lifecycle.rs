@@ -6,6 +6,8 @@
 //! - On exit, a `dint_shell::lifecycle::ShutdownCoordinator` runs the
 //!   participants in order: recordings (meeting/screen/camera, one
 //!   controller, `StopReason::Shutdown`, bounded wait) → dictation runtime → plugins.
+//!   The total budget is `lifecycle.shutdown_timeout_ms`; the recordings
+//!   leave [`crate::recording::SHUTDOWN_RESERVE`] of it to the later participants.
 //! - While any recording runs, a `dint_shell::power` keep-awake assertion is held.
 
 use dint_recording::ControlSnapshot;
@@ -30,8 +32,21 @@ pub fn started_by_autostart() -> bool {
     std::env::args().any(|a| a == AUTOSTART_ARG)
 }
 
+/// Bounds for `lifecycle.shutdown_timeout_ms`.
+const MIN_BUDGET_MS: u32 = 2_000;
+const MAX_BUDGET_MS: u32 = 60_000;
+
+/// Total shutdown budget from the setting (clamped; pure, tested).
+pub fn shutdown_budget(setting_ms: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(u64::from(setting_ms.clamp(MIN_BUDGET_MS, MAX_BUDGET_MS)))
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let coordinator = ShutdownCoordinator::default();
+    let budget_ms = app
+        .try_state::<AppState>()
+        .map(|s| s.store().get_or_default(&dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS))
+        .unwrap_or_else(|| dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS.default_value());
+    let coordinator = ShutdownCoordinator::new(shutdown_budget(budget_ms));
     {
         let app = app.clone();
         coordinator.register(FnParticipant::new("control", order::REFUSE_NEW_WORK, move |_| {
@@ -41,8 +56,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app = app.clone();
-        coordinator.register(FnParticipant::new("recording", order::RECORDING, move |_| {
-            crate::recording::shutdown(&app);
+        coordinator.register(FnParticipant::new("recording", order::RECORDING, move |deadline| {
+            crate::recording::shutdown(&app, deadline);
             Ok(())
         }));
     }
@@ -258,6 +273,65 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["meeting", "dictation", "plugins"]);
         // A second exit is refused, so shutdown runs once.
         assert!(c.exit(0, ShutdownReason::UserQuit).is_err());
+    }
+
+    #[test]
+    fn budget_comes_from_the_setting() {
+        assert_eq!(shutdown_budget(15_000), std::time::Duration::from_secs(15));
+        assert_eq!(shutdown_budget(0), std::time::Duration::from_secs(2), "clamped up");
+        assert_eq!(shutdown_budget(u32::MAX), std::time::Duration::from_secs(60), "clamped down");
+        let default = dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS.default_value();
+        assert!(
+            shutdown_budget(default) > crate::recording::SHUTDOWN_RESERVE,
+            "the default leaves the recordings time to finish"
+        );
+    }
+
+    /// A recording participant that waits as long as it may never pushes
+    /// the dictation engine or the plugins out of the budget.
+    #[test]
+    fn slow_recording_leaves_time_for_later_participants() {
+        use crate::recording::shutdown_deadline;
+        use std::time::{Duration, Instant};
+        let log = Arc::new(M::new(Vec::new()));
+        // Small numbers: 300 ms budget, 120 ms reserve, recording cap 10 s.
+        let c = ShutdownCoordinator::new(Duration::from_millis(300));
+        let reserve = Duration::from_millis(120);
+        {
+            let log = log.clone();
+            c.register(FnParticipant::new("recording", order::RECORDING, move |deadline| {
+                // Post-processing that never finishes: wait until our deadline.
+                let until = shutdown_deadline(Instant::now(), deadline, reserve, Duration::from_secs(10));
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                log.lock().unwrap().push("recording");
+                Ok(())
+            }));
+        }
+        for (name, ord) in [("dictation", order::ENGINE), ("plugins", order::PLUGINS)] {
+            let log = log.clone();
+            c.register(FnParticipant::new(name, ord, move |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                log.lock().unwrap().push(name);
+                Ok(())
+            }));
+        }
+        let report = c.exit(0, ShutdownReason::UserQuit).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(*log.lock().unwrap(), ["recording", "dictation", "plugins"]);
+    }
+
+    #[test]
+    fn recording_deadline_respects_cap_and_reserve() {
+        use crate::recording::shutdown_deadline;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let s = Duration::from_secs;
+        // Plenty of budget: the own cap wins.
+        assert_eq!(shutdown_deadline(now, now + s(60), s(4), s(10)), now + s(10));
+        // Tight budget: the reserve for later participants wins.
+        assert_eq!(shutdown_deadline(now, now + s(9), s(4), s(10)), now + s(5));
+        // Budget smaller than the reserve: no wait at all (still stops).
+        assert_eq!(shutdown_deadline(now, now + s(3), s(4), s(10)), now);
     }
 
     #[test]

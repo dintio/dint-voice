@@ -174,8 +174,10 @@ pub static SHORTCUTS_BACKEND: SettingKey<String> = SettingKey::device("shortcuts
 pub static AUTOSTART_ENABLED: SettingKey<bool> = SettingKey::device("autostart.enabled", no);
 pub static APP_START_HIDDEN: SettingKey<bool> = SettingKey::device("app.start_hidden", yes);
 pub static APP_KEEP_RUNNING_IN_TRAY: SettingKey<bool> = SettingKey::user("app.keep_running_in_tray", yes);
+/// Total budget for a clean quit: recordings (stop + mux, up to 10 s), then
+/// the dictation engine and plugins (about 2 s each).
 pub static LIFECYCLE_SHUTDOWN_TIMEOUT_MS: SettingKey<u32> =
-    SettingKey::device("lifecycle.shutdown_timeout_ms", || 5000);
+    SettingKey::device("lifecycle.shutdown_timeout_ms", || 15_000);
 pub static LIFECYCLE_CONFIRM_QUIT_DURING_MEETING: SettingKey<bool> =
     SettingKey::user("lifecycle.confirm_quit_during_meeting", yes);
 pub static UPDATES_AUTO_CHECK: SettingKey<bool> = SettingKey::device("updates.auto_check", yes);
@@ -322,8 +324,10 @@ pub static LLM_MODEL: SettingKey<String> = SettingKey::user("llm.model", String:
 pub static LLM_CLIPROXY_ENABLED: SettingKey<bool> = SettingKey::device("llm.cliproxy.enabled", no);
 pub static LLM_CLIPROXY_BASE_URL: SettingKey<String> =
     SettingKey::device("llm.cliproxy.base_url", || s(CLIPROXY_DEFAULT_BASE));
-/// Never send text or audio to a cloud service.
-pub static PRIVACY_LOCAL_ONLY: SettingKey<bool> = SettingKey::user("privacy.local_only", no);
+/// Never send text or audio to a cloud service. Device-scoped (like
+/// `stt.cloud_consent`): a privacy choice made on one computer must not
+/// switch cloud use on or off on another.
+pub static PRIVACY_LOCAL_ONLY: SettingKey<bool> = SettingKey::device("privacy.local_only", no);
 
 pub static LLM_CLEANUP_BUDGET_MS: SettingKey<u32> = SettingKey::user("llm.cleanup.budget_ms", || 2500);
 pub static LLM_CLEANUP_MAX_LENGTH_CHANGE: SettingKey<f64> =
@@ -608,6 +612,7 @@ mod tests {
         assert_eq!(scope_of("sync.folder"), Scope::Device);
         assert_eq!(scope_of("sync.url"), Scope::Device);
         assert_eq!(scope_of("stt.cloud_consent"), Scope::Device);
+        assert_eq!(scope_of("privacy.local_only"), Scope::Device);
         assert_eq!(scope_of("llm.cliproxy.base_url"), Scope::Device);
         assert_eq!(scope_of("onboarding.completed"), Scope::Device);
         assert_eq!(scope_of("language.enabled"), Scope::User);
@@ -619,7 +624,6 @@ mod tests {
     fn user_preferences_sync() {
         for k in [
             "ui.language",
-            "privacy.local_only",
             "llm.provider",
             "llm.model",
             "llm.base_url",

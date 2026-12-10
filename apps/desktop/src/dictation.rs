@@ -96,15 +96,27 @@ pub struct StatusCell(pub Mutex<DictationStatus>);
 
 /// Remember and broadcast a status change.
 pub fn emit_status(app: &AppHandle, status: DictationStatus) {
-    if let Some(cell) = app.try_state::<StatusCell>() {
-        *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-    }
+    let prev = app.try_state::<StatusCell>().map(|cell| {
+        std::mem::replace(&mut *cell.0.lock().unwrap_or_else(|e| e.into_inner()), status.clone())
+    });
     crate::windows::on_dictation_status(app, &status);
     crate::ops::on_dictation_status(app, &status);
-    crate::recording::notify(app);
+    // Level meter updates arrive many times a second; the recording control
+    // only cares about phase changes.
+    if !is_level_update(prev.as_ref(), &status) {
+        crate::recording::notify(app);
+    }
     if let Err(e) = app.emit(STATUS_EVENT, status) {
         tracing::warn!(%e, "emitting dictation status failed");
     }
+}
+
+/// Whether `next` only moves the level meter of the phase `prev` already announced.
+fn is_level_update(prev: Option<&DictationStatus>, next: &DictationStatus) -> bool {
+    next.level.is_some()
+        && next.dictation.is_none()
+        && next.message.is_none()
+        && prev.is_some_and(|p| p.state == next.state)
 }
 
 /// Dictator + shortcut listener, held in Tauri managed state.
@@ -118,8 +130,36 @@ pub struct Runtime {
     /// can run at the same time (settings save, download done, window focus).
     shortcut_op: Mutex<()>,
     /// Serializes [`Runtime::apply`] (settings dispatcher and the
-    /// `apply_dictation_settings` command can run at the same time).
-    applying: Mutex<()>,
+    /// `apply_dictation_settings` command can run at the same time) and
+    /// remembers what it applied last, so a repeated apply is a no-op.
+    applying: Mutex<Option<Applied>>,
+}
+
+/// What [`Runtime::apply`] applied last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Applied {
+    binding: String,
+    mode: ShortcutMode,
+    model: String,
+    model_installed: bool,
+}
+
+/// What an apply has to do besides `set_config` (pure; tested).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ApplyPlan {
+    /// Restart the global shortcut listener. Restarting drops a running
+    /// Hold-mode press (its Released event), so only on a binding / mode
+    /// change or when no listener runs (first apply, earlier failure).
+    restart_shortcut: bool,
+    /// Load the speech model in the background (new model, or it just got installed).
+    preload: bool,
+}
+
+fn apply_plan(prev: Option<&Applied>, next: &Applied, listening: bool) -> ApplyPlan {
+    let restart_shortcut =
+        !listening || prev.is_none_or(|p| p.binding != next.binding || p.mode != next.mode);
+    let preload = next.model_installed && prev.is_none_or(|p| p.model != next.model || !p.model_installed);
+    ApplyPlan { restart_shortcut, preload }
 }
 
 impl Runtime {
@@ -267,7 +307,7 @@ impl Runtime {
             shortcut_error: Mutex::new(None),
             download: Mutex::new(None),
             shortcut_op: Mutex::new(()),
-            applying: Mutex::new(()),
+            applying: Mutex::new(None),
         }
     }
 
@@ -281,18 +321,32 @@ impl Runtime {
         lock(&self.download).as_ref().map(|d| d.model.clone())
     }
 
-    /// (Re)apply settings: dictation config and the global shortcut.
+    /// (Re)apply settings: dictation config, and only when they changed the
+    /// global shortcut and the model preload. Idempotent: the settings
+    /// dispatcher and `apply_dictation_settings` may both call it for one save.
     pub fn apply(&self, app: &AppHandle) {
-        let _applying = lock(&self.applying);
+        let mut applied = lock(&self.applying);
         let state = app.state::<AppState>();
         let p = prefs(&state);
+        let models_dir = state.dirs.models();
+        let next = Applied {
+            binding: p.binding.clone(),
+            mode: p.mode,
+            model: p.config.model.clone(),
+            model_installed: dint_engine::is_installed(&models_dir, &p.config.model),
+        };
+        let listening = lock(&self.shortcut).is_some();
+        let plan = apply_plan(applied.as_ref(), &next, listening);
         self.dictator.set_config(p.config.clone());
-        self.start_shortcut(&state, &p);
+        if plan.restart_shortcut {
+            self.start_shortcut(&state, &p);
+        }
+        *applied = Some(next);
+        drop(applied);
 
         // Load the model in the background so the first dictation is fast.
-        let model = p.config.model;
-        let models_dir = state.dirs.models();
-        if dint_engine::is_installed(&models_dir, &model) {
+        if plan.preload {
+            let model = p.config.model;
             let registry = state.registry.clone();
             std::thread::spawn(move || {
                 let engine = registry
@@ -542,6 +596,51 @@ mod tests {
         );
         let idle = serde_json::to_value(DictationStatus::default()).unwrap();
         assert_eq!(idle, serde_json::json!({"state": "idle"}));
+    }
+
+    #[test]
+    fn level_updates_do_not_notify_the_recording_control() {
+        let st = |state, level: Option<f32>| DictationStatus { state, level, ..Default::default() };
+        let rec = st(DictationState::Recording, None);
+        assert!(is_level_update(Some(&rec), &st(DictationState::Recording, Some(0.4))));
+        // Phase change, first status, or a status without a level: notify.
+        assert!(!is_level_update(
+            Some(&st(DictationState::Idle, None)),
+            &st(DictationState::Recording, Some(0.1))
+        ));
+        assert!(!is_level_update(None, &st(DictationState::Recording, Some(0.1))));
+        assert!(!is_level_update(Some(&rec), &rec));
+        let msg = DictationStatus { message: Some("x".into()), ..st(DictationState::Recording, Some(0.1)) };
+        assert!(!is_level_update(Some(&rec), &msg));
+    }
+
+    fn applied(binding: &str, mode: ShortcutMode, model: &str, installed: bool) -> Applied {
+        Applied { binding: binding.into(), mode, model: model.into(), model_installed: installed }
+    }
+
+    #[test]
+    fn apply_restarts_the_shortcut_only_on_binding_or_mode_change() {
+        let a = applied("Alt+Space", ShortcutMode::Hold, "m1", true);
+        let first = apply_plan(None, &a, false);
+        assert_eq!(first, ApplyPlan { restart_shortcut: true, preload: true });
+        // Same settings again (dispatcher + UI apply for one save): nothing to do.
+        assert_eq!(apply_plan(Some(&a), &a, true), ApplyPlan::default());
+        // Language / live / mic changes are not part of `Applied`: no restart, no preload.
+        let b = applied("Alt+Space", ShortcutMode::Toggle, "m1", true);
+        assert_eq!(apply_plan(Some(&a), &b, true), ApplyPlan { restart_shortcut: true, preload: false });
+        let c = applied("Ctrl+D", ShortcutMode::Hold, "m1", true);
+        assert!(apply_plan(Some(&a), &c, true).restart_shortcut);
+        // No listener (earlier failure): retried.
+        assert!(apply_plan(Some(&a), &a, false).restart_shortcut);
+    }
+
+    #[test]
+    fn apply_preloads_only_a_new_or_newly_installed_model() {
+        let a = applied("Alt+Space", ShortcutMode::Hold, "m1", true);
+        assert!(apply_plan(Some(&a), &applied("Alt+Space", ShortcutMode::Hold, "m2", true), true).preload);
+        assert!(!apply_plan(Some(&a), &applied("Alt+Space", ShortcutMode::Hold, "m2", false), true).preload);
+        let missing = applied("Alt+Space", ShortcutMode::Hold, "m1", false);
+        assert!(apply_plan(Some(&missing), &a, true).preload, "download finished");
     }
 
     #[test]

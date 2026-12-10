@@ -54,6 +54,9 @@ struct Shared {
     preferred: InsertPreferences,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
+    /// True while `start` runs (guard, slow `open_session`), before the
+    /// session is installed. Lets recordings refuse a start in progress.
+    starting: AtomicBool,
     session: Mutex<Option<Session>>,
     /// Cancel flag of the session that is recording or finishing.
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
@@ -99,6 +102,7 @@ impl Dictator {
                 start_guard: Mutex::new(None),
                 preferred: InsertPreferences::default(),
                 busy: AtomicBool::new(false),
+                starting: AtomicBool::new(false),
                 session: Mutex::new(None),
                 cancel_flag: Mutex::new(None),
             }),
@@ -142,6 +146,11 @@ impl Dictator {
         lock(&self.shared.session).is_some()
     }
 
+    /// True while `start` is opening the session (busy, not recording yet).
+    pub fn is_starting(&self) -> bool {
+        self.shared.starting.load(Ordering::SeqCst)
+    }
+
     /// True while recording or while the last dictation is still being
     /// transcribed / inserted. `start` fails with [`Error::Busy`] meanwhile.
     pub fn is_busy(&self) -> bool {
@@ -154,8 +163,15 @@ impl Dictator {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             return Err(Error::Busy);
         }
+        // Visible before the guard runs: a recording that reserves its slot
+        // after this point sees `starting` in its precheck; one that reserved
+        // before is seen by the guard. The fence pairs with the one in the
+        // recording precheck (store → load on both sides).
+        self.shared.starting.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let guard = lock(&self.shared.start_guard).clone();
         if let Some(reason) = guard.and_then(|g| g()) {
+            self.shared.starting.store(false, Ordering::SeqCst);
             self.shared.busy.store(false, Ordering::SeqCst);
             return Err(Error::Blocked(reason));
         }
@@ -163,10 +179,14 @@ impl Dictator {
             Ok(session) => {
                 *lock(&self.shared.cancel_flag) = Some(session.cancelled.clone());
                 *lock(&self.shared.session) = Some(session);
+                // Cleared after the session is installed: there is no moment
+                // where the dictation looks neither starting nor recording.
+                self.shared.starting.store(false, Ordering::SeqCst);
                 self.shared.status(Status::Recording { level: 0.0 });
                 Ok(())
             }
             Err(e) => {
+                self.shared.starting.store(false, Ordering::SeqCst);
                 self.shared.busy.store(false, Ordering::SeqCst);
                 self.shared.status(Status::Failed(e.to_string()));
                 Err(e)

@@ -15,7 +15,11 @@
 //!   transcription).
 //!
 //! Lock order: slot → (released) → adapter → session. The slot mutex is
-//! never held across slow work or while a session/adapter lock is taken.
+//! never held across slow work or while a session/adapter lock is taken,
+//! and no lock is held while events go to the sink. [`RecordingController::view`]
+//! (start guard, `RecordingControl::notify` from the dictation audio
+//! thread, tray) only takes the slot mutex, so it never waits on the status
+//! thread, which holds the adapter and session locks while it polls.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,12 +124,14 @@ impl Phase {
     }
 }
 
-/// What the controller tells its host (instead of `app.emit`).
+/// What the controller tells its host (instead of `app.emit`). `P` is the
+/// status payload type, chosen by the host (the app uses its typed status
+/// DTOs; tests use JSON).
 #[derive(Debug, Clone, PartialEq)]
-pub enum SessionEvent {
+pub enum SessionEvent<P = Value> {
     /// Status payload for the kind's status event (`meeting-status`, …),
     /// built by the kind ([`ActiveKind::status`] / [`ActiveKind::phase_status`]).
-    Status { kind: Kind, payload: Value },
+    Status { kind: Kind, payload: P },
     /// The slot changed phase (tray, overlay, keep-awake, RecordingControl).
     Changed { kind: Kind, phase: Phase },
     /// Post-processing of a stopped recording finished.
@@ -133,11 +139,11 @@ pub enum SessionEvent {
 }
 
 /// Event sink, like `dint_dictation::StatusCallback`.
-pub type EventCallback = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+pub type EventCallback<P = Value> = Arc<dyn Fn(SessionEvent<P>) + Send + Sync>;
 
 /// Work after a successful stop, run on a background thread (mux, insert
 /// rows, transcription). Returns an optional final status payload.
-pub type PostWork = Box<dyn FnOnce() -> Option<Value> + Send>;
+pub type PostWork<P = Value> = Box<dyn FnOnce() -> Option<P> + Send>;
 
 /// Where a recording failed (passed to [`ActiveKind::fail`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,24 +321,24 @@ impl PrepareCtx {
 
 /// Result of [`KindAdapter::prepare`]: a built (not started) session and the
 /// kind's live part.
-pub struct Prepared {
+pub struct Prepared<P = Value> {
     pub session: RecordingSession,
-    pub active: Box<dyn ActiveKind>,
+    pub active: Box<dyn ActiveKind<P>>,
 }
 
 /// Builds one recording of a kind. Runs during the `Starting` reservation,
 /// so it may do slow work.
-pub trait KindAdapter: Send {
+pub trait KindAdapter<P = Value>: Send {
     fn kind(&self) -> Kind;
     /// Amend the new `recordings` row (e.g. the meeting link).
     fn row(&self, _rec: &mut Recording) {}
     /// Build the session: tracks, attached writers, capture streams. On
     /// error the adapter cleans up what it opened (drop).
-    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared, RecordingError>;
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<P>, RecordingError>;
 }
 
 /// The live part of a kind while it records.
-pub trait ActiveKind: Send {
+pub trait ActiveKind<P = Value>: Send {
     /// Rows written before the `recordings` row (e.g. the `meetings` row it references).
     fn persist_before(&mut self, _rec: &Recording, _s: &RecordingSession) -> Result<(), String> {
         Ok(())
@@ -351,10 +357,10 @@ pub trait ActiveKind: Send {
         None
     }
     /// Status payload of a running session.
-    fn status(&self, s: &RecordingSession) -> Value;
+    fn status(&self, s: &RecordingSession) -> P;
     /// Status payload for a phase without a running session
     /// (`arming`, `processing`, `idle`), optionally with an error.
-    fn phase_status(&self, phase: Phase, error: Option<&str>) -> Value;
+    fn phase_status(&self, phase: Phase, error: Option<&str>) -> P;
     /// `Err(message)` when this kind cannot pause.
     fn check_pause(&self) -> Result<(), String> {
         Ok(())
@@ -365,7 +371,7 @@ pub trait ActiveKind: Send {
     /// Synchronous part after a successful stop (rows that must exist before
     /// the command returns); the returned work runs on a background thread.
     /// `t0_ns` is the session t0 on the recording clock (A/V offsets).
-    fn finish(self: Box<Self>, f: &FinishedRecording, t0_ns: Option<u64>) -> Result<PostWork, String>;
+    fn finish(self: Box<Self>, f: &FinishedRecording, t0_ns: Option<u64>) -> Result<PostWork<P>, String>;
     /// The recording failed at `stage` (row already marked failed): clean up
     /// what the kind owns, mark extra rows, tell the user.
     fn fail(self: Box<Self>, stage: FailStage, code: &str, message: &str);
@@ -440,62 +446,76 @@ fn start_error(e: &CaptureError) -> RecordingError {
     }
 }
 
-type SharedActive = Arc<Mutex<Option<Box<dyn ActiveKind>>>>;
+/// Row error code of a start that finished after the controller closed.
+const E_SHUTDOWN: &str = "E_SHUTDOWN";
 
-struct Live {
+type SharedActive<P> = Arc<Mutex<Option<Box<dyn ActiveKind<P>>>>>;
+
+struct Live<P> {
     generation: u64,
     recording: Id<Recording>,
     session: SharedSession,
-    active: SharedActive,
+    active: SharedActive<P>,
     ticker: Option<Ticker>,
     stop_status: Arc<AtomicBool>,
     phase: Phase,
 }
 
-enum Slot {
+enum Slot<P> {
     Starting,
-    Active(Box<Live>),
+    Active(Box<Live<P>>),
 }
 
-struct Entry {
+struct Entry<P> {
     kind: Kind,
-    slot: Slot,
+    slot: Slot<P>,
 }
 
-#[derive(Default)]
-struct State {
-    entry: Option<Entry>,
+struct State<P> {
+    entry: Option<Entry<P>>,
     generation: u64,
     pending_posts: usize,
     closed: bool,
 }
 
-struct Inner {
+impl<P> Default for State<P> {
+    fn default() -> Self {
+        Self { entry: None, generation: 0, pending_posts: 0, closed: false }
+    }
+}
+
+struct Inner<P> {
     cfg: ControllerConfig,
     store: Arc<dyn SessionStore>,
-    state: Mutex<State>,
+    state: Mutex<State<P>>,
     changed: Condvar,
-    sink: Mutex<Option<EventCallback>>,
+    sink: Mutex<Option<EventCallback<P>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The one recording session controller. Cheap to clone.
-#[derive(Clone)]
-pub struct RecordingController {
-    inner: Arc<Inner>,
+/// The one recording session controller. Cheap to clone. `P` is the
+/// status payload type (see [`SessionEvent`]).
+pub struct RecordingController<P = Value> {
+    inner: Arc<Inner<P>>,
+}
+
+impl<P> Clone for RecordingController<P> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
 }
 
 /// Clears the `Starting` reservation when a start returns early.
-struct Reservation<'a> {
-    inner: &'a Inner,
+struct Reservation<'a, P> {
+    inner: &'a Inner<P>,
     kind: Kind,
     armed: bool,
 }
 
-impl Drop for Reservation<'_> {
+impl<P> Drop for Reservation<'_, P> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -511,8 +531,8 @@ impl Drop for Reservation<'_> {
     }
 }
 
-impl Inner {
-    fn emit(&self, event: SessionEvent) {
+impl<P> Inner<P> {
+    fn emit(&self, event: SessionEvent<P>) {
         let sink = lock(&self.sink).clone();
         if let Some(sink) = sink {
             sink(event);
@@ -528,7 +548,7 @@ impl Inner {
     }
 }
 
-impl RecordingController {
+impl<P: Send + 'static> RecordingController<P> {
     pub fn new(cfg: ControllerConfig, store: Arc<dyn SessionStore>) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -542,7 +562,7 @@ impl RecordingController {
     }
 
     /// Set the event sink (replaces the previous one).
-    pub fn set_sink(&self, sink: EventCallback) {
+    pub fn set_sink(&self, sink: EventCallback<P>) {
         *lock(&self.inner.sink) = Some(sink);
     }
 
@@ -577,7 +597,7 @@ impl RecordingController {
 
     /// Status payload of `kind`: `Ok(None)` when nothing of that kind runs,
     /// `Err(phase)` while it is only reserved (`Starting`).
-    pub fn status(&self, kind: Kind) -> Result<Option<Value>, Phase> {
+    pub fn status(&self, kind: Kind) -> Result<Option<P>, Phase> {
         let (session, active) = {
             let st = lock(&self.inner.state);
             match st.entry.as_ref() {
@@ -595,7 +615,7 @@ impl RecordingController {
     }
 
     /// Start a recording. Refuses (Busy) while any recording runs or starts.
-    pub fn start(&self, adapter: Box<dyn KindAdapter>) -> Result<StartInfo, RecordingError> {
+    pub fn start(&self, adapter: Box<dyn KindAdapter<P>>) -> Result<StartInfo, RecordingError> {
         self.start_with(adapter, &|| Ok(()))
     }
 
@@ -604,7 +624,7 @@ impl RecordingController {
     /// check and the reservation cannot race with the other side.
     pub fn start_with(
         &self,
-        adapter: Box<dyn KindAdapter>,
+        adapter: Box<dyn KindAdapter<P>>,
         precheck: &dyn Fn() -> Result<(), RecordingError>,
     ) -> Result<StartInfo, RecordingError> {
         let inner = &*self.inner;
@@ -680,9 +700,39 @@ impl RecordingController {
         };
         active.on_started(&session);
         let stop_status = Arc::new(AtomicBool::new(false));
-        let active: SharedActive = Arc::new(Mutex::new(Some(active)));
+        let active: SharedActive<P> = Arc::new(Mutex::new(Some(active)));
         let generation = {
             let mut st = lock(&inner.state);
+            if st.closed {
+                // `shutdown` ran (and gave up waiting) while this start was
+                // slow: do not install a recording nobody will stop.
+                drop(st);
+                drop(ticker);
+                let mut s = lock(&session);
+                let r = if s.state() == CoreState::Arming {
+                    s.cancel()
+                } else {
+                    s.stop(StopReason::Shutdown).map(|_| ())
+                };
+                if let Err(c) = r {
+                    tracing::warn!("cancel after shutdown: {c}");
+                }
+                drop(s);
+                let msg = "Dint Voice is shutting down";
+                if let Err(e) = inner.store.finish_recording(
+                    rec.id,
+                    RecordingState::Failed,
+                    Some(StopReason::Shutdown),
+                    0,
+                    Some(E_SHUTDOWN),
+                ) {
+                    tracing::warn!("finish_recording: {e}");
+                }
+                if let Some(active) = lock(&active).take() {
+                    active.fail(FailStage::Arming, E_SHUTDOWN, msg);
+                }
+                return Err(RecordingError::new(ErrorKind::Unavailable, msg));
+            }
             st.generation += 1;
             let generation = st.generation;
             st.entry = Some(Entry {
@@ -713,7 +763,7 @@ impl RecordingController {
         generation: u64,
         recording: Id<Recording>,
         session: SharedSession,
-        active: SharedActive,
+        active: SharedActive<P>,
         stop: Arc<AtomicBool>,
     ) {
         let this = self.clone();
@@ -814,7 +864,7 @@ impl RecordingController {
     }
 
     /// Take the live recording out of the slot (matching `kind`, or any).
-    fn take(&self, pred: impl Fn(Kind, &Live) -> bool) -> Option<(Kind, Box<Live>)> {
+    fn take(&self, pred: impl Fn(Kind, &Live<P>) -> bool) -> Option<(Kind, Box<Live<P>>)> {
         let mut st = lock(&self.inner.state);
         match st.entry.take() {
             Some(Entry { kind, slot: Slot::Active(l) }) if pred(kind, &l) => Some((kind, l)),
@@ -873,15 +923,19 @@ impl RecordingController {
     fn stop_generation(&self, generation: u64, reason: StopReason) -> Result<Kind, RecordingError> {
         let inner = &*self.inner;
         // An arming session that already gave up is aborted, not stopped.
-        let aborted = {
+        // Clone the session out of the slot first: the state lock is never
+        // held while a session lock is taken (the status thread holds the
+        // session lock while it calls into the kind).
+        let session = {
             let st = lock(&inner.state);
             match st.entry.as_ref() {
                 Some(Entry { slot: Slot::Active(l), .. }) if l.generation == generation => {
-                    lock(&l.session).aborted().map(|a| (a.code, a.message.clone()))
+                    Some(l.session.clone())
                 }
                 _ => None,
             }
         };
+        let aborted = session.and_then(|s| lock(&s).aborted().map(|a| (a.code, a.message.clone())));
         if let Some((code, message)) = aborted {
             self.abort_generation(generation, code, &message);
             return Err(RecordingError::failed(message));
@@ -947,12 +1001,12 @@ impl RecordingController {
         Ok(kind)
     }
 
-    fn spawn_post(&self, kind: Kind, post: PostWork) {
+    fn spawn_post(&self, kind: Kind, post: PostWork<P>) {
         lock(&self.inner.state).pending_posts += 1;
         let this = self.clone();
         let slot = Arc::new(Mutex::new(Some(post)));
         let s2 = slot.clone();
-        let run = move |this: &RecordingController| {
+        let run = move |this: &RecordingController<P>| {
             if let Some(post) = lock(&s2).take() {
                 let payload =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(post)).unwrap_or_else(|_| {
@@ -988,7 +1042,9 @@ impl RecordingController {
         tracing::warn!(kind = kind.as_str(), recording = %live.recording, code, "recording aborted: {message}");
         inner.fail_row(live.recording, code);
         inner.changed.notify_all();
-        if let Some(active) = lock(&live.active).take() {
+        // Take the kind out first: no lock is held across the sink or `fail`.
+        let active = lock(&live.active).take();
+        if let Some(active) = active {
             inner.emit(SessionEvent::Status {
                 kind,
                 payload: active.phase_status(Phase::Idle, Some(message)),
@@ -1024,10 +1080,11 @@ impl RecordingController {
     }
 
     /// Shutdown participant: refuse new starts, wait for a pending start,
-    /// stop the running recording with [`StopReason::Shutdown`] and wait up
-    /// to `timeout` for post-processing (mux, row inserts).
-    pub fn shutdown(&self, timeout: Duration) -> ShutdownReport {
-        let deadline = Instant::now() + timeout;
+    /// stop the running recording with [`StopReason::Shutdown`] and wait
+    /// until `deadline` for post-processing (mux, row inserts). The host
+    /// passes the shutdown participant's deadline (minus what later
+    /// participants need), so this never overruns the shutdown budget.
+    pub fn shutdown(&self, deadline: Instant) -> ShutdownReport {
         let inner = &*self.inner;
         {
             let mut st = lock(&inner.state);

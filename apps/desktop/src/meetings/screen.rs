@@ -19,11 +19,11 @@ use dint_video::{
     VideoTarget, VideoTrackWriter,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 
 use super::{FinishedPayload, iso, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::commands::{CmdError, CmdResult};
+use crate::recording::StatusPayload;
 use crate::state::AppState;
 
 #[path = "camera.rs"]
@@ -173,12 +173,12 @@ struct ScreenAdapter {
     region: Option<Region>,
 }
 
-impl KindAdapter for ScreenAdapter {
+impl KindAdapter<StatusPayload> for ScreenAdapter {
     fn kind(&self) -> Kind {
         Kind::Screen
     }
 
-    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared, RecordingError> {
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<StatusPayload>, RecordingError> {
         let state = self.app.state::<AppState>();
         let src = source(ctx.clock.clone())?;
         let target = src
@@ -284,16 +284,16 @@ pub struct ScreenStatusDto {
     pub error: Option<String>,
 }
 
-fn phase_dto(state: &str, error: Option<&str>) -> Value {
-    json(ScreenStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() })
+fn phase_dto(state: &str, error: Option<&str>) -> ScreenStatusDto {
+    ScreenStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() }
 }
 
-fn json(dto: ScreenStatusDto) -> Value {
-    serde_json::to_value(dto).unwrap_or_default()
+fn json(dto: ScreenStatusDto) -> StatusPayload {
+    StatusPayload::Screen(dto)
 }
 
-impl ActiveKind for ActiveScreen {
-    fn status(&self, s: &RecordingSession) -> Value {
+impl ActiveKind<StatusPayload> for ActiveScreen {
+    fn status(&self, s: &RecordingSession) -> StatusPayload {
         let stats = self.stats.stats();
         json(ScreenStatusDto {
             state: s.state().as_str().into(),
@@ -306,30 +306,26 @@ impl ActiveKind for ActiveScreen {
         })
     }
 
-    fn phase_status(&self, phase: Phase, error: Option<&str>) -> Value {
-        phase_dto(phase.as_str(), error)
+    fn phase_status(&self, phase: Phase, error: Option<&str>) -> StatusPayload {
+        json(phase_dto(phase.as_str(), error))
     }
 
     fn before_stop(&mut self) {
         self.stop_stream();
     }
 
-    fn finish(mut self: Box<Self>, f: &FinishedRecording, _t0_ns: Option<u64>) -> Result<PostWork, String> {
+    fn finish(
+        mut self: Box<Self>,
+        f: &FinishedRecording,
+        _t0_ns: Option<u64>,
+    ) -> Result<PostWork<StatusPayload>, String> {
         self.stop_stream();
         let screen = f.tracks.iter().find(|t| t.kind == CoreTrack::Screen).cloned();
         let mic = f.tracks.iter().find(|t| t.kind == CoreTrack::Microphone).map(|t| t.path.clone());
         let screen = screen.ok_or("The screen track could not be saved")?;
         let ActiveScreen { app, recording: rid, job, encoder, .. } = *self;
         Ok(Box::new(move || {
-            // The video timeline starts at the session t0 (the pacer is
-            // started with it), so microphone and screen share t0: no offset.
-            if let Some(mic) = mic
-                && let Err(e) = mux(&screen.path, &mic, 0.0)
-            {
-                tracing::warn!("muxing microphone into video failed: {e}");
-            }
             let state = app.state::<AppState>();
-            let bytes = std::fs::metadata(&screen.path).map(|m| m.len()).unwrap_or(screen.bytes);
             let vf = VideoFile {
                 id: Id::new(),
                 recording: rid,
@@ -342,12 +338,23 @@ impl ActiveKind for ActiveScreen {
                 fps_num: job.fps.num,
                 fps_den: job.fps.den,
                 duration_ms: screen.duration_ms,
-                bytes,
-                sha256: dint_exec::sha256_file(&screen.path).ok(),
+                bytes: screen.bytes,
+                sha256: None,
                 created_at: dint_core::now(),
             };
-            if let Err(e) = state.store().insert_video_file(&vf) {
-                tracing::warn!("saving video file row: {e}");
+            // The video timeline starts at the session t0 (the pacer is
+            // started with it), so microphone and screen share t0: no offset.
+            let muxed = save_video(
+                &state.store,
+                vf,
+                &screen.path,
+                mic.map(|mic| {
+                    let path = screen.path.clone();
+                    move || mux(&path, &mic, 0.0)
+                }),
+            );
+            if let Some(Err(e)) = muxed {
+                tracing::warn!("muxing microphone into video failed: {e}");
             }
             let _ = app.emit(STATUS_EVENT, phase_dto("idle", None));
             let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(rid));
@@ -404,23 +411,79 @@ pub fn mux_args(video: &Path, audio: &Path, out: &Path, audio_offset_s: f64) -> 
     a
 }
 
+/// Temp output of [`mux`] next to `video` (removed on failure, swept at start-up).
+pub(crate) fn mux_temp(video: &Path) -> PathBuf {
+    video.with_extension("mux.mp4")
+}
+
 pub(crate) fn mux(video: &Path, audio: &Path, audio_offset_s: f64) -> Result<(), String> {
     let reg = dint_exec::ToolRegistry::new();
     let tool = dint_exec::approve_from_path("ffmpeg", "ffmpeg", None).map_err(|_| FFMPEG_HINT.to_owned())?;
     let id = tool.id.clone();
     reg.register(tool).map_err(|e| e.to_string())?;
-    let tmp = video.with_extension("mux.mp4");
+    let tmp = mux_temp(video);
     let r = dint_meetings::transcribe::run_ffmpeg(
         &reg,
         &id,
         &mux_args(video, audio, &tmp, audio_offset_s),
         Duration::from_secs(3600),
-    );
-    match r {
-        Ok(()) => std::fs::rename(&tmp, video).map_err(|e| e.to_string()),
+    )
+    .and_then(|()| std::fs::rename(&tmp, video).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Save a finished video: insert its `video_files` row first (pointing at
+/// the playable fragmented MP4), then run `mux` (adds the microphone in
+/// place), then update size and hash. A mux that is interrupted (quit,
+/// crash) or fails still leaves a usable row. Returns the mux result, if a
+/// mux ran. The store lock is never held across the mux.
+pub(crate) fn save_video(
+    store: &Mutex<Store>,
+    mut vf: VideoFile,
+    path: &Path,
+    mux: Option<impl FnOnce() -> Result<(), String>>,
+) -> Option<Result<(), String>> {
+    vf.bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(vf.bytes);
+    vf.sha256 = None;
+    let (id, duration_ms) = (vf.id, vf.duration_ms);
+    let inserted = match lock(store).insert_video_file(&vf) {
+        Ok(()) => true,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+            tracing::warn!("saving video file row: {e}");
+            false
+        }
+    };
+    let muxed = mux.map(|m| m());
+    if inserted {
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(vf.bytes);
+        match dint_exec::sha256_file(path) {
+            Ok(sha) => {
+                if let Err(e) = lock(store).finalize_video_file(id, duration_ms, bytes, &sha) {
+                    tracing::warn!("updating video file row: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("hashing video file: {e}"),
+        }
+    }
+    muxed
+}
+
+/// Remove `*.mux.mp4` leftovers of muxes interrupted by a quit or crash
+/// (the video rows point at the original files).
+pub(crate) fn sweep_mux_temps(dir: &Path, depth: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 0 {
+                sweep_mux_temps(&path, depth - 1);
+            }
+        } else if path.to_string_lossy().ends_with(".mux.mp4") {
+            tracing::info!(path = %path.display(), "removing an interrupted mux");
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -434,9 +497,9 @@ pub async fn screen_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
 
 /// Async so it never runs on the main thread; never waits on a start.
 #[tauri::command]
-pub async fn screen_status(app: AppHandle) -> CmdResult<Value> {
+pub async fn screen_status(app: AppHandle) -> CmdResult<ScreenStatusDto> {
     Ok(match crate::recording::controller(&app).status(Kind::Screen) {
-        Ok(Some(v)) => v,
+        Ok(Some(v)) => v.screen().unwrap_or_else(|| phase_dto("idle", None)),
         Ok(None) => phase_dto("idle", None),
         Err(phase) => phase_dto(phase.as_str(), None),
     })
@@ -781,6 +844,89 @@ mod tests {
         let (w, h) = output_size(&display(), Some(Region::new(0.0, 0.0, 400.0, 300.0)), None).unwrap();
         assert_eq!((w, h), (800, 600));
         assert_eq!(max_size("native"), None);
+    }
+
+    fn video_row(rid: Id<Recording>) -> VideoFile {
+        VideoFile {
+            id: Id::new(),
+            recording: rid,
+            relative_path: "video/2026/12/x-screen.mp4".into(),
+            container: VideoContainer::Mp4,
+            codec: "h264".into(),
+            encoder: "test".into(),
+            width: 2,
+            height: 2,
+            fps_num: 30,
+            fps_den: 1,
+            duration_ms: 1500,
+            bytes: 0,
+            sha256: None,
+            created_at: dint_core::now(),
+        }
+    }
+
+    fn store_with_recording() -> (Mutex<Store>, Id<Recording>) {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recording::new(RecordingKind::Screen, "desktop");
+        store.start_recording(&rec).unwrap();
+        (Mutex::new(store), rec.id)
+    }
+
+    #[test]
+    fn video_row_exists_before_the_mux_and_is_updated_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x-screen.mp4");
+        std::fs::write(&path, b"fmp4").unwrap();
+        let (store, rid) = store_with_recording();
+        let r = save_video(
+            &store,
+            video_row(rid),
+            &path,
+            Some(|| {
+                // An interrupted mux (quit) would stop here: the row is already usable.
+                let rows = lock(&store).video_files(rid).unwrap();
+                assert_eq!(rows.len(), 1, "row inserted before the mux");
+                assert_eq!(rows[0].bytes, 4, "row points at the fMP4");
+                std::fs::write(&path, b"muxed mp4").map_err(|e| e.to_string())
+            }),
+        );
+        assert_eq!(r, Some(Ok(())));
+        let rows = lock(&store).video_files(rid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].bytes, rows[0].duration_ms), (9, 1500), "size updated after the mux");
+        assert_eq!(rows[0].sha256, dint_exec::sha256_file(&path).ok());
+    }
+
+    #[test]
+    fn failed_mux_keeps_the_row_on_the_fmp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x-screen.mp4");
+        std::fs::write(&path, b"fmp4").unwrap();
+        let (store, rid) = store_with_recording();
+        let r = save_video(&store, video_row(rid), &path, Some(|| Err("ffmpeg missing".to_owned())));
+        assert_eq!(r, Some(Err("ffmpeg missing".to_owned())));
+        let rows = lock(&store).video_files(rid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bytes, 4);
+        assert!(rows[0].sha256.is_some());
+        // Without a microphone nothing is muxed, the row is still saved.
+        let (store, rid) = store_with_recording();
+        assert_eq!(save_video(&store, video_row(rid), &path, None::<fn() -> Result<(), String>>), None);
+        assert_eq!(lock(&store).video_files(rid).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_mux_temps_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let month = dir.path().join("2026/12");
+        std::fs::create_dir_all(&month).unwrap();
+        let video = month.join("x-screen.mp4");
+        std::fs::write(&video, b"v").unwrap();
+        std::fs::write(mux_temp(&video), b"partial").unwrap();
+        assert!(mux_temp(&video).to_string_lossy().ends_with("x-screen.mux.mp4"));
+        sweep_mux_temps(dir.path(), 2);
+        assert!(video.is_file(), "the video stays");
+        assert!(!mux_temp(&video).exists(), "the temp is gone");
     }
 
     #[test]

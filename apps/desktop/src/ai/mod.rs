@@ -250,7 +250,23 @@ pub struct AiSettingsDto {
 }
 
 fn settings_dto(state: &AppState) -> AiSettingsDto {
-    let cfg = state.ai.config();
+    settings_dto_for(state, state.ai.config())
+}
+
+/// What the stored settings resolve to, without installing it (providers,
+/// cloud STT and `ai-changed` are the settings dispatcher's job).
+fn preview(state: &AppState) -> AiConfig {
+    let secrets = state.ai.secrets();
+    // A throwaway resolver: no stale cached provider, the shared cache untouched.
+    let resolver = dint_ai::Resolver::new();
+    let mut cfg = AiConfig::build(&resolver, AiSettings::load(&state.store()), secrets.as_deref());
+    if let Err(e) = dint_ai::resolve_stt(&cfg.settings, secrets.as_deref()) {
+        cfg.errors.insert("stt".into(), e);
+    }
+    cfg
+}
+
+fn settings_dto_for(state: &AppState, cfg: AiConfig) -> AiSettingsDto {
     let secrets = state.ai.secrets();
     let mut keys = BTreeMap::new();
     let accounts = LLM_PROVIDERS
@@ -282,15 +298,11 @@ pub async fn ai_settings_get(state: State<'_, AppState>) -> CmdResult<AiSettings
 }
 
 #[tauri::command]
-pub async fn ai_settings_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: AiSettings,
-) -> CmdResult<AiSettingsDto> {
+pub async fn ai_settings_set(state: State<'_, AppState>, settings: AiSettings) -> CmdResult<AiSettingsDto> {
+    // The writes reach the settings dispatcher (`settings_sync`), which
+    // refreshes the providers and emits `ai-changed` once for the save.
     settings.save(&state.store()).map_err(CmdError::from)?;
-    refresh(&state);
-    changed(&app);
-    Ok(settings_dto(&state))
+    Ok(settings_dto_for(&state, preview(&state)))
 }
 
 fn secrets(state: &AppState) -> CmdResult<Arc<dyn dint_secrets::SecretStore>> {

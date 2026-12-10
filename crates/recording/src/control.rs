@@ -18,10 +18,20 @@ use crate::error::{ErrorKind, RecordingError};
 pub enum DictationPhase {
     #[default]
     Idle,
+    /// A start is in progress (audio device opening); about to record.
+    Starting,
     /// Audio is being recorded.
     Recording,
     /// Recording stopped; transcribing / inserting.
     Processing,
+}
+
+impl DictationPhase {
+    /// Starting or recording: the dictation has (or is opening) the
+    /// microphone, so no recording may start.
+    pub fn holds_microphone(self) -> bool {
+        matches!(self, Self::Starting | Self::Recording)
+    }
 }
 
 /// The dictation as seen by [`RecordingControl`].
@@ -124,6 +134,7 @@ pub enum ToggleAction {
 
 const DICTATION_BUSY: &str = "A dictation is still finishing; try again in a moment";
 const DICTATION_RUNNING: &str = "A dictation is running; stop it first";
+const DICTATION_STARTING: &str = "A dictation is starting; try again in a moment";
 const STARTING: &str = "A recording is starting; try again in a moment";
 
 fn blocks_dictation(k: Kind) -> &'static str {
@@ -142,11 +153,13 @@ pub fn toggle_action(target: ToggleTarget, snap: &ControlSnapshot) -> ToggleActi
             (Some(_), _) if starting => ToggleAction::Busy(STARTING.into()),
             (Some(k), _) => ToggleAction::StopRecording(k),
             (None, DictationPhase::Recording) => ToggleAction::StopDictation,
+            (None, DictationPhase::Starting) => ToggleAction::Busy(DICTATION_STARTING.into()),
             (None, DictationPhase::Processing) => ToggleAction::Busy(DICTATION_BUSY.into()),
             (None, DictationPhase::Idle) => ToggleAction::Start(Mode::Dictation),
         },
         ToggleTarget::Dictation => match (snap.recording, snap.dictation) {
             (_, DictationPhase::Recording) => ToggleAction::StopDictation,
+            (_, DictationPhase::Starting) => ToggleAction::Busy(DICTATION_STARTING.into()),
             (Some(k), _) => ToggleAction::Busy(blocks_dictation(k).into()),
             (None, DictationPhase::Processing) => ToggleAction::Busy(DICTATION_BUSY.into()),
             (None, DictationPhase::Idle) => ToggleAction::Start(Mode::Dictation),
@@ -155,9 +168,7 @@ pub fn toggle_action(target: ToggleTarget, snap: &ControlSnapshot) -> ToggleActi
             Some(_) if starting => ToggleAction::Busy(STARTING.into()),
             Some(k) if k == kind => ToggleAction::StopRecording(k),
             Some(k) => ToggleAction::Busy(k.busy_message(kind)),
-            None if snap.dictation == DictationPhase::Recording => {
-                ToggleAction::Busy(DICTATION_RUNNING.into())
-            }
+            None if snap.dictation.holds_microphone() => ToggleAction::Busy(DICTATION_RUNNING.into()),
             None => ToggleAction::Start(Mode::Recording(kind)),
         },
     }
@@ -261,7 +272,11 @@ impl RecordingControl {
         }
         let dictation = self.inner.dictation.clone();
         let precheck = move || {
-            if dictation.phase() == DictationPhase::Recording {
+            // Pairs with the fence in `Dictator::start`: the slot reservation
+            // (before this) and the dictation's `starting` flag (before its
+            // guard) cannot both be missed.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if dictation.phase().holds_microphone() {
                 Err(RecordingError::busy(DICTATION_RUNNING))
             } else {
                 Ok(())

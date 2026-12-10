@@ -5,7 +5,8 @@
 //! restart the desktop adapter calls [`ShutdownCoordinator::exit`] or
 //! [`ShutdownCoordinator::restart`] **before** the framework exits; the
 //! coordinator runs participants by ascending [`ShutdownParticipant::order`]
-//! within a total budget (default 5 s, setting `lifecycle.shutdown_timeout_ms`).
+//! within a total budget (default 5 s; the desktop app reads the setting
+//! `lifecycle.shutdown_timeout_ms`, default 15 s).
 //!
 //! Each participant runs on its own thread and receives its deadline. A
 //! participant that overruns is reported as [`ParticipantOutcome::TimedOut`]

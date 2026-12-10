@@ -523,7 +523,7 @@ fn shutdown_stops_with_shutdown_reason_and_waits_for_post() {
     c.start(k).unwrap();
     rig.feed_until(|| phase(&c) == Some(Phase::Recording));
     let c2 = c.clone();
-    let t = std::thread::spawn(move || c2.shutdown(Duration::from_secs(5)));
+    let t = std::thread::spawn(move || c2.shutdown(Instant::now() + Duration::from_secs(5)));
     wait_for(|| j.has("finish:shutdown"));
     std::thread::sleep(Duration::from_millis(20));
     assert!(!t.is_finished(), "waits for post-processing");
@@ -538,6 +538,88 @@ fn shutdown_stops_with_shutdown_reason_and_waits_for_post() {
     );
 }
 
+/// A start that is still slow when `shutdown` gives up waiting must not
+/// install a recording afterwards: it is cancelled and its row failed.
+#[test]
+fn start_finishing_after_shutdown_is_cancelled() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    let j = Journal::default();
+    let (release, gate) = mpsc::channel();
+    let mut slow = rig.kind(Kind::Meeting, &j);
+    slow.gate = Some(gate);
+    let c2 = c.clone();
+    let t = std::thread::spawn(move || c2.start(slow));
+    wait_for(|| phase(&c) == Some(Phase::Starting));
+    let report = c.shutdown(Instant::now() + Duration::from_millis(30));
+    assert_eq!(report, ShutdownReport { stopped: None, drained: true });
+    release.send(()).unwrap();
+    let e = t.join().unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unavailable, "{e}");
+    assert!(!c.is_active(), "the slot is free");
+    assert!(j.has("fail:Arming:E_SHUTDOWN"), "{:?}", j.all());
+    assert!(!j.has("finish:shutdown"), "never recorded");
+    assert_eq!(rig.store.calls().last().map(String::as_str), Some("finish:failed:shutdown:E_SHUTDOWN"));
+    assert_eq!(rig.changes().last(), Some(&(Kind::Meeting, Phase::Idle)));
+    // The recording lock was released: a fresh controller could record.
+    let c3 = rig.controller();
+    c3.start(rig.kind(Kind::Meeting, &Journal::default())).unwrap();
+    c3.abort(None).unwrap();
+}
+
+/// `view()` (start guard, notify, tray) must answer while the session lock
+/// is held, e.g. by the status thread inside a slow kind poll.
+#[test]
+fn view_never_waits_on_the_session_lock() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    c.start(rig.kind(Kind::Camera, &Journal::default())).unwrap();
+    let session = {
+        let st = lock(&c.inner.state);
+        match st.entry.as_ref() {
+            Some(Entry { slot: Slot::Active(l), .. }) => l.session.clone(),
+            _ => panic!("not active"),
+        }
+    };
+    let held = lock(&session);
+    let (tx, rx) = mpsc::channel();
+    let c2 = c.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send((c2.view().map(|v| v.kind), c2.is_active(), c2.active_kind()));
+    });
+    let got = rx.recv_timeout(Duration::from_secs(2)).expect("view() blocked on the session lock");
+    assert_eq!(got, (Some(Kind::Camera), true, Some(Kind::Camera)));
+    drop(held);
+    c.abort(None).unwrap();
+}
+
+/// The sink may read the controller (like the app's `notify`) while a
+/// recording is aborted: no controller lock is held across emits.
+#[test]
+fn sink_can_query_the_controller_during_abort() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    let seen = Arc::new(AtomicUsize::new(0));
+    {
+        let (c2, seen) = (c.clone(), seen.clone());
+        c.set_sink(Arc::new(move |e| {
+            if matches!(e, SessionEvent::Status { .. } | SessionEvent::Changed { .. }) {
+                let _ = c2.view();
+                let _ = c2.status(Kind::Camera);
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    c.start(rig.kind(Kind::Camera, &Journal::default())).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let c3 = c.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(c3.abort(None));
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect("abort deadlocked").unwrap();
+    assert!(seen.load(Ordering::SeqCst) > 0);
+}
+
 #[test]
 fn shutdown_wait_is_bounded() {
     let rig = Rig::new();
@@ -548,7 +630,7 @@ fn shutdown_wait_is_bounded() {
     c.start(k).unwrap();
     rig.feed_until(|| phase(&c) == Some(Phase::Recording));
     let t0 = Instant::now();
-    let report = c.shutdown(Duration::from_millis(50));
+    let report = c.shutdown(Instant::now() + Duration::from_millis(50));
     assert!(t0.elapsed() < Duration::from_secs(2));
     assert_eq!(report, ShutdownReport { stopped: Some(Kind::Screen), drained: false });
 }
@@ -557,7 +639,10 @@ fn shutdown_wait_is_bounded() {
 fn shutdown_when_idle_is_a_no_op() {
     let rig = Rig::new();
     let c = rig.controller();
-    assert_eq!(c.shutdown(Duration::from_millis(10)), ShutdownReport { stopped: None, drained: true });
+    assert_eq!(
+        c.shutdown(Instant::now() + Duration::from_millis(10)),
+        ShutdownReport { stopped: None, drained: true }
+    );
 }
 
 #[test]

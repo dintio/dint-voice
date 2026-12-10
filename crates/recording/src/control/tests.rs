@@ -123,6 +123,10 @@ fn toggle_decisions() {
     assert!(matches!(toggle_action(m, &screen), A::Busy(msg) if msg.contains("screen")));
     assert!(matches!(toggle_action(m, &dictating), A::Busy(msg) if msg.contains("dictation")));
     assert!(matches!(toggle_action(m, &starting), A::Busy(_)));
+    let opening = snap(D::Starting, None);
+    assert!(matches!(toggle_action(T::Any, &opening), A::Busy(_)));
+    assert!(matches!(toggle_action(T::Dictation, &opening), A::Busy(_)));
+    assert!(matches!(toggle_action(m, &opening), A::Busy(msg) if msg.contains("dictation")));
     // A dictation that only finishes (transcribing) does not block a meeting.
     assert_eq!(toggle_action(m, &finishing), A::Start(Mode::Recording(Kind::Meeting)));
 }
@@ -148,6 +152,37 @@ fn dictation_and_recordings_exclude_each_other() {
     let e = c.start(Mode::Recording(Kind::Meeting)).unwrap_err();
     assert_eq!(e.message, "A meeting is already recording");
     assert_eq!(*lock(&s.log), ["start:meeting"]);
+}
+
+/// A shortcut dictation start bypasses `RecordingControl` (it goes straight
+/// to the dictator, whose guard ran before the recording reserved its
+/// slot) and is still opening the device: the recording precheck must
+/// refuse it.
+#[test]
+fn recording_refuses_a_dictation_that_is_still_starting() {
+    let (c, d, s) = rig();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let d2 = d.clone();
+    let dictation = std::thread::spawn(move || {
+        // `Dictator::start`: busy + starting, guard passes (no recording yet) ...
+        *lock(&d2.phase) = DictationPhase::Starting;
+        entered_tx.send(()).unwrap();
+        // ... then the slow device open.
+        gate.recv().unwrap();
+        *lock(&d2.phase) = DictationPhase::Recording;
+    });
+    entered.recv().unwrap();
+    assert_eq!(c.snapshot().dictation, DictationPhase::Starting);
+    let e = c.start(Mode::Recording(Kind::Meeting)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Busy);
+    assert!(e.message.contains("dictation"), "{e}");
+    let e = c.start_recording(Kind::Screen, |pre| pre().map(|_| "x".into())).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Busy);
+    assert!(lock(&s.log).is_empty(), "no recording started");
+    release.send(()).unwrap();
+    dictation.join().unwrap();
+    assert_eq!(c.snapshot().dictation, DictationPhase::Recording);
 }
 
 #[test]
