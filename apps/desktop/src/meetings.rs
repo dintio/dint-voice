@@ -1131,6 +1131,7 @@ fn recover_all(app: &AppHandle) -> Result<(), String> {
     let mut manifests = Vec::new();
     find_manifests_recursive(&state.dirs.audio(), 2, &mut manifests);
     find_manifests_recursive(&video_dir(&state), 2, &mut manifests);
+    screen::sweep_mux_temps(&video_dir(&state), 2);
     for path in manifests {
         match dint_capture::recover_session(&path) {
             Ok(report) if report.was_interrupted => {

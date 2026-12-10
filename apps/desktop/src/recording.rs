@@ -188,16 +188,40 @@ pub fn is_active_recording(app: &AppHandle, id: &str) -> bool {
 /// Upper bound for the shutdown wait on mux / video rows.
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Shutdown time kept for the participants after the recordings (dictation
+/// engine, plugin processes: about 2 s each, plan 01 "Process").
+pub const SHUTDOWN_RESERVE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long the recording participant may wait (pure; tested): its own cap
+/// ([`SHUTDOWN_WAIT`]) or the participant deadline minus the reserve for
+/// later participants, whichever comes first (never before `now`).
+pub fn shutdown_deadline(
+    now: std::time::Instant,
+    participant_deadline: std::time::Instant,
+    reserve: std::time::Duration,
+    cap: std::time::Duration,
+) -> std::time::Instant {
+    let budget = participant_deadline.checked_sub(reserve).unwrap_or(now).max(now);
+    budget.min(now + cap)
+}
+
 /// Shutdown participant: stop whatever records with `StopReason::Shutdown`
-/// and wait (bounded) for its post-processing.
-pub fn shutdown(app: &AppHandle) {
+/// and wait (bounded by `deadline` minus [`SHUTDOWN_RESERVE`], at most
+/// [`SHUTDOWN_WAIT`]) for its post-processing. An unfinished mux leaves the
+/// `video_files` row pointing at the playable fMP4.
+pub fn shutdown(app: &AppHandle, deadline: std::time::Instant) {
     let Some(r) = app.try_state::<Recordings>() else { return };
-    let report = r.0.shutdown(SHUTDOWN_WAIT);
+    let now = std::time::Instant::now();
+    let until = shutdown_deadline(now, deadline, SHUTDOWN_RESERVE, SHUTDOWN_WAIT);
+    let report = r.0.shutdown(until);
     if report.stopped.is_some() || !report.drained {
         tracing::info!(?report, "recordings stopped at shutdown");
     }
     if !report.drained {
-        tracing::warn!("recording post-processing did not finish within {SHUTDOWN_WAIT:?}");
+        tracing::warn!(
+            "recording post-processing did not finish within {:?}",
+            until.saturating_duration_since(now)
+        );
     }
 }
 

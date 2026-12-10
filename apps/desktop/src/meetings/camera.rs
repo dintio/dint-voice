@@ -209,17 +209,7 @@ impl ActiveKind for ActiveCamera {
         let video = video.ok_or("The camera track could not be saved")?;
         let ActiveCamera { app, recording: rid, capture, .. } = *self;
         Ok(Box::new(move || {
-            if let Some(mic) = mic {
-                match super::mux(&video.path, &mic, audio_offset_s) {
-                    // The audio now lives in the MP4; the WAV has no DB row.
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&mic);
-                    }
-                    Err(e) => tracing::warn!("muxing microphone into camera video failed: {e}"),
-                }
-            }
             let state = app.state::<AppState>();
-            let bytes = std::fs::metadata(&video.path).map(|m| m.len()).unwrap_or(video.bytes);
             let vf = VideoFile {
                 id: Id::new(),
                 recording: rid,
@@ -232,12 +222,26 @@ impl ActiveKind for ActiveCamera {
                 fps_num: capture.fps,
                 fps_den: 1,
                 duration_ms: video.duration_ms,
-                bytes,
-                sha256: dint_exec::sha256_file(&video.path).ok(),
+                bytes: video.bytes,
+                sha256: None,
                 created_at: dint_core::now(),
             };
-            if let Err(e) = state.store().insert_video_file(&vf) {
-                tracing::warn!("saving camera video row: {e}");
+            let path = video.path.clone();
+            let muxed = super::save_video(
+                &state.store,
+                vf,
+                &video.path,
+                mic.map(|mic| {
+                    move || {
+                        super::mux(&path, &mic, audio_offset_s)?;
+                        // The audio now lives in the MP4; the WAV has no DB row.
+                        let _ = std::fs::remove_file(&mic);
+                        Ok(())
+                    }
+                }),
+            );
+            if let Some(Err(e)) = muxed {
+                tracing::warn!("muxing microphone into camera video failed: {e}");
             }
             let _ = app.emit(STATUS_EVENT, phase_dto("idle", None));
             let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(rid));

@@ -174,8 +174,10 @@ pub static SHORTCUTS_BACKEND: SettingKey<String> = SettingKey::device("shortcuts
 pub static AUTOSTART_ENABLED: SettingKey<bool> = SettingKey::device("autostart.enabled", no);
 pub static APP_START_HIDDEN: SettingKey<bool> = SettingKey::device("app.start_hidden", yes);
 pub static APP_KEEP_RUNNING_IN_TRAY: SettingKey<bool> = SettingKey::user("app.keep_running_in_tray", yes);
+/// Total budget for a clean quit: recordings (stop + mux, up to 10 s), then
+/// the dictation engine and plugins (about 2 s each).
 pub static LIFECYCLE_SHUTDOWN_TIMEOUT_MS: SettingKey<u32> =
-    SettingKey::device("lifecycle.shutdown_timeout_ms", || 5000);
+    SettingKey::device("lifecycle.shutdown_timeout_ms", || 15_000);
 pub static LIFECYCLE_CONFIRM_QUIT_DURING_MEETING: SettingKey<bool> =
     SettingKey::user("lifecycle.confirm_quit_during_meeting", yes);
 pub static UPDATES_AUTO_CHECK: SettingKey<bool> = SettingKey::device("updates.auto_check", yes);

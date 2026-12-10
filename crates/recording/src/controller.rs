@@ -1024,10 +1024,11 @@ impl RecordingController {
     }
 
     /// Shutdown participant: refuse new starts, wait for a pending start,
-    /// stop the running recording with [`StopReason::Shutdown`] and wait up
-    /// to `timeout` for post-processing (mux, row inserts).
-    pub fn shutdown(&self, timeout: Duration) -> ShutdownReport {
-        let deadline = Instant::now() + timeout;
+    /// stop the running recording with [`StopReason::Shutdown`] and wait
+    /// until `deadline` for post-processing (mux, row inserts). The host
+    /// passes the shutdown participant's deadline (minus what later
+    /// participants need), so this never overruns the shutdown budget.
+    pub fn shutdown(&self, deadline: Instant) -> ShutdownReport {
         let inner = &*self.inner;
         {
             let mut st = lock(&inner.state);

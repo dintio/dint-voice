@@ -523,7 +523,7 @@ fn shutdown_stops_with_shutdown_reason_and_waits_for_post() {
     c.start(k).unwrap();
     rig.feed_until(|| phase(&c) == Some(Phase::Recording));
     let c2 = c.clone();
-    let t = std::thread::spawn(move || c2.shutdown(Duration::from_secs(5)));
+    let t = std::thread::spawn(move || c2.shutdown(Instant::now() + Duration::from_secs(5)));
     wait_for(|| j.has("finish:shutdown"));
     std::thread::sleep(Duration::from_millis(20));
     assert!(!t.is_finished(), "waits for post-processing");
@@ -548,7 +548,7 @@ fn shutdown_wait_is_bounded() {
     c.start(k).unwrap();
     rig.feed_until(|| phase(&c) == Some(Phase::Recording));
     let t0 = Instant::now();
-    let report = c.shutdown(Duration::from_millis(50));
+    let report = c.shutdown(Instant::now() + Duration::from_millis(50));
     assert!(t0.elapsed() < Duration::from_secs(2));
     assert_eq!(report, ShutdownReport { stopped: Some(Kind::Screen), drained: false });
 }
@@ -557,7 +557,10 @@ fn shutdown_wait_is_bounded() {
 fn shutdown_when_idle_is_a_no_op() {
     let rig = Rig::new();
     let c = rig.controller();
-    assert_eq!(c.shutdown(Duration::from_millis(10)), ShutdownReport { stopped: None, drained: true });
+    assert_eq!(
+        c.shutdown(Instant::now() + Duration::from_millis(10)),
+        ShutdownReport { stopped: None, drained: true }
+    );
 }
 
 #[test]
