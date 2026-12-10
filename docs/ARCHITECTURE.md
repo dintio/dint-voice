@@ -52,7 +52,7 @@ Dependency rules:
 
 ```
 apps/desktop (Tauri) ──► all dint-* crates
-dictation ──► ai, plugin, modes, core capture / engine / insertion ──► plugin, core
+dictation ──► ai, plugin, modes, core  capture / engine / insertion ──► plugin, core
 ai ──► plugin, llm, modes, net, secrets, store
 shortcuts ──► plugin                  llm ──► plugin, net
 video ──► capture, core               sync ──► store, core      modes ──► store
@@ -61,6 +61,8 @@ store / media ──► core                diag ──► probe            plug
 core ──► (nothing of ours)
 ```
 
+- **`ai` is the only place that picks an LLM / cloud STT provider.** `dictation`, the desktop commands and meetings ask `dint_ai::Resolver` / `stt_choice`; `ai` never depends on `dictation`, `recording` or the app. The cloud engine id is `dint_llm::cloud_engine_id` (one definition).
+- **`recording` owns the recording lifecycle, not the devices' details.** It depends on `capture`, `store` and `core` only; kind-specific work (ScreenCaptureKit, ffmpeg, transcription) and dictation reach it through the `KindAdapter`, `DictationPort` and `SessionPort` traits implemented in `apps/desktop`. Nothing below `apps/desktop` depends on `recording`.
 - **Host-service crates are framework-neutral.** No crate under `crates/` depends on Tauri or any UI framework; only `apps/desktop` does. The same crates serve the future server, the `dint` CLI and the mobile core.
 - **Platform code lives behind traits** (`dint-plugin` extension points, or a crate's own trait such as `SecretStore`, `Autostart`, `VideoSource`, `SyncTarget`), each with a fake for tests.
 
@@ -260,13 +262,4 @@ CI (`.github/workflows/ci.yml`) runs the UI build and typecheck, `cargo fmt` (ma
 
 ## Glossary
 
-| Term | Meaning |
-|---|---|
-| Recording kind | Meeting (mic + system audio), screen (video + mic) or camera (ffmpeg webcam + mic); one at a time. |
-| Session controller | `dint_recording::RecordingController`: the single active recording slot and its lifecycle. |
-| Starting reservation | The slot is taken (`Phase::Starting`) before devices open, so concurrent starts fail fast without holding a lock across slow work. |
-| Kind adapter | `KindAdapter` / `ActiveKind`: per-kind code plugged into the controller (tracks, rows, status payload, post-processing). |
-| Post work | The kind's work after the recording stopped (mux, `video_files` row, meeting transcription), run on a background thread. |
-| Recording control | `dint_recording::RecordingControl`: one decision point for dictation + recordings behind every entry point. |
-| Control snapshot | `ControlSnapshot`: dictation phase plus the active recording kind/phase; subscribers get it on change. |
-| Start guard | `Dictator::set_start_guard`: refuses a dictation start (`Error::Blocked`) while a recording runs. |
+Domain terms (recording kinds, session controller, text job, setting keys, IPC contract, …) are defined in [GLOSSARY.md](../GLOSSARY.md).
