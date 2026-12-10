@@ -144,6 +144,7 @@ fn types_ts() -> String {
         onboarding::OnboardingState, onboarding::PermissionStatus, onboarding::RecommendedSetup,
         ai::AiSettingsDto, ai::ModelDto, ai::TestResult, ai::LoginStartDto, ai::ModesDto, ai::ImportResult,
         ai::ExportResult, ai::ModeTestResult, dint_modes::AppRule, dint_llm::AuthStatus, dint_llm::AuthFile,
+        ai::SubscriptionLoginDto, ai::SubscriptionAccountDto, dint_llm::Subscription,
         windows::ShellSettings, windows::QuickState, windows::ImportStatus, dint_shell::overlay::OverlayView,
         meetings::MeetingStatusDto, dint_meetings::FinishedPayload, meetings::MeetingDetailDto,
         meetings::SystemAudioStatusDto, meetings::SystemAudioPermissionDto, meetings::RecordingInfoDto,

@@ -336,6 +336,8 @@ Eén interface (`complete`, `stream`, `structured`, met beeld) met adapters: Ope
 5. **Modellen** ophalen via de proxy en als provider "CLIProxyAPI (abonnement)" aanbieden in de modelkeuze.
 6. Proxy-versie bijwerken via dezelfde download-en-verificatiestap.
 
+**Directe login zonder proxy (`dint-llm::subscription`)**: voor Claude en Codex doet Dint Voice dezelfde OAuth-flow (PKCE) zelf: login-URL openen, de gebruiker plakt de `http://localhost:…?code=…`-URL terug, Dint Voice wisselt die om voor tokens (sleutelhanger, automatisch ververst) en praat direct met `api.anthropic.com` (OAuth-headers) of `chatgpt.com/backend-api/codex` (Responses API). Andere providers blijven via CLIProxyAPI.
+
 **Waarschuwing in de app en README:** het gebruik van consumentenabonnementen via een proxy kan in strijd zijn met de voorwaarden van een provider en tot blokkering van je account leiden. Daarom: **uit standaard, als "experimenteel" gemarkeerd, op eigen risico**, en alleen met je eigen accounts. API-sleutels en lokale modellen blijven de aanbevolen route.
 
 ---

@@ -24,8 +24,8 @@ pub use job::{
 pub use resolver::{BuildFn, Overrides, Resolved, Resolver, SttChoice, resolve_stt, stt_choice};
 pub use settings::{
     AiSettings, CLIPROXY_DEFAULT_BASE, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, SELF_HOSTED_KINDS, STT_PROVIDERS,
-    TASKS, TaskOverride, build_provider, build_stt, cliproxy_management, is_local, is_loopback, read_key,
-    secret_ref, write_key,
+    TASKS, TaskOverride, build_provider, build_stt, build_subscription, cliproxy_management, is_local,
+    is_loopback, read_key, save_subscription, secret_ref, subscription_tokens, write_key,
 };
 
 /// The built-in "AI cleanup (voice modes)" plugin. It registers no

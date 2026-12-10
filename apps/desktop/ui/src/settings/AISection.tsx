@@ -1,10 +1,27 @@
 import { useCallback, useEffect, useState } from "react";
 import { useAction } from "../hooks";
-import { aiApi, TASKS, type AiSettings, type AiState, type KeyScope, type ModelInfo } from "../api/ai";
+import {
+  aiApi,
+  TASKS,
+  type AiSettings,
+  type AiState,
+  type KeyScope,
+  type ModelInfo,
+  type Subscription,
+  type SubscriptionAccount,
+  type SubscriptionLogin,
+} from "../api/ai";
 import { KeyField, keyStored, ProviderPicker } from "../components/AiConfig";
+import { EVENTS, subscribe } from "../ipc";
 import { CliProxyBlock } from "./CliProxyBlock";
 import { Switch } from "../pages/Plugins";
 import { errorText } from "../utils";
+
+const SUBSCRIPTIONS: { id: Subscription; provider: string; label: string }[] = [
+  { id: "claude", provider: "claude-subscription", label: "Claude (Pro/Max)" },
+  { id: "codex", provider: "codex-subscription", label: "ChatGPT / Codex (Plus/Pro)" },
+];
+const isSubscription = (provider: string) => SUBSCRIPTIONS.some((s) => s.provider === provider);
 
 const TASK_LABELS: Record<string, string> = {
   cleanup: "Cleanup (voice modes)",
@@ -19,9 +36,17 @@ export function AISection() {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
 
-  const fail = (e: unknown) => setMessage({ text: errorText(e), error: true });
+  const fail = useCallback((e: unknown) => setMessage({ text: errorText(e), error: true }), []);
   const action = useAction({ onError: fail, onSuccess: () => {} });
   const busy = action.busy;
+  const [signedIn, setSignedIn] = useState<SubscriptionAccount[]>([]);
+  const loadSignedIn = useCallback(() => {
+    aiApi.subscriptionAccounts().then(setSignedIn).catch(fail);
+  }, [fail]);
+  useEffect(() => {
+    loadSignedIn();
+    return subscribe(EVENTS.aiChanged, loadSignedIn);
+  }, [loadSignedIn]);
 
   const load = useCallback(() => {
     aiApi
@@ -102,7 +127,9 @@ export function AISection() {
           </div>
           <ProviderPicker
             markLocal
-            providers={state.providers.filter((p) => !p.experimental || draft.cliproxyEnabled || p.id === draft.provider)}
+            providers={state.providers.filter(
+              (p) => providerVisible(p.id, p.experimental, draft, signedIn) || p.id === draft.provider,
+            )}
             value={draft.provider}
             onChange={(provider) => {
               setModels([]);
@@ -113,7 +140,7 @@ export function AISection() {
 
         {draft.provider !== "none" && provider && (
           <>
-            {draft.provider !== "cliproxy" && (
+            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
               <div className="setting-row">
                 <div className="ai-field">
                   <div>Base URL</div>
@@ -129,7 +156,7 @@ export function AISection() {
               </div>
             )}
 
-            {draft.provider !== "cliproxy" && (
+            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
               <KeyField
                 label="API key"
                 scope="llm"
@@ -180,7 +207,7 @@ export function AISection() {
                       >
                         <option value="">Same as above</option>
                         {state.providers
-                          .filter((p) => !p.experimental || draft.cliproxyEnabled)
+                          .filter((p) => providerVisible(p.id, p.experimental, draft, signedIn) || p.id === o.provider)
                           .map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -307,6 +334,15 @@ export function AISection() {
         )}
       </div>
 
+      <SubscriptionBlock
+        draft={draft}
+        accounts={signedIn}
+        reload={loadSignedIn}
+        save={save}
+        fail={fail}
+        done={(text) => setMessage({ text, error: false })}
+      />
+
       <CliProxyBlock draft={draft} state={state} save={save} refreshKeys={refreshKeys} fail={fail} />
 
       {message && <div className={message.error ? "small error-text" : "small muted"}>{message.text}</div>}
@@ -339,6 +375,165 @@ function ModelInput(props: {
           </option>
         ))}
       </datalist>
+    </>
+  );
+}
+
+/** Experimental providers are listed once they are set up. */
+function providerVisible(id: string, experimental: boolean, draft: AiSettings, signedIn: SubscriptionAccount[]) {
+  if (!experimental) return true;
+  const sub = SUBSCRIPTIONS.find((s) => s.provider === id);
+  if (sub) return signedIn.some((a) => a.subscription === sub.id);
+  return draft.cliproxyEnabled;
+}
+
+/**
+ * Sign in with a Claude or ChatGPT subscription, the way CLIProxyAPI and the
+ * official CLIs do: open the login page, then paste back the URL the browser
+ * lands on (a localhost page that does not load).
+ */
+function SubscriptionBlock(props: {
+  draft: AiSettings;
+  accounts: SubscriptionAccount[];
+  reload: () => void;
+  save: (s: AiSettings) => Promise<void>;
+  fail: (e: unknown) => void;
+  done: (text: string) => void;
+}) {
+  const { draft, accounts, fail } = props;
+  const [login, setLogin] = useState<(SubscriptionLogin & { sub: (typeof SUBSCRIPTIONS)[number] }) | null>(null);
+  const [pasted, setPasted] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const start = async (sub: (typeof SUBSCRIPTIONS)[number]) => {
+    try {
+      const l = await aiApi.subscriptionLoginStart(sub.id);
+      setPasted("");
+      setLogin({ ...l, sub });
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const finish = async () => {
+    if (!login || busy || !pasted.trim()) return;
+    setBusy(true);
+    try {
+      const acc = await aiApi.subscriptionLoginFinish(login.state, pasted);
+      setLogin(null);
+      setPasted("");
+      props.reload();
+      if (draft.provider === "none") await props.save({ ...draft, provider: login.sub.provider, baseUrl: "", model: "" });
+      props.done(`Signed in to ${acc.name}${acc.email ? ` as ${acc.email}` : ""}.`);
+    } catch (e) {
+      fail(e);
+      if (String(e).includes("expired") || String(e).includes("rejected")) setLogin(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = async (sub: Subscription) => {
+    try {
+      await aiApi.subscriptionLogout(sub);
+      props.reload();
+      const s = SUBSCRIPTIONS.find((x) => x.id === sub);
+      if (s && draft.provider === s.provider) props.done(`Signed out. Pick another provider above: ${s.label} no longer works.`);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  return (
+    <>
+      <h2 className="section-title">
+        Sign in with a subscription <span className="tag">experimental</span>
+      </h2>
+      <div className="card ai-card">
+        <div className="small muted">
+          Use your Claude or ChatGPT subscription instead of an API key. No proxy needed: Dint Voice signs in directly.
+        </div>
+        <div className="small error-text ai-warning">
+          Using a consumer subscription outside the vendor’s own apps may violate their terms of service and can get
+          your account limited or banned. Use at your own risk; an API key is the supported way.
+        </div>
+        {SUBSCRIPTIONS.map((sub) => {
+          const acc = accounts.find((a) => a.subscription === sub.id);
+          return (
+            <div className="setting-row" key={sub.id}>
+              <div>
+                <div>{sub.label}</div>
+                <div className="small muted">
+                  {acc ? `Signed in${acc.email ? ` as ${acc.email}` : ""}` : "Not signed in"}
+                </div>
+              </div>
+              <div className="btn-row">
+                {acc && (
+                  <button
+                    className="btn small"
+                    onClick={() => props.save({ ...draft, provider: sub.provider, baseUrl: "", model: "" })}
+                    disabled={draft.provider === sub.provider}
+                  >
+                    {draft.provider === sub.provider ? "In use" : "Use"}
+                  </button>
+                )}
+                <button className={acc ? "btn small ghost" : "btn small primary"} onClick={() => start(sub)}>
+                  {acc ? "Sign in again" : "Sign in"}
+                </button>
+                {acc && (
+                  <button className="btn small ghost" onClick={() => logout(sub.id)}>
+                    Sign out
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {login && (
+          <div className="ai-login">
+            <ol className="small">
+              <li>
+                A browser window opened for {login.sub.label}. If not,{" "}
+                <button className="btn small ghost" onClick={() => aiApi.subscriptionLoginOpen(login.state).catch(fail)}>
+                  open the login page
+                </button>{" "}
+                or{" "}
+                <button className="btn small ghost" onClick={() => navigator.clipboard.writeText(login.url).catch(fail)}>
+                  copy the link
+                </button>
+                .
+              </li>
+              <li>Sign in and approve.</li>
+              <li>
+                The browser then shows a page that does not load, at <code>{login.redirectPrefix}?code=…</code>.
+                Copy that whole address from the address bar and paste it here.
+              </li>
+            </ol>
+            <div className="setting-row">
+              <div className="ai-field">
+                <input
+                  className="ai-input"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={`${login.redirectPrefix}?code=…&state=…`}
+                  value={pasted}
+                  onChange={(e) => setPasted(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && finish()}
+                />
+              </div>
+              <div className="btn-row">
+                <button className="btn small primary" onClick={finish} disabled={busy || !pasted.trim()}>
+                  {busy ? "Signing in…" : "Finish sign-in"}
+                </button>
+                <button className="btn small ghost" onClick={() => setLogin(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
     </>
   );
 }

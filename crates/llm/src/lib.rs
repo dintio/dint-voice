@@ -5,6 +5,8 @@
 //! * [`Anthropic`] for the `/v1/messages` API.
 //! * [`CliProxy`] for the optional CLIProxyAPI sidecar (subscription login),
 //!   plus [`CliProxyManagement`] for OAuth login and account management.
+//! * [`SubscriptionProvider`] for signing in with a Claude or ChatGPT
+//!   subscription directly (OAuth + PKCE, paste the redirect URL back).
 //! * [`OpenAiStt`] for cloud speech-to-text via `/v1/audio/transcriptions`
 //!   (OpenAI, Groq, a self-hosted faster-whisper server, ...).
 //!
@@ -20,6 +22,7 @@ mod cliproxy;
 mod openai;
 pub mod prompts;
 mod stt;
+mod subscription;
 mod wav;
 
 use std::sync::Arc;
@@ -28,6 +31,10 @@ pub use anthropic::Anthropic;
 pub use cliproxy::{AuthFile, AuthStart, AuthStatus, CliProxy, CliProxyManagement, LoginProvider};
 pub use openai::OpenAiCompatible;
 pub use stt::{OpenAiStt, STT_ENGINE_ID, STT_PLUGIN_PREFIX, cloud_engine_id, is_cloud_engine, stt_plugin_id};
+pub use subscription::{
+    OAuthTokens, PendingLogin, Subscription, SubscriptionAuth, SubscriptionProvider, TokenStore,
+    finish_login, parse_redirect, refresh_tokens, start_login,
+};
 pub use wav::encode_wav_16;
 
 use dint_net::{NetClient, NetConfig, NetError, Profile};

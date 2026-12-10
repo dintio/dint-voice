@@ -2,18 +2,20 @@
 //! dictation text job and `ai::complete`. Settings types, provider
 //! construction and resolution live in the [`dint_ai`] crate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use dint_ai::{Overrides, Resolved, Resolver, TextEnv};
+use dint_llm::PendingLogin;
 use dint_modes::VoiceMode;
 use dint_plugin::builtin::VocabularyData;
 use dint_secrets::SecretStore;
 use dint_store::Store;
 
 pub use dint_ai::{
-    AiSettings, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS, TASKS, secret_ref, write_key,
+    AiSettings, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS, TASKS, save_subscription, secret_ref,
+    subscription_tokens, write_key,
 };
 
 /// Settings plus the providers resolved from them (refreshed on every change).
@@ -26,7 +28,7 @@ pub struct AiConfig {
 }
 
 impl AiConfig {
-    pub fn build(resolver: &Resolver, settings: AiSettings, secrets: Option<&dyn SecretStore>) -> Self {
+    pub fn build(resolver: &Resolver, settings: AiSettings, secrets: Option<&Arc<dyn SecretStore>>) -> Self {
         let mut tasks = BTreeMap::new();
         let mut errors = BTreeMap::new();
         for t in TASKS {
@@ -58,6 +60,8 @@ pub struct AiShared {
     pub mode_override: Mutex<Option<String>>,
     pub vocabulary: Arc<RwLock<VocabularyData>>,
     pub secrets: RwLock<Option<Arc<dyn SecretStore>>>,
+    /// Subscription logins waiting for the pasted redirect URL, by OAuth state.
+    pub pending_logins: Mutex<HashMap<String, (PendingLogin, std::time::Instant)>>,
 }
 
 impl AiShared {
@@ -68,6 +72,7 @@ impl AiShared {
             mode_override: Mutex::new(None),
             vocabulary,
             secrets: RwLock::new(None),
+            pending_logins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -87,7 +92,7 @@ impl AiShared {
     pub fn refresh(&self, store: &Store) -> AiConfig {
         self.resolver.clear();
         let secrets = self.secrets();
-        let cfg = AiConfig::build(&self.resolver, AiSettings::load(store), secrets.as_deref());
+        let cfg = AiConfig::build(&self.resolver, AiSettings::load(store), secrets.as_ref());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
         cfg
     }
@@ -103,7 +108,7 @@ impl AiShared {
         }
         let settings = cfg.settings;
         let secrets = self.secrets();
-        self.resolver.resolve(&settings, secrets.as_deref(), task, overrides)
+        self.resolver.resolve(&settings, secrets.as_ref(), task, overrides)
     }
 
     pub fn mode_override(&self) -> Option<String> {

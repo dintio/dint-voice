@@ -329,31 +329,32 @@ fn settings() -> AiSettings {
 
 #[test]
 fn resolves_task_overrides_and_reports_missing_config() {
-    let secrets = MemoryStore::new();
+    let secrets = Arc::new(MemoryStore::new());
+    let dyn_s: Arc<dyn dint_secrets::SecretStore> = secrets.clone();
     let (r, _, _) = counting();
     let mut s = settings();
     assert!(
-        r.resolve(&s, Some(&secrets), "cleanup", &Overrides::default()).unwrap_err().contains("key missing")
+        r.resolve(&s, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap_err().contains("key missing")
     );
-    write_key(&secrets, "llm", "openai", "sk-xyz").unwrap();
-    let c = r.resolve(&s, Some(&secrets), "cleanup", &Overrides::default()).unwrap();
+    write_key(secrets.as_ref(), "llm", "openai", "sk-xyz").unwrap();
+    let c = r.resolve(&s, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap();
     assert_eq!((c.kind.as_str(), c.model.as_str()), ("openai", "gpt-4o-mini"));
 
     s.tasks.insert("summary".into(), TaskOverride { provider: "ollama".into(), model: "llama3".into() });
-    let sum = r.resolve(&s, Some(&secrets), "summary", &Overrides::default()).unwrap();
+    let sum = r.resolve(&s, Some(&dyn_s), "summary", &Overrides::default()).unwrap();
     assert_eq!((sum.kind.as_str(), sum.model.as_str()), ("ollama", "llama3"));
-    assert_eq!(r.resolve(&s, Some(&secrets), "nonsense", &Overrides::default()).unwrap().kind, "openai");
+    assert_eq!(r.resolve(&s, Some(&dyn_s), "nonsense", &Overrides::default()).unwrap().kind, "openai");
 
     s.local_only = true;
     assert!(
-        r.resolve(&s, Some(&secrets), "cleanup", &Overrides::default()).unwrap_err().contains("Local-only")
+        r.resolve(&s, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap_err().contains("Local-only")
     );
-    assert!(r.resolve(&s, Some(&secrets), "summary", &Overrides::default()).is_ok(), "ollama is local");
-    assert!(r.resolve(&AiSettings::default(), Some(&secrets), "cleanup", &Overrides::default()).is_err());
+    assert!(r.resolve(&s, Some(&dyn_s), "summary", &Overrides::default()).is_ok(), "ollama is local");
+    assert!(r.resolve(&AiSettings::default(), Some(&dyn_s), "cleanup", &Overrides::default()).is_err());
 
     let no_model = AiSettings { model: String::new(), ..settings() };
     assert!(
-        r.resolve(&no_model, Some(&secrets), "cleanup", &Overrides::default())
+        r.resolve(&no_model, Some(&dyn_s), "cleanup", &Overrides::default())
             .unwrap_err()
             .contains("No model")
     );
@@ -361,32 +362,33 @@ fn resolves_task_overrides_and_reports_missing_config() {
 
 #[test]
 fn mode_override_and_base_url_rule() {
-    let secrets = MemoryStore::new();
-    write_key(&secrets, "llm", "openai", "sk-1").unwrap();
-    write_key(&secrets, "llm", "anthropic", "sk-ant-1").unwrap();
+    let secrets = Arc::new(MemoryStore::new());
+    let dyn_s: Arc<dyn dint_secrets::SecretStore> = secrets.clone();
+    write_key(secrets.as_ref(), "llm", "openai", "sk-1").unwrap();
+    write_key(secrets.as_ref(), "llm", "anthropic", "sk-ant-1").unwrap();
     let (r, _, built) = counting();
     let s = settings();
     let mut mode = mode_with_llm();
-    assert_eq!(r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap().model, "gpt-4o-mini");
+    assert_eq!(r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap().model, "gpt-4o-mini");
 
     mode.llm.as_mut().unwrap().model = Some("gpt-4.1".into());
-    let x = r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap();
+    let x = r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap();
     assert_eq!((x.kind.as_str(), x.model.as_str()), ("openai", "gpt-4.1"), "mode model wins");
 
     mode.llm.as_mut().unwrap().provider = Some("anthropic".into());
     mode.llm.as_mut().unwrap().model = None;
-    assert!(r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap_err().contains("No model"));
+    assert!(r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap_err().contains("No model"));
     mode.llm.as_mut().unwrap().model = Some("claude".into());
-    let x = r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap();
+    let x = r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap();
     assert_eq!((x.kind.as_str(), x.model.as_str()), ("anthropic", "claude"));
 
     // Self-hosted kinds borrow the configured URL even when not global.
     mode.llm.as_mut().unwrap().provider = Some("custom".into());
-    let x = r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap();
+    let x = r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap();
     assert_eq!(x.kind, "custom", "custom override works (used to fail: base URL missing)");
     let mut lite = s.clone();
     lite.tasks.insert("summary".into(), TaskOverride { provider: "litellm".into(), model: "x".into() });
-    r.resolve(&lite, Some(&secrets), "summary", &Overrides::default()).unwrap();
+    r.resolve(&lite, Some(&dyn_s), "summary", &Overrides::default()).unwrap();
 
     let b = built.lock().unwrap().clone();
     let url = Some("https://gw.example.com/v1".to_owned());
@@ -398,31 +400,32 @@ fn mode_override_and_base_url_rule() {
 
     // Explicit base URL (Settings "Test" before saving) wins.
     let o = Overrides { base_url: Some("http://127.0.0.1:9/v1".into()), ..Default::default() };
-    r.resolve(&s, Some(&secrets), "cleanup", &o).unwrap();
+    r.resolve(&s, Some(&dyn_s), "cleanup", &o).unwrap();
     assert!(built.lock().unwrap().contains(&("openai".into(), Some("http://127.0.0.1:9/v1".into()))));
 }
 
 #[test]
 fn providers_are_cached_per_kind_url_and_key() {
-    let secrets = MemoryStore::new();
-    write_key(&secrets, "llm", "openai", "sk-1").unwrap();
+    let secrets = Arc::new(MemoryStore::new());
+    let dyn_s: Arc<dyn dint_secrets::SecretStore> = secrets.clone();
+    write_key(secrets.as_ref(), "llm", "openai", "sk-1").unwrap();
     let (r, n, _) = counting();
     let s = settings();
-    let a = r.resolve(&s, Some(&secrets), "cleanup", &Overrides::default()).unwrap();
-    let b = r.resolve(&s, Some(&secrets), "summary", &Overrides::default()).unwrap();
+    let a = r.resolve(&s, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap();
+    let b = r.resolve(&s, Some(&dyn_s), "summary", &Overrides::default()).unwrap();
     let mode = VoiceMode {
         llm: Some(LlmStep { model: Some("o".into()), ..mode_with_llm().llm.unwrap() }),
         ..mode_with_llm()
     };
-    let c = r.resolve_for_mode(&s, Some(&secrets), Some(&mode)).unwrap();
+    let c = r.resolve_for_mode(&s, Some(&dyn_s), Some(&mode)).unwrap();
     assert_eq!(n.load(Ordering::SeqCst), 1, "same kind + URL + key: one provider");
     assert!(Arc::ptr_eq(&a.provider, &b.provider) && Arc::ptr_eq(&a.provider, &c.provider));
 
-    write_key(&secrets, "llm", "openai", "sk-2").unwrap();
-    r.resolve(&s, Some(&secrets), "cleanup", &Overrides::default()).unwrap();
+    write_key(secrets.as_ref(), "llm", "openai", "sk-2").unwrap();
+    r.resolve(&s, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap();
     assert_eq!(n.load(Ordering::SeqCst), 2, "new key, new provider");
     let other = AiSettings { base_url: "https://other.example.com/v1".into(), ..s };
-    r.resolve(&other, Some(&secrets), "cleanup", &Overrides::default()).unwrap();
+    r.resolve(&other, Some(&dyn_s), "cleanup", &Overrides::default()).unwrap();
     assert_eq!((n.load(Ordering::SeqCst), r.cached()), (3, 3));
     r.clear();
     assert_eq!(r.cached(), 0);

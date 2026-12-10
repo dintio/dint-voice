@@ -74,3 +74,18 @@
   flex: 1;
   min-width: 140px;
 }
+
+.ai-login {
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  margin-top: 8px;
+  padding-top: 8px;
+}
+
+.ai-login ol {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}
+
+.ai-login li {
+  margin: 4px 0;
+}

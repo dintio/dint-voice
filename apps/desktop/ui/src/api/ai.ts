@@ -15,6 +15,9 @@ import type {
   ImportResult,
   LoginStart,
   ModelInfo,
+  Subscription,
+  SubscriptionAccount,
+  SubscriptionLogin,
   ModesState,
   ModeTestResult,
   Snippet,
@@ -54,6 +57,9 @@ export type {
   ModeTestResult,
   Provider,
   Snippet,
+  Subscription,
+  SubscriptionAccount,
+  SubscriptionLogin,
   TaskOverride,
   TestResult,
   TextVersion,
@@ -80,6 +86,13 @@ export const aiApi = {
   cliproxyAccounts: () =>
     invoke<AuthFile[]>("cliproxy_accounts"),
   cliproxyRemove: (name: string) => invoke<void>("cliproxy_remove", { name }),
+  subscriptionLoginStart: (subscription: Subscription) =>
+    invoke<SubscriptionLogin>("subscription_login_start", { subscription }),
+  subscriptionLoginFinish: (login: string, pasted: string) =>
+    invoke<SubscriptionAccount>("subscription_login_finish", { login, pasted }),
+  subscriptionLoginOpen: (login: string) => invoke<void>("subscription_login_open", { login }),
+  subscriptionAccounts: () => invoke<SubscriptionAccount[]>("subscription_accounts"),
+  subscriptionLogout: (subscription: Subscription) => invoke<boolean>("subscription_logout", { subscription }),
 };
 
 export const modesApi = {

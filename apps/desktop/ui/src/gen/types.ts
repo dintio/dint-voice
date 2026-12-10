@@ -583,6 +583,19 @@ export type StorageInfo = { freeBytes: number | null, audioDir: string, videoDir
  */
 export type Style = "formal" | "casual";
 
+/**
+ * Subscriptions you can sign in to directly.
+ */
+export type Subscription = "claude" | "codex";
+
+export type SubscriptionAccount = { subscription: Subscription, name: string, email: string | null, };
+
+export type SubscriptionLogin = { state: string, url: string, 
+/**
+ * What the browser address bar starts with after login.
+ */
+redirectPrefix: string, };
+
 export type SyncEntry = { id: string, 
 /**
  * File name only (no full paths in the UI list).

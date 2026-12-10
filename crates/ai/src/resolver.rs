@@ -16,7 +16,7 @@ use dint_net::NetConfig;
 use dint_plugin::LlmProvider;
 use dint_secrets::SecretStore;
 
-use crate::settings::{AiSettings, TASKS, build_provider, read_key};
+use crate::settings::{AiSettings, TASKS, build_provider, build_subscription, read_key};
 
 /// A provider + model resolved for one task.
 #[derive(Clone)]
@@ -116,11 +116,12 @@ impl Resolver {
     }
 
     /// Provider of `kind` (empty = the global provider). `base_url` wins over
-    /// the configured URL rule ([`AiSettings::base_url_for`]).
+    /// the configured URL rule ([`AiSettings::base_url_for`]). Subscription
+    /// kinds (`claude-subscription`, ...) use the login in `secrets`.
     pub fn provider(
         &self,
         settings: &AiSettings,
-        secrets: Option<&dyn SecretStore>,
+        secrets: Option<&Arc<dyn SecretStore>>,
         kind: &str,
         base_url: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, String> {
@@ -130,8 +131,19 @@ impl Resolver {
             .filter(|u| !u.is_empty())
             .map(str::to_owned)
             .or_else(|| settings.base_url_for(kind));
-        let key = if kind == "none" { None } else { read_key(secrets, "llm", kind) };
         let net = settings.net();
+        if let Some(sub) = dint_llm::Subscription::from_provider_id(kind) {
+            // Not cached by key: the provider re-reads (and rotates) the login itself.
+            let ck =
+                CacheKey { kind: kind.to_owned(), base_url: None, key: None, local_only: net.local_only };
+            if let Some(p) = self.lock().get(&ck) {
+                return Ok(p.clone());
+            }
+            let p = build_subscription(sub, secrets, &net)?;
+            self.lock().insert(ck, p.clone());
+            return Ok(p);
+        }
+        let key = if kind == "none" { None } else { read_key(secrets.map(|s| s.as_ref()), "llm", kind) };
         let ck = CacheKey {
             kind: kind.to_owned(),
             base_url: base.clone(),
@@ -160,7 +172,7 @@ impl Resolver {
     pub fn resolve(
         &self,
         settings: &AiSettings,
-        secrets: Option<&dyn SecretStore>,
+        secrets: Option<&Arc<dyn SecretStore>>,
         task: &str,
         overrides: &Overrides,
     ) -> Result<Resolved, String> {
@@ -185,7 +197,7 @@ impl Resolver {
     pub fn resolve_for_mode(
         &self,
         settings: &AiSettings,
-        secrets: Option<&dyn SecretStore>,
+        secrets: Option<&Arc<dyn SecretStore>>,
         mode: Option<&VoiceMode>,
     ) -> Result<Resolved, String> {
         let o = mode.map(Overrides::from_mode).unwrap_or_default();

@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dint_llm::{Anthropic, CliProxy, CliProxyManagement, OpenAiCompatible, OpenAiStt, Preset};
+use dint_llm::{
+    Anthropic, CliProxy, CliProxyManagement, OAuthTokens, OpenAiCompatible, OpenAiStt, Preset, Subscription,
+    SubscriptionAuth, SubscriptionProvider, TokenStore,
+};
 use dint_net::NetConfig;
 use dint_plugin::LlmProvider;
 use dint_secrets::{SecretRef, SecretStore, SecretString};
@@ -25,6 +28,8 @@ pub const LLM_PROVIDERS: &[&str] = &[
     "custom",
     "anthropic",
     "cliproxy",
+    "claude-subscription",
+    "codex-subscription",
 ];
 /// Cloud STT providers.
 pub const STT_PROVIDERS: &[&str] = &["openai", "groq", "custom"];
@@ -321,6 +326,53 @@ pub fn build_provider(
             Ok(OpenAiCompatible::new(preset, base_url, key, net).provider())
         }
     }
+}
+
+/// Subscription login kept in the key store (`llm.<kind>`), rotated on refresh.
+struct KeychainTokens {
+    secrets: Arc<dyn SecretStore>,
+    kind: &'static str,
+}
+
+impl TokenStore for KeychainTokens {
+    fn load(&self) -> Option<OAuthTokens> {
+        read_key(Some(self.secrets.as_ref()), "llm", self.kind).and_then(|s| OAuthTokens::from_json(&s))
+    }
+    fn save(&self, tokens: &OAuthTokens) -> Result<(), String> {
+        write_key(self.secrets.as_ref(), "llm", self.kind, &tokens.to_json())
+    }
+}
+
+/// Stored subscription login (for the account shown in Settings).
+pub fn subscription_tokens(secrets: Option<&dyn SecretStore>, sub: Subscription) -> Option<OAuthTokens> {
+    read_key(secrets, "llm", sub.provider_id()).and_then(|s| OAuthTokens::from_json(&s))
+}
+
+pub fn save_subscription(
+    secrets: &dyn SecretStore,
+    sub: Subscription,
+    t: &OAuthTokens,
+) -> Result<(), String> {
+    write_key(secrets, "llm", sub.provider_id(), &t.to_json())
+}
+
+/// LLM provider for a subscription login (`claude-subscription`, ...). The
+/// provider reads and rotates the tokens in `secrets` itself.
+pub fn build_subscription(
+    sub: Subscription,
+    secrets: Option<&Arc<dyn SecretStore>>,
+    net: &NetConfig,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    if net.local_only {
+        return Err("Local-only mode is on: this provider is not on this computer".into());
+    }
+    let secrets = secrets.ok_or("The secure key store is not available")?;
+    if subscription_tokens(Some(secrets.as_ref()), sub).is_none() {
+        return Err(format!("{}: not signed in", sub.display_name()));
+    }
+    let store = Arc::new(KeychainTokens { secrets: secrets.clone(), kind: sub.provider_id() });
+    let auth = Arc::new(SubscriptionAuth::new(sub, store, net));
+    Ok(SubscriptionProvider::new(auth, net).provider())
 }
 
 /// Cloud STT plugin, if enabled, consented and allowed.
