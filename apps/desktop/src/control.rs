@@ -407,6 +407,10 @@ impl ControlApi for AppControl {
         }
     }
 
+    /// Runs the meeting pipeline (`dint_meetings`) through the app: the
+    /// `dint` CLI has no speech engines, model files, AI keys or registry of
+    /// its own, so `--headless` is still not honoured (the result is a meeting
+    /// in the history, like a UI import).
     fn transcribe(
         &self,
         path: &Path,

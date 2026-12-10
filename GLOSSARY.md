@@ -15,6 +15,16 @@ Domain terms used in the code and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 | Control snapshot | `ControlSnapshot`: dictation phase plus the active recording kind/phase; subscribers (tray, overlay, keep-awake) get it on change. |
 | Start guard | `Dictator::set_start_guard`: refuses a dictation start (`Error::Blocked`) while a recording runs. |
 
+## Meetings (`dint-meetings`)
+
+| Term | Meaning |
+|---|---|
+| Meeting pipeline | `dint_meetings::MeetingPipeline`: audio → per-track transcription → diarization → merged final transcript → summary → `ready`/`failed`; also import and export. No Tauri. |
+| Pipeline host | `dint_meetings::PipelineHost`: what the pipeline asks of its host (progress, finished payload, notification, summary completion); the app's `TauriHost`, a fake in tests. |
+| Accurate pass | The post-recording transcription of every track in ~30 s VAD chunks; replaces the live drafts. |
+| Live draft | Non-final (`Committed`) segment from `dint_meetings::live::LiveWorker` while recording, delivered to a `LiveSink`. |
+| Default title | `Meeting <day> <mon> <hh:mm>`; only titles still starting with `Meeting ` are replaced by the summary's title. |
+
 ## AI (`dint-ai`)
 
 | Term | Meaning |
@@ -50,6 +60,6 @@ Domain terms used in the code and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 | Term | Meaning |
 |---|---|
 | IPC contract | Command names, event names and DTO types generated from Rust (`ts-rs`) into `ui/src/gen/{types,commands,events}.ts`; `cargo test -p dint-voice contract` regenerates and fails when stale. |
-| FinishedPayload | Payload of `meeting-finished` / `screen-finished` / `camera-finished`: `{ id, error?, state? }`. |
+| FinishedPayload | `dint_meetings::FinishedPayload`, payload of `meeting-finished` / `screen-finished` / `camera-finished`: `{ id, error?, state? }`. |
 | Event const | Every emitted event name is a `pub const *_EVENT` in Rust and listed in the contract's `EVENTS` table with its payload type (tests reject bare literals). |
 | Live status | UI hook `useLiveStatus`: fetch a status once, then follow its status event (and reload on the finished event). |

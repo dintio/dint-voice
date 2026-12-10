@@ -46,6 +46,7 @@ Workspace members: `apps/desktop` and `crates/*` (root `Cargo.toml`).
 | `modes` | Voice modes (language, STT choice, processors, LLM prompt, insert behaviour) and app/site rules; TOML import/export | host service |
 | `sync` | Persistent, content-addressed, resumable upload queue; targets: HTTP (tus-like) and folder | host service |
 | `video` | Screen recording: `VideoSource` (synthetic; macOS ScreenCaptureKit behind feature `sck`), frame pacer, ffmpeg encoder sidecar, fMP4 repair | host service |
+| `meetings` | The meeting pipeline (`MeetingPipeline`): accurate transcription per track (VAD chunks), diarization, merge by time, LLM summary, import (ffmpeg via `exec` for non-WAV), export (md/txt/srt/vtt/json) and the live draft worker; the host plugs in through `PipelineHost`; see [Meeting pipeline](#meeting-pipeline) | orchestration |
 | `recording` | One recording session controller for meeting / screen / camera (`RecordingController`) and the `RecordingControl` behind every start/stop entry point; see [Recordings](#recordings) | orchestration |
 
 Dependency rules:
@@ -57,12 +58,14 @@ ai ──► plugin, llm, modes, net, secrets, store
 shortcuts ──► plugin                  llm ──► plugin, net
 video ──► capture, core               sync ──► store, core      modes ──► store
 recording ──► capture, store, core
+meetings ──► ai, capture, engine, exec, llm, media, notify, plugin, store, core
 store / media ──► core                diag ──► probe            plugin ──► core
 core ──► (nothing of ours)
 ```
 
 - **`ai` is the only place that picks an LLM / cloud STT provider.** `dictation`, the desktop commands and meetings ask `dint_ai::Resolver` / `stt_choice`; `ai` never depends on `dictation`, `recording` or the app. The cloud engine id is `dint_llm::cloud_engine_id` (one definition).
 - **`recording` owns the recording lifecycle, not the devices' details.** It depends on `capture`, `store` and `core` only; kind-specific work (ScreenCaptureKit, ffmpeg, transcription) and dictation reach it through the `KindAdapter`, `DictationPort` and `SessionPort` traits implemented in `apps/desktop`. Nothing below `apps/desktop` depends on `recording`.
+- **`meetings` owns what happens to meeting audio, not how it was recorded.** It never depends on `recording` or the app; the host supplies progress/finished events, notifications and the summary completion through `PipelineHost`, and live drafts go to a `LiveSink`. The speech engine choice is the same `dint_ai::stt_choice` rule dictation uses.
 - **Host-service crates are framework-neutral.** No crate under `crates/` depends on Tauri or any UI framework; only `apps/desktop` does. The same crates serve the future server, the `dint` CLI and the mobile core.
 - **Platform code lives behind traits** (`dint-plugin` extension points, or a crate's own trait such as `SecretStore`, `Autostart`, `VideoSource`, `SyncTarget`), each with a fake for tests.
 
@@ -94,7 +97,7 @@ The Tauri layer is a thin adapter. Each module owns one area and declares its co
 | `ai/` (`config`, `modes`) | AI settings persistence, `AiShared` (resolver, keys, vocabulary; the dictator's `TextEnv`), voice mode selection, commands. Logic lives in `dint-ai` | `ai_settings_get`, `ai_settings_set`, `set_api_key`, `has_api_key`, `delete_api_key`, `list_models`, `test_provider`, `ai_complete`, `cliproxy_login_start`, `cliproxy_login_status`, `cliproxy_accounts`, `cliproxy_remove`, `list_modes`, `save_mode`, `delete_mode`, `list_rules`, `save_rules`, `import_modes`, `import_modes_text`, `export_modes`, `set_default_mode`, `set_mode_override`, `test_mode` | `ai-changed` |
 | `ops` | Notifications, diagnostics, system probe, logging setup | `get_notification_settings`, `set_notification_settings`, `notification_history`, `clear_notification_history`, `diagnostics_preview`, `diagnostics_bundle`, `open_logs_folder`, `system_info`, `get_diagnostics_settings`, `set_diagnostics_settings`, `notify_update_available` | `notifications-changed` |
 | `media` | `dint-media://` playback, waveform, storage, retention, camera commands | `waveform`, `storage_info`, `run_retention_now`, `camera_devices`, `camera_start`, `camera_stop`, … | `camera-status`, `camera-finished` |
-| `meetings` (+ `meetings/export`, `live`, `screen`, `camera`, `transcribe`) | Meeting, screen and camera recording kinds (adapters for `dint-recording`), import, transcription, summaries, export (md/txt/srt/vtt/json) | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
+| `meetings` (+ `meetings/live`, `screen`, `camera`) | Meeting, screen and camera recording kinds (adapters for `dint-recording`), crash recovery, the meeting commands, `TauriHost` (the `PipelineHost` over `AppHandle`) and the live-draft sink; transcription, summaries, import and export run in `dint-meetings` | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
 | `sync` | Upload queue / folder sync | `get_sync_settings`, `set_sync_settings`, `pick_sync_folder`, `set_sync_token`, `sync_status`, `sync_now`, `test_connection` | `sync-status` |
 | `settings_sync` | Settings-changed dispatcher: re-applies dictation, tray, theme, overlay, notifications and AI after any settings write (UI, `set_setting`, control API, sync merge) | – | `theme-changed`, `ai-changed` |
 | `plugins` | Builds the registry at startup (no commands) | – | – |
@@ -111,7 +114,7 @@ The webview has no `fs:`, `sql:`, `http:`, `shell:`, `store:` or similar capabil
 - **Playback** goes through the custom URI scheme `dint-media://` (`media::SCHEME`) with HTTP `Range` support (206 / 416, at most 4 MiB per open-ended range). Paths are relative to the data directory, limited to `audio/` and `video/`, and resolved without leaving the root (no `..`, absolute paths or escaping symlinks). The CSP allows `dint-media:` only for `img-src`, `media-src` and `connect-src`.
 - **AI provider resolution** has one entry point, `dint_ai::Resolver`, used by:
   - `AiConfig::build`
-  - `ai::complete` (meeting summaries)
+  - `ai::complete` (meeting summaries, through `TauriHost::summarise`)
   - the voice-mode cleanup
   - `list_models`/`test_provider`
   - the CLIProxyAPI management client
@@ -172,6 +175,18 @@ Shutdown (`lifecycle.rs`):
 - **`RecordingController`**: one active slot for meeting / screen / camera. `start` reserves the slot (`Starting`) under a short lock, then runs the slow work (devices, ffmpeg, files) without holding it; a second start gets `Busy`. It writes the `recordings` row (`start_recording`, `set_recording_state` on Recording/Paused, `finish_recording` with Done/Failed and the `StopReason`), runs the ticker and the status loop (aborts, notices, kind polls), stops with a reason, pauses/resumes, and runs the kind's post-processing on a background thread. `shutdown(timeout)` refuses new starts, stops with `StopReason::Shutdown` and waits for post-processing. Events go to a callback (`SessionEvent::Status` / `Changed` / `PostDone`), which the app forwards to the existing Tauri events.
 - **Kinds are adapters** (`KindAdapter` + `ActiveKind`) in `apps/desktop/src/meetings*`: they supply tracks and writers (`prepare`), extra rows (`persist_before/after`), status payloads (as JSON, so the DTO shapes stay in the app) and post-finish work (meeting: transcription; screen/camera: mux + `video_files` row). Video writers start at the session t0 through `TrackWriter::begin`.
 - **`RecordingControl`**: the one place that decides what start / stop / toggle / pause / cancel do, for every entry point (UI commands, tray, overlay, quick panel, global shortcuts, control socket, deep links). It sits over a `DictationPort` and a `SessionPort`, keeps dictation and recordings mutually exclusive (also for shortcut dictation through the `Dictator` start guard; the recording-side check runs after the slot reservation), and notifies subscribers when the combined `ControlSnapshot` changes. Errors are one `RecordingError` whose `ErrorKind` maps to the control socket's kinds (Busy → `busy`, NotActive/Unsupported → `unsupported`, Unavailable/Failed → `internal`).
+
+## Meeting pipeline
+
+`crates/meetings` (framework neutral, no Tauri) turns a meeting's audio into a transcript and summary:
+
+- **`MeetingPipeline::new(&Mutex<Store>, &DataDirs, &RwLock<Registry>)`** borrows the host's shared state.
+  - `process(meeting, host)`: transcribe the saved audio files; `process_audio(meeting, audio, opts, host)` for an explicit track list (post-recording). Each track is cut into ~30 s VAD chunks (16 kHz mono), transcribed with the engine from `pick_engine` (cloud STT per `dint_ai::stt_choice`, else the local engine + installed `dictation.model`), the system / mixed track diarized when `meetings.diarize` is on and its model installed, then merged by time ("Me" / "Others" / "Speaker N"). Final segments replace the drafts in one transaction; a summary is requested; the meeting ends `ready` (or `failed` when no track could be transcribed); then `MeetingReady` and the registered exporters run.
+  - `import(file, opts, host)` = `create_import` (meeting row `import`/`processing`, title from the file name) + `import_into` (16 kHz WAV copy under `audio/`, ffmpeg through `dint-exec` for non-WAV, then `process_audio`).
+  - `export(id, format)` and the free `dint_meetings::export(&Store, id, format)` / `export_doc` for meetings and dictations (used by sync and the control socket without an `AppHandle`).
+- **`PipelineHost`**: `progress(meeting, done, total)` (→ `meeting-status` with `progress`), `finished(FinishedPayload)` (→ `meeting-finished`), `notify(Notification)` (→ `ops::notify`), `summarise(CompletionRequest) -> Result<String>` (→ `ai::complete(app, "summary", …)`). The summary title replaces the meeting title only while it still starts with `Meeting ` (the default title).
+- **Live drafts** (`dint_meetings::live`): `LiveWorker` taps the growing WAV files, plans windows (`plan_round`, `complete_speech`) and hands `Committed` segments to a `LiveSink`; the app's `AppLiveSink` stores them and emits `meeting-transcript`.
+- The `dint transcribe` CLI still runs through the app (the CLI binary has no engines, models or AI keys), so `--headless` is not honoured yet.
 
 ## Single instance, `dint` CLI and deep links
 
