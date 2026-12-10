@@ -951,12 +951,23 @@ pub fn error_kind(message: &str) -> OverlayErrorKind {
     }
 }
 
+/// What the OS says when a recognized dictation could not be inserted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InsertProbe {
+    /// The Accessibility permission is granted.
+    pub accessibility_trusted: bool,
+    /// A password field is focused now.
+    pub secure_field: bool,
+}
+
 /// Overlay events for a dictation status change (without the `Tick`).
-/// `start` builds the `DictationStarted` event (target app lookup is lazy).
+/// `start` builds the `DictationStarted` event (target app lookup is lazy);
+/// `probe` is only called for a dictation that could not be inserted.
 pub fn overlay_events(
     prev: DictationState,
     status: &DictationStatus,
     start: impl FnOnce() -> OverlayEvent,
+    probe: impl FnOnce() -> InsertProbe,
 ) -> Vec<OverlayEvent> {
     use DictationState as D;
     let mut out = Vec::new();
@@ -974,14 +985,16 @@ pub fn overlay_events(
         D::Idle if prev == D::Recording => out.push(OverlayEvent::DictationCancelled),
         D::Idle if prev == D::Transcribing => out.push(OverlayEvent::DictationFinished),
         D::Failed if prev != D::Failed => match &status.dictation {
-            // Recognized but not inserted: show the text with Copy / Open, unless
-            // a missing permission caused it (then "Fix"; the text is in the history).
-            Some(d)
-                if !d.final_text.trim().is_empty()
-                    && error_kind(status.message.as_deref().unwrap_or_default())
-                        != OverlayErrorKind::AccessibilityPermission =>
-            {
-                out.push(OverlayEvent::NotInserted { text: d.final_text.clone() });
+            // Recognized but not inserted: show the text with Copy / Open. Without
+            // the Accessibility permission nothing can be inserted anywhere, so
+            // show "Fix" instead (the text is in the history either way).
+            Some(d) if !d.final_text.trim().is_empty() => {
+                let p = probe();
+                out.push(if p.accessibility_trusted {
+                    OverlayEvent::NotInserted { text: d.final_text.clone(), secure_field: p.secure_field }
+                } else {
+                    OverlayEvent::Error { kind: OverlayErrorKind::AccessibilityPermission, message: None }
+                });
             }
             _ => {
                 let message = status.message.clone().unwrap_or_default();
@@ -998,14 +1011,23 @@ pub fn on_dictation_status(app: &AppHandle, status: &DictationStatus) {
     let Some(windows) = app.try_state::<Windows>() else { return };
     let now_ms = windows.now_ms();
     let mut rt = windows.overlay();
-    let events = overlay_events(rt.prev, status, || {
-        let target = dint_insertion::focused_target();
-        OverlayEvent::DictationStarted {
-            target_app: target.and_then(|t| t.name),
+    let events = overlay_events(
+        rt.prev,
+        status,
+        || {
+            let target = dint_insertion::focused_target();
+            OverlayEvent::DictationStarted {
+                target_app: target.and_then(|t| t.name),
+                secure_field: dint_insertion::secure_field_focused(),
+                locked: false,
+            }
+        },
+        || InsertProbe {
+            // Only macOS gates insertion on this permission (elsewhere it reports false).
+            accessibility_trusted: !cfg!(target_os = "macos") || dint_insertion::accessibility_trusted(false),
             secure_field: dint_insertion::secure_field_focused(),
-            locked: false,
-        }
-    });
+        },
+    );
     rt.prev = status.state;
     if events.is_empty() {
         return;
@@ -1767,31 +1789,32 @@ mod tests {
         let status = |state, level| DictationStatus { state, level, ..Default::default() };
         let start =
             || OverlayEvent::DictationStarted { target_app: None, secure_field: false, locked: false };
-        let ev = overlay_events(D::Idle, &status(D::Recording, Some(0.4)), start);
+        let ok = || InsertProbe { accessibility_trusted: true, secure_field: false };
+        let ev = overlay_events(D::Idle, &status(D::Recording, Some(0.4)), start, ok);
         assert!(matches!(ev[0], OverlayEvent::DictationStarted { .. }));
         assert_eq!(ev[1], OverlayEvent::Level { level: 0.4 });
         // Further level updates do not restart the dictation.
-        let ev = overlay_events(D::Recording, &status(D::Recording, Some(0.2)), || unreachable!());
+        let ev = overlay_events(D::Recording, &status(D::Recording, Some(0.2)), || unreachable!(), ok);
         assert_eq!(ev, [OverlayEvent::Level { level: 0.2 }]);
         assert_eq!(
-            overlay_events(D::Recording, &status(D::Transcribing, None), start),
+            overlay_events(D::Recording, &status(D::Transcribing, None), start, ok),
             [OverlayEvent::ProcessingStarted]
         );
         assert_eq!(
-            overlay_events(D::Transcribing, &status(D::Inserted, None), start),
+            overlay_events(D::Transcribing, &status(D::Inserted, None), start, ok),
             [OverlayEvent::DictationFinished]
         );
         assert_eq!(
-            overlay_events(D::Recording, &status(D::Idle, None), start),
+            overlay_events(D::Recording, &status(D::Idle, None), start, ok),
             [OverlayEvent::DictationCancelled]
         );
-        assert!(overlay_events(D::Inserted, &status(D::Idle, None), start).is_empty());
+        assert!(overlay_events(D::Inserted, &status(D::Idle, None), start, ok).is_empty());
         let failed = DictationStatus {
             state: D::Failed,
             message: Some("No microphone found".into()),
             ..Default::default()
         };
-        let ev = overlay_events(D::Recording, &failed, start);
+        let ev = overlay_events(D::Recording, &failed, start, ok);
         assert!(matches!(ev[0], OverlayEvent::Error { kind: OverlayErrorKind::NoMicrophone, .. }));
         // Recognized but not inserted: the overlay gets the text.
         let kept = DictationStatus {
@@ -1811,22 +1834,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            overlay_events(D::Transcribing, &kept, start),
-            [OverlayEvent::NotInserted { text: "Hallo.".into() }]
+            overlay_events(D::Transcribing, &kept, start, ok),
+            [OverlayEvent::NotInserted { text: "Hallo.".into(), secure_field: false }]
+        );
+        // An inserter error mentioning "accessibility" (the inserter id) is not a permission problem.
+        let ax_failed = DictationStatus {
+            message: Some("Could not insert the text (io.dint.insertion/accessibility: rejected)".into()),
+            ..kept.clone()
+        };
+        assert!(matches!(
+            overlay_events(D::Transcribing, &ax_failed, start, ok)[0],
+            OverlayEvent::NotInserted { .. }
+        ));
+        // Without the permission nothing can be inserted: show "Fix".
+        let untrusted = || InsertProbe { accessibility_trusted: false, secure_field: false };
+        assert_eq!(
+            overlay_events(D::Transcribing, &kept, start, untrusted),
+            [OverlayEvent::Error { kind: OverlayErrorKind::AccessibilityPermission, message: None }]
+        );
+        // Password field focused when the text comes back: flagged for the model.
+        let secure = || InsertProbe { accessibility_trusted: true, secure_field: true };
+        assert_eq!(
+            overlay_events(D::Transcribing, &kept, start, secure),
+            [OverlayEvent::NotInserted { text: "Hallo.".into(), secure_field: true }]
         );
 
         // Driving the model: visible while recording, hidden when done.
         let mut m = OverlayModel::default();
-        for e in overlay_events(D::Idle, &status(D::Recording, Some(0.5)), start) {
+        for e in overlay_events(D::Idle, &status(D::Recording, Some(0.5)), start, ok) {
             m.apply(e);
         }
         assert!(m.view().visible && m.view().clickable);
-        for e in overlay_events(D::Recording, &status(D::Transcribing, None), start) {
+        for e in overlay_events(D::Recording, &status(D::Transcribing, None), start, ok) {
             m.apply(e);
         }
         assert_eq!(m.view().state, OverlayState::Processing);
         assert!(!m.view().clickable);
-        for e in overlay_events(D::Transcribing, &status(D::Inserted, None), start) {
+        for e in overlay_events(D::Transcribing, &status(D::Inserted, None), start, ok) {
             m.apply(e);
         }
         assert!(!m.view().visible);

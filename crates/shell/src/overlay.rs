@@ -157,6 +157,8 @@ pub enum OverlayEvent {
     NotInserted {
         /// The recognized (final) text.
         text: String,
+        /// A password field is focused now (the start may have been elsewhere).
+        secure_field: bool,
     },
     /// The error was dismissed (click on "Fix" or close).
     ErrorDismissed,
@@ -476,7 +478,8 @@ impl OverlayModel {
                 self.kept_text = None;
                 self.state = S::Error;
             }
-            OverlayEvent::NotInserted { text } => {
+            OverlayEvent::NotInserted { text, secure_field } => {
+                self.secure_field |= secure_field;
                 self.clear_dictation();
                 self.suggestion = None;
                 self.expires_ms = None;
@@ -868,7 +871,7 @@ mod tests {
         let mut m = OverlayModel::default();
         start(&mut m);
         m.apply(E::ProcessingStarted);
-        let v = m.apply(E::NotInserted { text: "hallo wereld".into() });
+        let v = m.apply(E::NotInserted { text: "hallo wereld".into(), secure_field: false });
         assert_eq!(v.state, OverlayState::Error);
         assert_eq!(v.text, "Not inserted · saved");
         assert_eq!(v.buttons, [OverlayButton::Copy, OverlayButton::OpenHistory]);
@@ -880,12 +883,12 @@ mod tests {
         assert_eq!(m.apply(E::ErrorDismissed).state, OverlayState::Idle);
         assert_eq!(m.kept_text(), None);
         // A plain error afterwards has no text.
-        m.apply(E::NotInserted { text: "x".into() });
+        m.apply(E::NotInserted { text: "x".into(), secure_field: false });
         let v = m.apply(E::Error { kind: OverlayErrorKind::Other, message: Some("Kapot".into()) });
         assert_eq!(v.buttons, [OverlayButton::Fix]);
         assert!(v.balloon.is_none());
         // A new dictation clears it.
-        m.apply(E::NotInserted { text: "y".into() });
+        m.apply(E::NotInserted { text: "y".into(), secure_field: false });
         start(&mut m);
         assert_eq!(m.kept_text(), None);
     }
@@ -894,7 +897,7 @@ mod tests {
     fn not_inserted_never_shows_password_field_text() {
         let mut m = OverlayModel::default();
         m.apply(E::DictationStarted { target_app: None, secure_field: true, locked: false });
-        let v = m.apply(E::NotInserted { text: "geheim".into() });
+        let v = m.apply(E::NotInserted { text: "geheim".into(), secure_field: false });
         assert_eq!(v.state, OverlayState::Error);
         assert_eq!(v.buttons, [OverlayButton::OpenHistory]);
         assert!(v.balloon.is_none());
@@ -902,8 +905,13 @@ mod tests {
         assert_eq!(m.kept_text(), None, "Copy has nothing to copy");
         // The next, normal dictation shows its text again.
         start(&mut m);
-        let v = m.apply(E::NotInserted { text: "hallo".into() });
+        let v = m.apply(E::NotInserted { text: "hallo".into(), secure_field: false });
         assert_eq!(v.balloon.map(|b| b.text), Some("hallo".into()));
+        // Started in a normal field, password field focused at the end: hidden too.
+        start(&mut m);
+        let v = m.apply(E::NotInserted { text: "geheim".into(), secure_field: true });
+        assert!(v.balloon.is_none());
+        assert_eq!(m.kept_text(), None);
     }
 
     #[test]
