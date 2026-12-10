@@ -438,9 +438,9 @@ mod tests {
         let ini = preset_ini(&models, Path::new("/data/models"));
         assert!(ini.starts_with("[*]\nreasoning = off\n"));
         for m in &models {
-            assert!(
-                ini.contains(&format!("[{}]\nmodel = /data/models/{}\nctx-size = {}", m.id, m.file, m.ctx))
-            );
+            // `display()` keeps the platform separator (`\` on Windows).
+            let path = Path::new("/data/models").join(m.file);
+            assert!(ini.contains(&format!("[{}]\nmodel = {}\nctx-size = {}", m.id, path.display(), m.ctx)));
         }
     }
 
