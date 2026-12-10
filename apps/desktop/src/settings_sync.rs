@@ -5,7 +5,7 @@
 //!
 //! | Keys | Re-applied |
 //! |---|---|
-//! | `dictation.*`, `recording.mic_device` | dictation config + shortcut ([`crate::dictation::Runtime::apply`]), tray |
+//! | `dictation.*`, `recording.mic_device` | dictation config; shortcut and model preload only when they changed ([`crate::dictation::Runtime::apply`]), tray |
 //! | `ui.theme` | native theme + `theme-changed` event |
 //! | `overlay.enabled`, `overlay.anchor` | overlay visibility / placement |
 //! | `notifications.*` | the running notifier |
