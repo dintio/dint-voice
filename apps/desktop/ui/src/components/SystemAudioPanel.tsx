@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { onboardingApi } from "../onboarding/api";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { useAction, useLiveStatus } from "../hooks";
 import { ACTIVE_STATES, IDLE_MEETING, meetingsApi, type SystemAudioStatus } from "../api/meetings";
@@ -16,6 +17,8 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [needsRestart, setNeedsRestart] = useState(false);
+  /** Id of the recording this panel started (other meetings are not shown here). */
+  const [mine, setMine] = useState<string | null>(null);
   const { busy, run } = useAction({ onError: (e) => setError(errorText(e)), onSuccess: () => setError(null) });
 
   const refresh = useCallback(() => {
@@ -39,7 +42,11 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
     }
   };
 
-  const active = ACTIVE_STATES.includes(status.state);
+  const levels0 = status.levels ?? [];
+  // Started here, or (after navigating away and back) a recording with only a system track.
+  const systemOnly = levels0.length > 0 && levels0.every((l) => l.track === "system");
+  const active = ACTIVE_STATES.includes(status.state) && ((mine !== null && status.meetingId === mine) || systemOnly);
+  const otherActive = ACTIVE_STATES.includes(status.state) && !active;
   const levels = status.levels ?? [];
   const level = levels.find((l) => l.track === "system")?.level ?? 0;
   const unsupported = sys?.state === "unsupported";
@@ -66,6 +73,9 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
               Allow access
             </button>
           )}
+          <button className="btn small" onClick={() => onboardingApi.openPermissionSettings("screen").catch((e) => setError(errorText(e)))}>
+            Open System Settings
+          </button>
           <button className="btn small ghost" onClick={refresh}>
             Check again
           </button>
@@ -87,7 +97,11 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
       ) : (
         <div className="capture-row">
           <span className="muted small">
-            {status.state === "processing" ? "Transcribing the last recording…" : "Everything your Mac plays, without your microphone."}
+            {otherActive
+              ? "Another recording is running."
+              : status.state === "processing"
+                ? "Transcribing the last recording…"
+                : "Everything your Mac plays, without your microphone."}
           </span>
           <div className="btn-row capture-actions">
             {props.onOpenMeetings && (
@@ -97,12 +111,13 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
             )}
             <button
               className="btn primary"
-              disabled={busy || unsupported || props.busyElsewhere}
+              disabled={busy || unsupported || otherActive || props.busyElsewhere}
               title={unsupported ? (sys?.message ?? undefined) : undefined}
               onClick={() =>
                 run(async () => {
                   setInfo(null);
-                  await meetingsApi.startSystemAudio();
+                  setMine(await meetingsApi.startSystemAudio());
+                  refresh();
                 })
               }
             >
@@ -111,7 +126,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
           </div>
         </div>
       )}
-      {(status.warnings ?? []).map((w) => (
+      {active && (status.warnings ?? []).map((w) => (
         <div key={w} className="small warn-text">
           {w}
         </div>

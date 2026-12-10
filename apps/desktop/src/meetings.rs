@@ -428,11 +428,11 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
 
     fn on_notices(&mut self, notices: &[SessionNotice]) {
         for n in notices {
-            // Silence on the system track just means nothing is playing.
-            if self.system_only && matches!(n, SessionNotice::Level { .. }) {
-                continue;
+            if self.system_only {
+                apply_system_only_notice(&mut self.warnings, n);
+            } else {
+                apply_notice(&mut self.warnings, n);
             }
-            apply_notice(&mut self.warnings, n);
             if let SessionNotice::DiskLow { remaining, .. } = n
                 && !self.disk_notified
             {
@@ -638,6 +638,38 @@ fn process_meeting(app: &AppHandle, id: Id<Meeting>, audio: &[(Track, PathBuf)])
 }
 
 // --- helpers ------------------------------------------------------------------
+
+/// Warnings of a system-audio-only recording (pure; tested). Quiet stretches
+/// just mean nothing is playing, but pure digital silence usually means the
+/// permission is missing, so that one is shown.
+fn apply_system_only_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
+    match n {
+        SessionNotice::Level { warning: LevelWarning::DigitalSilence { .. }, .. } => {
+            w.insert(
+                "level",
+                "No system audio yet: nothing is playing, or Dint Voice is not allowed under System Settings > \
+                 Privacy & Security > Screen & System Audio Recording > System Audio Recording Only."
+                    .into(),
+            );
+        }
+        SessionNotice::Level { warning: LevelWarning::SoundResumed, .. } => {
+            w.remove("level");
+        }
+        SessionNotice::Level { .. } => {}
+        SessionNotice::TrackStatus { status, .. } => match status {
+            dint_capture::TrackStatus::Degraded => {
+                w.insert("system-track", "System audio lost: recording silence until it returns".into());
+            }
+            dint_capture::TrackStatus::Failed => {
+                w.insert("system-track", "System audio failed".into());
+            }
+            _ => {
+                w.remove("system-track");
+            }
+        },
+        other => apply_notice(w, other),
+    }
+}
 
 fn apply_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
     match n {
@@ -865,6 +897,19 @@ async fn meeting_start(app: AppHandle) -> CmdResult<String> {
 /// listen to) and transcribe it like a meeting. No microphone.
 #[tauri::command]
 async fn system_audio_start(app: AppHandle) -> CmdResult<String> {
+    // Ask first: a tap created while the prompt is open records silence.
+    if dint_capture::system_audio_needs_prompt() {
+        let granted = tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
+            .await
+            .map_err(|e| CmdError::from(e.to_string()))?;
+        if !granted {
+            return Err(CmdError::from(
+                "Dint Voice is not allowed to record system audio. Allow it under System Settings > Privacy & \
+                 Security > Screen & System Audio Recording > System Audio Recording Only."
+                    .to_owned(),
+            ));
+        }
+    }
     let handle = app.clone();
     crate::recording::control(&app)
         .start_recording(Kind::Meeting, |precheck| start_with_sources(&handle, precheck, Sources::SystemOnly))
@@ -1314,6 +1359,18 @@ mod tests {
         let now = dint_core::now();
         assert!(default_title(now, Sources::MicAndSystem).starts_with("Meeting "));
         assert!(default_title(now, Sources::SystemOnly).starts_with("System audio "));
+    }
+
+    #[test]
+    fn system_only_notices() {
+        let level = |warning| SessionNotice::Level { track: CoreTrack::System, warning };
+        let mut w = BTreeMap::new();
+        apply_system_only_notice(&mut w, &level(LevelWarning::Silence { secs: 30.0, rms_dbfs: -80.0 }));
+        assert!(w.is_empty(), "a quiet video is not a problem");
+        apply_system_only_notice(&mut w, &level(LevelWarning::DigitalSilence { secs: 5.0 }));
+        assert!(w["level"].contains("System Audio Recording Only"));
+        apply_system_only_notice(&mut w, &level(LevelWarning::SoundResumed));
+        assert!(w.is_empty());
     }
 
     #[test]

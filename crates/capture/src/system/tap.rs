@@ -28,15 +28,14 @@ use objc2::AnyThread as _;
 use objc2::runtime::Bool;
 use objc2_core_audio::{
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
-    AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
-    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData,
-    AudioObjectID, AudioObjectPropertyAddress, CATapDescription, CATapMuteBehavior,
-    kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey, kAudioAggregateDeviceNameKey,
-    kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
-    kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyTranslatePIDToProcessObject,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    kAudioObjectUnknown, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
-    kAudioTapPropertyUID,
+    AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress, CATapDescription,
+    CATapMuteBehavior, kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey,
+    kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey,
+    kAudioAggregateDeviceUIDKey, kAudioDevicePropertyNominalSampleRate,
+    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioObjectUnknown,
+    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat, kAudioTapPropertyUID,
 };
 use objc2_core_audio_types::{
     AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat,
@@ -168,6 +167,49 @@ fn probe_tap() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Process-tap entry points (macOS 14.2+, loaded at runtime)
+// ---------------------------------------------------------------------------
+
+const CORE_AUDIO_PATH: &std::ffi::CStr = c"/System/Library/Frameworks/CoreAudio.framework/CoreAudio";
+
+type CreateTapFn = unsafe extern "C" fn(*const CATapDescription, *mut AudioObjectID) -> i32;
+type DestroyTapFn = unsafe extern "C" fn(AudioObjectID) -> i32;
+
+/// `AudioHardwareCreateProcessTap` / `AudioHardwareDestroyProcessTap`.
+/// Looked up at runtime so the binary still launches on macOS 13–14.1,
+/// where these symbols do not exist (a static import would make dyld refuse
+/// to start the app).
+struct TapApi {
+    create: CreateTapFn,
+    destroy: DestroyTapFn,
+}
+
+fn tap_api() -> Option<&'static TapApi> {
+    static API: std::sync::OnceLock<Option<TapApi>> = std::sync::OnceLock::new();
+    API.get_or_init(|| {
+        // SAFETY: dlopen/dlsym with NUL-terminated strings; the handle is never closed.
+        unsafe {
+            let h = dlopen(CORE_AUDIO_PATH.as_ptr(), RTLD_LAZY);
+            if h.is_null() {
+                return None;
+            }
+            let create = NonNull::new(dlsym(h, c"AudioHardwareCreateProcessTap".as_ptr()))?;
+            let destroy = NonNull::new(dlsym(h, c"AudioHardwareDestroyProcessTap".as_ptr()))?;
+            Some(TapApi {
+                create: std::mem::transmute::<*mut c_void, CreateTapFn>(create.as_ptr()),
+                destroy: std::mem::transmute::<*mut c_void, DestroyTapFn>(destroy.as_ptr()),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Whether this macOS has process taps.
+pub(crate) fn available() -> bool {
+    tap_api().is_some()
+}
+
+// ---------------------------------------------------------------------------
 // Core Audio helpers
 // ---------------------------------------------------------------------------
 
@@ -231,8 +273,12 @@ struct Tap {
 
 impl Tap {
     fn create() -> Result<Self> {
-        let exclude: Vec<objc2::rc::Retained<NSNumber>> =
-            own_process_object().into_iter().map(NSNumber::new_u32).collect();
+        let api = tap_api().ok_or_else(|| failed("system audio capture needs macOS 14.2 or later"))?;
+        let own = own_process_object();
+        if own.is_none() {
+            tracing::warn!("no Core Audio process object for Dint Voice; its own sounds may be recorded");
+        }
+        let exclude: Vec<objc2::rc::Retained<NSNumber>> = own.into_iter().map(NSNumber::new_u32).collect();
         let exclude = NSArray::from_retained_slice(&exclude);
         // SAFETY: plain Objective-C object creation and setters.
         let desc = unsafe {
@@ -246,7 +292,7 @@ impl Tap {
         };
         let mut tap: AudioObjectID = kAudioObjectUnknown;
         // SAFETY: valid description and out pointer.
-        let status = unsafe { AudioHardwareCreateProcessTap(Some(&desc), &mut tap) };
+        let status = unsafe { (api.create)(&*desc, &mut tap) };
         if status != 0 || tap == kAudioObjectUnknown {
             return Err(os_failed("creating the audio tap", status));
         }
@@ -311,7 +357,9 @@ impl Drop for Tap {
             if self.aggregate != kAudioObjectUnknown {
                 AudioHardwareDestroyAggregateDevice(self.aggregate);
             }
-            AudioHardwareDestroyProcessTap(self.tap);
+            if let Some(api) = tap_api() {
+                (api.destroy)(self.tap);
+            }
         }
     }
 }
@@ -393,7 +441,13 @@ unsafe extern "C-unwind" fn io_proc(
     // SAFETY: `client` is the `Mutex<IoState>` owned by the running TapStream;
     // it outlives the IO proc (destroyed only after AudioDeviceStop).
     let state = unsafe { &*client.cast::<Mutex<IoState>>() };
-    let Ok(mut st) = state.try_lock() else { return 0 };
+    // Never unwind into Core Audio's thread.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_input(state, input)));
+    0
+}
+
+fn process_input(state: &Mutex<IoState>, input: NonNull<AudioBufferList>) {
+    let Ok(mut st) = state.try_lock() else { return };
     let st = &mut *st;
     // SAFETY: Core Audio hands a valid buffer list for this callback.
     let list = unsafe { input.as_ref() };
@@ -412,11 +466,10 @@ unsafe extern "C-unwind" fn io_proc(
         st.buffers.push((bytes, (b.mNumberChannels as usize).max(1)));
     }
     if !st.buffers.is_empty() {
-        let out = st.pipeline.push_buffers(&st.buffers, st.enc).to_vec();
-        st.sink.push(&out);
+        let out = st.pipeline.push_buffers(&st.buffers, st.enc);
+        st.sink.push(out);
     }
     st.buffers.clear();
-    0
 }
 
 struct TapStream {

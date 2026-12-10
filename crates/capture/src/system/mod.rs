@@ -153,6 +153,21 @@ pub fn request_screen_recording() -> bool {
     }
 }
 
+/// Whether starting system audio would show a permission prompt first
+/// (macOS 14.2+ when "System Audio Recording Only" was never asked). Ask
+/// with [`request_system_audio_permission`] before recording, otherwise the
+/// first seconds are silent while the prompt is open.
+pub fn system_audio_needs_prompt() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        uses_process_tap(macos::macos_version()) && tap::permission() == tap::TapPermission::NotAsked
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Whether a newly granted system-audio permission only applies after the
 /// app restarts (macOS before 14.2, where ScreenCaptureKit is used).
 pub fn system_audio_needs_restart() -> bool {
@@ -169,7 +184,23 @@ pub fn system_audio_needs_restart() -> bool {
 /// Process taps exist from macOS 14.2; unknown versions use them too, since
 /// the app needs macOS 13+ anyway and older systems report their version.
 pub(crate) fn uses_process_tap(version: Option<(u32, u32)>) -> bool {
+    version_has_process_tap(version) && tap_available()
+}
+
+/// Version rule only (pure; tested).
+pub(crate) fn version_has_process_tap(version: Option<(u32, u32)>) -> bool {
     version.is_none_or(|v| v >= (14, 2))
+}
+
+fn tap_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        tap::available()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -568,10 +599,11 @@ mod tests {
         assert_eq!(parse_major_version(""), None);
         assert_eq!(parse_version("14.2.1"), Some((14, 2)));
         assert_eq!(parse_version("26"), Some((26, 0)));
-        assert!(uses_process_tap(Some((14, 2))));
-        assert!(uses_process_tap(Some((26, 0))));
-        assert!(uses_process_tap(None));
-        assert!(!uses_process_tap(Some((14, 1))));
+        assert!(version_has_process_tap(Some((14, 2))));
+        assert!(version_has_process_tap(Some((26, 0))));
+        assert!(version_has_process_tap(None));
+        assert!(!version_has_process_tap(Some((14, 1))));
+        assert!(!version_has_process_tap(Some((13, 6))));
         assert!(!uses_process_tap(Some((13, 6))));
         assert!(is_monitor_name("Monitor of Built-in Audio Analog Stereo"));
         assert!(is_monitor_name("alsa_output.pci.analog-stereo.monitor"));
