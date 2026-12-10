@@ -161,7 +161,8 @@ export type DictationStatus = { state: DictationState,
  */
 level?: number, 
 /**
- * The stored dictation, once inserted.
+ * The stored dictation, once inserted (or, with `failed`, recognized
+ * and saved but not inserted).
  */
 dictation?: Dictation, message?: string, };
 
