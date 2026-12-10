@@ -18,7 +18,7 @@ use dint_capture::{
 };
 use dint_core::{
     AudioFile, Id, Meeting, MeetingSource, MeetingStatus, RecordingState as CoreState, Segment, SegmentState,
-    Speaker, StopReason, Track, TrackKind as CoreTrack,
+    Speaker, Track, TrackKind as CoreTrack,
 };
 use dint_notify::{Lang, Notification, NotificationKind};
 use dint_plugin::{CompletionRequest, Event, MeetingExport, Message, Role, SpeechEngine, TranscribeOptions};
@@ -167,11 +167,6 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 // --- contract ---------------------------------------------------------------
 
-/// True while a meeting records or is starting.
-pub fn is_recording(app: &AppHandle) -> bool {
-    app.try_state::<crate::recording::Recordings>().is_some_and(|r| r.0.active_kind() == Some(Kind::Meeting))
-}
-
 /// Microphone track (pure; tested).
 pub fn mic_track(device: Option<String>) -> TrackSpec {
     let device = device.filter(|d| !d.is_empty() && d != "default");
@@ -197,12 +192,9 @@ pub fn track_specs(
     v
 }
 
-/// Start a meeting recording; returns the meeting id.
-pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
-    start_meeting_with(app, &|| Ok(())).map_err(crate::recording::message)
-}
-
-/// [`start_meeting`] with the controller precheck (dictation exclusivity).
+/// Start a meeting recording; returns the meeting id. Called by
+/// `RecordingControl` (through `recording::AppSessions`) with the
+/// dictation-exclusivity precheck; entry points go through the control.
 pub fn start_meeting_with(
     app: &AppHandle,
     precheck: &dyn Fn() -> Result<(), RecordingError>,
@@ -535,17 +527,6 @@ fn start_live(
     live::LiveWorker::spawn(app.clone(), meeting, tracks, engine, live::LiveConfig::default())
         .map_err(|e| tracing::warn!("live transcript worker: {e}"))
         .ok()
-}
-
-pub fn stop_meeting(app: &AppHandle) -> Result<(), String> {
-    crate::recording::controller(app)
-        .stop(Some(Kind::Meeting), StopReason::User)
-        .map(|_| ())
-        .map_err(crate::recording::message)
-}
-
-pub fn pause_meeting(app: &AppHandle, paused: bool) -> Result<(), String> {
-    crate::recording::controller(app).pause(Some(Kind::Meeting), paused).map_err(crate::recording::message)
 }
 
 /// Transcribe an audio file into a new meeting; returns the meeting id.
@@ -1271,17 +1252,18 @@ fn parse_meeting(id: &str) -> CmdResult<Id<Meeting>> {
 
 #[tauri::command]
 async fn meeting_start(app: AppHandle) -> CmdResult<String> {
-    start_meeting(&app).map_err(CmdError::from)
+    let control = crate::recording::control(&app);
+    control.start(dint_recording::Mode::Recording(Kind::Meeting)).map_err(|e| CmdError::from(e.message))
 }
 
 #[tauri::command]
 async fn meeting_stop(app: AppHandle) -> CmdResult<()> {
-    stop_meeting(&app).map_err(CmdError::from)
+    crate::recording::control(&app).stop(Some(Kind::Meeting)).map_err(|e| CmdError::from(e.message))
 }
 
 #[tauri::command]
 async fn meeting_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
-    pause_meeting(&app, paused).map_err(CmdError::from)
+    crate::recording::control(&app).pause(Some(Kind::Meeting), paused).map_err(|e| CmdError::from(e.message))
 }
 
 #[tauri::command]

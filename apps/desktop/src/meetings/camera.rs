@@ -69,10 +69,13 @@ pub fn start(app: &AppHandle, device: &str, fps: Option<u32>, size: Option<&str>
         fps: fps.unwrap_or(30).clamp(5, 60),
         size: size.and_then(camera::parse_size).unwrap_or((1280, 720)),
     };
-    let info =
-        crate::recording::controller(app).start(Box::new(adapter)).map_err(crate::recording::message)?;
-    tracing::info!(recording = %info.recording, device, "camera recording started");
-    Ok(info.recording.uuid().to_string())
+    crate::recording::control(app)
+        .start_recording(Kind::Camera, |precheck| {
+            let info = crate::recording::controller(app).start_with(Box::new(adapter), precheck)?;
+            tracing::info!(recording = %info.recording, device, "camera recording started");
+            Ok(info.recording.uuid().to_string())
+        })
+        .map_err(crate::recording::message)
 }
 
 /// Builds a camera recording: ffmpeg writes the camera MP4, the session
@@ -263,10 +266,7 @@ pub fn status(app: &AppHandle) -> Value {
 
 /// Stop the camera recording; the file is muxed and saved in the background.
 pub fn stop(app: &AppHandle) -> Result<(), String> {
-    crate::recording::controller(app)
-        .stop(Some(Kind::Camera), StopReason::User)
-        .map(|_| ())
-        .map_err(crate::recording::message)
+    crate::recording::control(app).stop(Some(Kind::Camera)).map_err(crate::recording::message)
 }
 
 /// Open the macOS camera privacy pane.

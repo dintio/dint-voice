@@ -96,6 +96,7 @@ pub fn emit_status(app: &AppHandle, status: DictationStatus) {
     }
     crate::windows::on_dictation_status(app, &status);
     crate::ops::on_dictation_status(app, &status);
+    crate::recording::notify(app);
     if let Err(e) = app.emit(STATUS_EVENT, status) {
         tracing::warn!(%e, "emitting dictation status failed");
     }
@@ -279,19 +280,22 @@ pub fn dictation_status(cell: State<'_, StatusCell>) -> DictationStatus {
 /// itself, so dictating via the button only makes sense with the window
 /// hidden or for testing; normally the global shortcut is used.
 #[tauri::command]
-pub fn start_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
-    runtime.dictator.start().map_err(CmdError::from)
+pub fn start_dictation(app: AppHandle) -> CmdResult<()> {
+    crate::recording::control(&app)
+        .start(dint_recording::Mode::Dictation)
+        .map(|_| ())
+        .map_err(|e| CmdError::from(e.message))
 }
 
 #[tauri::command]
-pub fn stop_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
-    runtime.dictator.stop();
+pub fn stop_dictation(app: AppHandle) -> CmdResult<()> {
+    crate::recording::control(&app).stop_dictation();
     Ok(())
 }
 
 #[tauri::command]
-pub fn cancel_dictation(runtime: State<'_, Runtime>) -> CmdResult<()> {
-    runtime.dictator.cancel();
+pub fn cancel_dictation(app: AppHandle) -> CmdResult<()> {
+    crate::recording::control(&app).cancel_dictation();
     Ok(())
 }
 

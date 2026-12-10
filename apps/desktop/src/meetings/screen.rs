@@ -9,9 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dint_capture::{FinishedRecording, RecordingSession};
-use dint_core::{
-    Id, MonotonicClock, RecordingClock, RecordingState as CoreState, StopReason, TrackKind as CoreTrack,
-};
+use dint_core::{Id, MonotonicClock, RecordingClock, RecordingState as CoreState, TrackKind as CoreTrack};
 use dint_recording::{
     ActiveKind, FailStage, Kind, KindAdapter, Phase, PostWork, PrepareCtx, Prepared, RecordingError,
 };
@@ -152,10 +150,13 @@ pub async fn screen_start(app: AppHandle, target_id: String, region: Option<Regi
 
 fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<String, String> {
     let adapter = ScreenAdapter { app: app.clone(), target_id: target_id.to_owned(), region };
-    let info =
-        crate::recording::controller(app).start(Box::new(adapter)).map_err(crate::recording::message)?;
-    tracing::info!(recording = %info.recording, "screen recording started");
-    Ok(info.recording.uuid().to_string())
+    crate::recording::control(app)
+        .start_recording(Kind::Screen, |precheck| {
+            let info = crate::recording::controller(app).start_with(Box::new(adapter), precheck)?;
+            tracing::info!(recording = %info.recording, "screen recording started");
+            Ok(info.recording.uuid().to_string())
+        })
+        .map_err(crate::recording::message)
 }
 
 /// Builds a screen recording: ScreenCaptureKit frames into a
@@ -362,9 +363,8 @@ impl ActiveKind for ActiveScreen {
 
 #[tauri::command]
 pub async fn screen_stop(app: AppHandle) -> CmdResult<()> {
-    crate::recording::controller(&app)
-        .stop(Some(Kind::Screen), StopReason::User)
-        .map(|_| ())
+    crate::recording::control(&app)
+        .stop(Some(Kind::Screen))
         .map_err(|e| CmdError::from(crate::recording::message(e)))
 }
 
@@ -424,7 +424,7 @@ pub(crate) fn mux(video: &Path, audio: &Path, audio_offset_s: f64) -> Result<(),
 
 #[tauri::command]
 pub async fn screen_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
-    crate::recording::controller(&app)
+    crate::recording::control(&app)
         .pause(Some(Kind::Screen), paused)
         .map_err(|e| CmdError::from(crate::recording::message(e)))
 }

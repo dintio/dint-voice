@@ -26,7 +26,9 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 use time::OffsetDateTime;
 
-use crate::dictation::{DictationState, Runtime, StatusCell};
+use dint_recording::{ControlSnapshot, DictationPhase, Kind, Mode, RecordingControl, ToggleTarget};
+
+use crate::recording::control_error;
 use crate::state::AppState;
 
 module_commands!(cli_path);
@@ -136,29 +138,28 @@ pub fn link_action(link: &DeepLink) -> LinkAction {
     }
 }
 
-/// Control-socket view of the app state.
-pub fn status_info(dictation: DictationState, meeting_recording: bool) -> StatusInfo {
-    if meeting_recording {
-        return StatusInfo {
-            state: SessionState::Recording,
-            mode: Some(RecordMode::Meeting),
-            ..StatusInfo::idle()
-        };
+/// Control-socket view of the app state. Recordings come first (they block
+/// dictation); screen and camera recordings have no `RecordMode` and are
+/// reported without a mode.
+pub fn status_info(snap: &ControlSnapshot) -> StatusInfo {
+    if let Some(kind) = snap.recording {
+        let state = if snap.paused { SessionState::Paused } else { SessionState::Recording };
+        let mode = (kind == Kind::Meeting).then_some(RecordMode::Meeting);
+        return StatusInfo { state, mode, ..StatusInfo::idle() };
     }
-    let state = match dictation {
-        DictationState::Recording => SessionState::Recording,
-        DictationState::Transcribing => SessionState::Processing,
-        DictationState::Idle | DictationState::Inserted | DictationState::Failed => {
-            return StatusInfo::idle();
-        }
+    let state = match snap.dictation {
+        DictationPhase::Recording => SessionState::Recording,
+        DictationPhase::Processing => SessionState::Processing,
+        DictationPhase::Idle => return StatusInfo::idle(),
     };
     StatusInfo { state, mode: Some(RecordMode::Dictation), ..StatusInfo::idle() }
 }
 
-/// Status reported after `cancel` (never called while a meeting records). Once the dictator is no
-/// longer busy the session is over, even if the status callback has not updated the cell yet.
-fn cancel_status(busy: bool, cell: DictationState) -> StatusInfo {
-    if busy { status_info(cell, false) } else { StatusInfo::idle() }
+fn mode_of(mode: RecordMode) -> Mode {
+    match mode {
+        RecordMode::Dictation => Mode::Dictation,
+        RecordMode::Meeting => Mode::Recording(Kind::Meeting),
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> ControlError {
@@ -219,28 +220,15 @@ impl AppControl {
         }
     }
 
-    fn dictation_state(&self) -> DictationState {
+    fn control(&self) -> ControlResult<RecordingControl> {
         self.app
-            .try_state::<StatusCell>()
-            .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state)
-            .unwrap_or_default()
-    }
-
-    fn runtime(&self) -> ControlResult<tauri::State<'_, Runtime>> {
-        self.app
-            .try_state::<Runtime>()
+            .try_state::<crate::recording::Control>()
+            .map(|c| c.0.clone())
             .ok_or_else(|| ControlError::new(ErrorKind::Internal, "app is starting"))
     }
 
     fn snapshot(&self) -> StatusInfo {
-        status_info(self.dictation_state(), crate::meetings::is_recording(&self.app))
-    }
-
-    fn start_dictation(&self) -> ControlResult<()> {
-        self.runtime()?.dictator.start().map_err(|e| match e {
-            dint_dictation::Error::Busy => ControlError::busy("a dictation is already running"),
-            other => internal(other),
-        })
+        self.control().map(|c| status_info(&c.snapshot())).unwrap_or_else(|_| StatusInfo::idle())
     }
 
     /// Handle URLs off the calling thread (the deep-link callback may run on the main thread).
@@ -263,24 +251,15 @@ impl AppControl {
         });
     }
 
-    /// Start without the scripts switch check (the user confirmed in a dialog).
+    /// Start after the checks (scripts switch, and for links the user's confirmation).
     fn start_confirmed(&self, mode: RecordMode) -> ControlResult<StatusInfo> {
-        if crate::meetings::is_recording(&self.app) {
-            return Err(ControlError::busy("a meeting is already recording"));
-        }
-        match mode {
-            RecordMode::Dictation => self.start_dictation()?,
-            RecordMode::Meeting => {
-                if self.runtime()?.dictator.is_recording() {
-                    return Err(ControlError::busy("a dictation is running"));
-                }
-                crate::meetings::start_meeting(&self.app).map_err(internal)?;
-            }
-        }
+        self.control()?.start(mode_of(mode)).map_err(control_error)?;
         Ok(self.snapshot())
     }
 
     fn confirm_record(&self, mode: RecordMode) -> ControlResult<()> {
+        // Links obey the scripts switch like the CLI (checked again after the dialog).
+        self.require_control()?;
         if self.confirming.swap(true, Ordering::SeqCst) {
             return Err(ControlError::busy("a confirmation is already open"));
         }
@@ -299,7 +278,7 @@ impl AppControl {
                 .blocking_show();
             this.confirming.store(false, Ordering::SeqCst);
             if yes {
-                if let Err(e) = this.start_confirmed(mode) {
+                if let Err(e) = this.require_control().and_then(|()| this.start_confirmed(mode)) {
                     tracing::warn!(error = %e, "link recording start failed");
                 }
             } else {
@@ -349,13 +328,7 @@ impl AppControl {
 impl ControlApi for AppControl {
     fn toggle(&self) -> ControlResult<StatusInfo> {
         self.require_control()?;
-        if crate::meetings::is_recording(&self.app) {
-            crate::meetings::stop_meeting(&self.app).map_err(internal)?;
-        } else if self.runtime()?.dictator.is_recording() {
-            self.runtime()?.dictator.stop();
-        } else {
-            self.start_dictation()?;
-        }
+        self.control()?.toggle(ToggleTarget::Any).map_err(control_error)?;
         Ok(self.snapshot())
     }
 
@@ -366,31 +339,21 @@ impl ControlApi for AppControl {
 
     fn stop(&self) -> ControlResult<StatusInfo> {
         self.require_control()?;
-        if crate::meetings::is_recording(&self.app) {
-            crate::meetings::stop_meeting(&self.app).map_err(internal)?;
-        } else {
-            self.runtime()?.dictator.stop();
-        }
+        self.control()?.stop(None).map_err(control_error)?;
         Ok(self.snapshot())
     }
 
     fn cancel(&self) -> ControlResult<StatusInfo> {
         self.require_control()?;
-        if crate::meetings::is_recording(&self.app) {
-            return Err(ControlError::new(
-                ErrorKind::Unsupported,
-                "a meeting cannot be discarded from the command line; use stop",
-            ));
-        }
-        let runtime = self.runtime()?;
-        runtime.dictator.cancel();
+        let control = self.control()?;
+        control.cancel().map_err(control_error)?;
         // The cancel finishes on a background thread (closing the audio device); wait briefly so
         // the reply shows the end state instead of the state from just before the cancel.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while runtime.dictator.is_busy() && std::time::Instant::now() < deadline {
+        while control.snapshot().dictation != DictationPhase::Idle && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        Ok(cancel_status(runtime.dictator.is_busy(), self.dictation_state()))
+        Ok(self.snapshot())
     }
 
     fn status(&self) -> ControlResult<StatusInfo> {
@@ -592,24 +555,25 @@ mod tests {
 
     #[test]
     fn status_mapping() {
-        assert_eq!(status_info(DictationState::Idle, false), StatusInfo::idle());
-        assert_eq!(status_info(DictationState::Inserted, false), StatusInfo::idle());
-        assert_eq!(status_info(DictationState::Failed, false), StatusInfo::idle());
-        let s = status_info(DictationState::Recording, false);
+        let snap = |dictation, recording: Option<Kind>, paused| ControlSnapshot {
+            dictation,
+            recording,
+            phase: None,
+            paused,
+        };
+        assert_eq!(status_info(&snap(DictationPhase::Idle, None, false)), StatusInfo::idle());
+        let s = status_info(&snap(DictationPhase::Recording, None, false));
         assert_eq!((s.state, s.mode), (SessionState::Recording, Some(RecordMode::Dictation)));
-        let s = status_info(DictationState::Transcribing, false);
+        let s = status_info(&snap(DictationPhase::Processing, None, false));
         assert_eq!((s.state, s.mode), (SessionState::Processing, Some(RecordMode::Dictation)));
-        let s = status_info(DictationState::Recording, true);
+        let s = status_info(&snap(DictationPhase::Idle, Some(Kind::Meeting), false));
         assert_eq!((s.state, s.mode), (SessionState::Recording, Some(RecordMode::Meeting)));
-    }
-
-    #[test]
-    fn cancel_reports_idle_once_done() {
-        // The status cell can still say "recording" right after the cancel finished.
-        assert_eq!(cancel_status(false, DictationState::Recording), StatusInfo::idle());
-        assert_eq!(cancel_status(false, DictationState::Transcribing), StatusInfo::idle());
-        let s = cancel_status(true, DictationState::Recording);
-        assert_eq!((s.state, s.mode), (SessionState::Recording, Some(RecordMode::Dictation)));
+        let s = status_info(&snap(DictationPhase::Idle, Some(Kind::Meeting), true));
+        assert_eq!((s.state, s.mode), (SessionState::Paused, Some(RecordMode::Meeting)));
+        let s = status_info(&snap(DictationPhase::Idle, Some(Kind::Screen), false));
+        assert_eq!((s.state, s.mode), (SessionState::Recording, None));
+        assert_eq!(mode_of(RecordMode::Meeting), Mode::Recording(Kind::Meeting));
+        assert_eq!(mode_of(RecordMode::Dictation), Mode::Dictation);
     }
 
     #[test]

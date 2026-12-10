@@ -202,7 +202,8 @@ impl RecordingControl {
     }
 
     /// Call `f` with every changed snapshot (from the thread that reported
-    /// the change; must return quickly).
+    /// the change; must return quickly and must not call [`Self::notify`]).
+    /// Deliveries are serialized, so a stale snapshot never overtakes a newer one.
     pub fn subscribe(&self, f: impl Fn(ControlSnapshot) + Send + Sync + 'static) {
         lock(&self.inner.listeners).push(Arc::new(f));
     }
@@ -210,14 +211,13 @@ impl RecordingControl {
     /// Re-read the state and notify subscribers if it changed. The app calls
     /// this from the dictation status callback and the controller sink.
     pub fn notify(&self) {
+        // Held across read and delivery: concurrent notifies run in order.
+        let mut last = lock(&self.inner.last);
         let snap = self.snapshot();
-        {
-            let mut last = lock(&self.inner.last);
-            if *last == Some(snap) {
-                return;
-            }
-            *last = Some(snap);
+        if *last == Some(snap) {
+            return;
         }
+        *last = Some(snap);
         let listeners = lock(&self.inner.listeners).clone();
         for l in listeners {
             l(snap);

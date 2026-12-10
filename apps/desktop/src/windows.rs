@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use dint_recording::{DictationPhase, ToggleAction, ToggleTarget, toggle_action};
 use dint_shell::overlay::{OverlayErrorKind, OverlayEvent, OverlayModel, OverlayState, OverlayView};
 use dint_shell::placement::HorizontalAlign;
 use dint_shell::window_state::{WindowLimits, WindowStateStore, default_placement, settings_key};
@@ -977,7 +978,15 @@ pub fn on_dictation_status(app: &AppHandle, status: &DictationStatus) {
     publish_overlay(app, &windows);
 }
 
-/// Called when a meeting recording starts or stops (lifecycle poll).
+/// Called when a meeting is paused or resumed (lifecycle recording watch).
+pub fn on_meeting_paused(app: &AppHandle, paused: bool) {
+    if let Some(windows) = app.try_state::<Windows>() {
+        windows.overlay().meeting_paused = paused;
+    }
+    apply_overlay_event(app, OverlayEvent::MeetingPaused { paused });
+}
+
+/// Called when a meeting recording starts or stops (lifecycle recording watch).
 pub fn on_meeting_state(app: &AppHandle, recording: bool) {
     let Some(windows) = app.try_state::<Windows>() else { return };
     let now_ms = windows.now_ms();
@@ -1091,29 +1100,17 @@ fn overlay_view(windows: tauri::State<'_, Windows>) -> OverlayView {
 /// A click on an overlay button.
 #[tauri::command]
 async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
-    let runtime = || app.try_state::<crate::dictation::Runtime>();
+    let control = crate::recording::control(&app);
+    let meeting = Some(dint_recording::Kind::Meeting);
     match action.as_str() {
-        "stop" => {
-            if let Some(r) = runtime() {
-                r.dictator.stop();
-            }
-        }
-        "cancel" => {
-            if let Some(r) = runtime() {
-                r.dictator.cancel();
-            }
-        }
+        "stop" => control.stop_dictation(),
+        "cancel" => control.cancel_dictation(),
         "lock" => apply_overlay_event(&app, OverlayEvent::LockChanged { locked: true }),
+        // Overlay state follows through the `RecordingControl` subscription.
         "pause_meeting" | "resume_meeting" => {
-            let paused = action == "pause_meeting";
-            crate::meetings::pause_meeting(&app, paused).map_err(CmdError::from)?;
-            app.state::<Windows>().overlay().meeting_paused = paused;
-            apply_overlay_event(&app, OverlayEvent::MeetingPaused { paused });
+            control.pause(meeting, action == "pause_meeting").map_err(|e| CmdError::from(e.message))?
         }
-        "stop_meeting" => {
-            crate::meetings::stop_meeting(&app).map_err(CmdError::from)?;
-            on_meeting_state(&app, false);
-        }
+        "stop_meeting" => control.stop(meeting).map_err(|e| CmdError::from(e.message))?,
         "fix" => {
             apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
             open_settings(&app);
@@ -1269,14 +1266,10 @@ pub fn shortcut_conflict(
 /// Start a meeting, or stop the one that is recording. Returns the new
 /// meeting id, or `"stopped"`.
 pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
-    if crate::meetings::is_recording(app) {
-        crate::meetings::stop_meeting(app)?;
-        on_meeting_state(app, false);
-        Ok("stopped".into())
-    } else {
-        let id = crate::meetings::start_meeting(app)?;
-        on_meeting_state(app, true);
-        Ok(id)
+    let target = ToggleTarget::Recording(dint_recording::Kind::Meeting);
+    match crate::recording::control(app).toggle(target).map_err(crate::recording::message)? {
+        (_, Some(id)) => Ok(id),
+        _ => Ok("stopped".into()),
     }
 }
 
@@ -1415,13 +1408,14 @@ pub struct QuickState {
 
 #[tauri::command]
 async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
-    let dictating = app
-        .try_state::<crate::dictation::StatusCell>()
-        .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
-        .unwrap_or(false);
+    let snap = crate::recording::control(&app).snapshot();
     let has_last_dictation =
         app.state::<AppState>().store().recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
-    Ok(QuickState { dictating, meeting: crate::meetings::is_recording(&app), has_last_dictation })
+    Ok(QuickState {
+        dictating: snap.dictation == DictationPhase::Recording,
+        meeting: snap.meeting(),
+        has_last_dictation,
+    })
 }
 
 /// Hide our popup so the keyboard focus returns to the app the user was in.
@@ -1475,19 +1469,14 @@ async fn quick_action(app: AppHandle, action: String) -> CmdResult<String> {
 fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
     match action {
         "toggle_dictation" => {
-            let runtime = app.try_state::<crate::dictation::Runtime>().ok_or("Dictation is not ready")?;
-            let recording = app
-                .try_state::<crate::dictation::StatusCell>()
-                .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
-                .unwrap_or(false);
-            if recording {
-                runtime.dictator.stop();
-                Ok("stopped".into())
-            } else {
+            let control = crate::recording::control(app);
+            if matches!(toggle_action(ToggleTarget::Dictation, &control.snapshot()), ToggleAction::Start(_)) {
                 // Hide first so the target app has the focus when recording starts.
                 release_focus(app);
-                runtime.dictator.start().map_err(|e| e.to_string())?;
-                Ok("started".into())
+            }
+            match control.toggle(ToggleTarget::Dictation).map_err(crate::recording::message)? {
+                (ToggleAction::StopDictation, _) => Ok("stopped".into()),
+                _ => Ok("started".into()),
             }
         }
         "toggle_meeting" => {
