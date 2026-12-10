@@ -538,6 +538,35 @@ fn shutdown_stops_with_shutdown_reason_and_waits_for_post() {
     );
 }
 
+/// A start that is still slow when `shutdown` gives up waiting must not
+/// install a recording afterwards: it is cancelled and its row failed.
+#[test]
+fn start_finishing_after_shutdown_is_cancelled() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    let j = Journal::default();
+    let (release, gate) = mpsc::channel();
+    let mut slow = rig.kind(Kind::Meeting, &j);
+    slow.gate = Some(gate);
+    let c2 = c.clone();
+    let t = std::thread::spawn(move || c2.start(slow));
+    wait_for(|| phase(&c) == Some(Phase::Starting));
+    let report = c.shutdown(Instant::now() + Duration::from_millis(30));
+    assert_eq!(report, ShutdownReport { stopped: None, drained: true });
+    release.send(()).unwrap();
+    let e = t.join().unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unavailable, "{e}");
+    assert!(!c.is_active(), "the slot is free");
+    assert!(j.has("fail:Arming:E_SHUTDOWN"), "{:?}", j.all());
+    assert!(!j.has("finish:shutdown"), "never recorded");
+    assert_eq!(rig.store.calls().last().map(String::as_str), Some("finish:failed:shutdown:E_SHUTDOWN"));
+    assert_eq!(rig.changes().last(), Some(&(Kind::Meeting, Phase::Idle)));
+    // The recording lock was released: a fresh controller could record.
+    let c3 = rig.controller();
+    c3.start(rig.kind(Kind::Meeting, &Journal::default())).unwrap();
+    c3.abort(None).unwrap();
+}
+
 #[test]
 fn shutdown_wait_is_bounded() {
     let rig = Rig::new();

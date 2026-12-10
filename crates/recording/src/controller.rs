@@ -440,6 +440,9 @@ fn start_error(e: &CaptureError) -> RecordingError {
     }
 }
 
+/// Row error code of a start that finished after the controller closed.
+const E_SHUTDOWN: &str = "E_SHUTDOWN";
+
 type SharedActive = Arc<Mutex<Option<Box<dyn ActiveKind>>>>;
 
 struct Live {
@@ -683,6 +686,36 @@ impl RecordingController {
         let active: SharedActive = Arc::new(Mutex::new(Some(active)));
         let generation = {
             let mut st = lock(&inner.state);
+            if st.closed {
+                // `shutdown` ran (and gave up waiting) while this start was
+                // slow: do not install a recording nobody will stop.
+                drop(st);
+                drop(ticker);
+                let mut s = lock(&session);
+                let r = if s.state() == CoreState::Arming {
+                    s.cancel()
+                } else {
+                    s.stop(StopReason::Shutdown).map(|_| ())
+                };
+                if let Err(c) = r {
+                    tracing::warn!("cancel after shutdown: {c}");
+                }
+                drop(s);
+                let msg = "Dint Voice is shutting down";
+                if let Err(e) = inner.store.finish_recording(
+                    rec.id,
+                    RecordingState::Failed,
+                    Some(StopReason::Shutdown),
+                    0,
+                    Some(E_SHUTDOWN),
+                ) {
+                    tracing::warn!("finish_recording: {e}");
+                }
+                if let Some(active) = lock(&active).take() {
+                    active.fail(FailStage::Arming, E_SHUTDOWN, msg);
+                }
+                return Err(RecordingError::new(ErrorKind::Unavailable, msg));
+            }
             st.generation += 1;
             let generation = st.generation;
             st.entry = Some(Entry {
