@@ -1472,6 +1472,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dint-localai"
+version = "0.1.0"
+dependencies = [
+ "dint-engine",
+ "dint-exec",
+ "dint-llm",
+ "dint-net",
+ "dint-plugin",
+ "flate2",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tracing",
+ "ureq",
+ "zip",
+]
+
+[[package]]
 name = "dint-media"
 version = "0.1.0"
 dependencies = [

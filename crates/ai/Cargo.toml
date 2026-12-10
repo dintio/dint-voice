@@ -18,6 +18,7 @@ ts = ["dep:ts-rs"]
 ts-rs = { workspace = true, optional = true }
 dint-plugin.workspace = true
 dint-llm.workspace = true
+dint-localai.workspace = true
 dint-modes.workspace = true
 dint-net.workspace = true
 dint-secrets.workspace = true

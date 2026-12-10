@@ -36,6 +36,7 @@ dint-video = { path = "crates/video" }
 dint-ai = { path = "crates/ai" }
 dint-recording = { path = "crates/recording" }
 dint-meetings = { path = "crates/meetings" }
+dint-localai = { path = "crates/localai" }
 
 anyhow = "1"
 thiserror = "2"

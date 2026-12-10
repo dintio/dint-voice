@@ -20,7 +20,7 @@ pub mod diarize;
 pub mod models;
 
 pub use diarize::{SpeakerTurn, assign_speakers, default_diarize_model_id, diarize_catalog};
-pub use models::{CatalogModel, catalog, default_model_id, download, is_installed};
+pub use models::{CatalogModel, catalog, default_model_id, download, fetch, is_installed};
 
 pub const PLUGIN_ID: &str = "io.dint.transcribe-cpp";
 /// Id of the registered speech engine (full id `io.dint.transcribe-cpp/local`).

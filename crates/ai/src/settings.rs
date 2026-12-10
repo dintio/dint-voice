@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 /// LLM providers the UI offers.
 pub const LLM_PROVIDERS: &[&str] = &[
     "none",
+    dint_localai::PROVIDER_ID,
     "openai",
     "openrouter",
     "groq",
@@ -218,6 +219,9 @@ impl AiSettings {
         if kind == "cliproxy" {
             return Some(format!("{}/v1", self.cliproxy_base_url.trim_end_matches('/')));
         }
+        if kind == dint_localai::PROVIDER_ID {
+            return None;
+        }
         let url = self.base_url.trim();
         (!url.is_empty() && (kind == self.provider || SELF_HOSTED_KINDS.contains(&kind)))
             .then(|| url.to_owned())
@@ -280,7 +284,7 @@ pub fn is_loopback(url: &str) -> bool {
 /// Whether a provider runs on this machine (allowed in local-only mode).
 pub fn is_local(kind: &str, base_url: Option<&str>) -> bool {
     match kind {
-        "cliproxy" => true,
+        "cliproxy" | dint_localai::PROVIDER_ID => true,
         "anthropic" => base_url.is_some_and(is_loopback),
         k => match Preset::parse(k) {
             Some(p) => match base_url {
@@ -305,6 +309,10 @@ pub fn build_provider(
     }
     match kind {
         "" | "none" => Err("No AI provider configured".into()),
+        dint_localai::PROVIDER_ID => {
+            let ai = dint_localai::global().ok_or("Local AI is not available")?;
+            Ok(Arc::new(dint_localai::LocalProvider::new(ai, net)))
+        }
         "anthropic" => {
             let key = key.ok_or("Anthropic: API key missing")?;
             Ok(Anthropic::new(key, base_url, net).provider())

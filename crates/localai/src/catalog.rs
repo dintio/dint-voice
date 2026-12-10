@@ -1,0 +1,177 @@
+//! The curated list of local chat models (GGUF, Q4_K_M) and what each is good for.
+//!
+//! Every entry is pinned to a Hugging Face revision and a SHA-256, so a
+//! download is reproducible and verified. Sizes and digests come from the
+//! Hugging Face LFS metadata of that revision.
+
+/// An LLM task Dint runs (`dint_store::keys::LLM_TASKS`).
+pub const TASKS: [&str; 3] = ["cleanup", "autocorrect", "summary"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModel {
+    /// Stable id; also the model name the local server answers to.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Model family / maker, shown as a tag.
+    pub family: &'static str,
+    pub file: &'static str,
+    pub url: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+    /// Context window the server gives this model (tokens).
+    pub ctx: u32,
+    /// Memory (GB) the computer should have to run it comfortably.
+    pub min_ram_gb: u32,
+    /// Tasks it is good at, best first.
+    pub good_for: &'static [&'static str],
+    pub description: &'static str,
+    pub license: &'static str,
+}
+
+macro_rules! hf {
+    ($repo:literal, $rev:literal, $file:literal) => {
+        concat!("https://huggingface.co/unsloth/", $repo, "/resolve/", $rev, "/", $file)
+    };
+}
+
+const RECOMMENDED: &str = "qwen3.5-2b";
+
+pub fn catalog() -> Vec<LocalModel> {
+    vec![
+        LocalModel {
+            id: "qwen3.5-0.8b",
+            name: "Qwen3.5 0.8B",
+            family: "Qwen",
+            file: "Qwen3.5-0.8B-Q4_K_M.gguf",
+            url: hf!("Qwen3.5-0.8B-GGUF", "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0", "Qwen3.5-0.8B-Q4_K_M.gguf"),
+            size_bytes: 532_517_120,
+            sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+            ctx: 32_768,
+            min_ram_gb: 4,
+            good_for: &["cleanup", "autocorrect"],
+            description: "Smallest and fastest. Light cleanup on older or low-memory computers.",
+            license: "Apache-2.0",
+        },
+        LocalModel {
+            id: "gemma-3-1b",
+            name: "Gemma 3 1B",
+            family: "Google",
+            file: "gemma-3-1b-it-Q4_K_M.gguf",
+            url: hf!("gemma-3-1b-it-GGUF", "f0b45be0aac41bd6a100a4b5734cad5f67255bfb", "gemma-3-1b-it-Q4_K_M.gguf"),
+            size_bytes: 806_058_272,
+            sha256: "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd",
+            ctx: 32_768,
+            min_ram_gb: 4,
+            good_for: &["cleanup", "autocorrect"],
+            description: "Small and quick. Punctuation and filler-word cleanup.",
+            license: "Gemma Terms of Use",
+        },
+        LocalModel {
+            id: RECOMMENDED,
+            name: "Qwen3.5 2B",
+            family: "Qwen",
+            file: "Qwen3.5-2B-Q4_K_M.gguf",
+            url: hf!("Qwen3.5-2B-GGUF", "f6d5376be1edb4d416d56da11e5397a961aca8ae", "Qwen3.5-2B-Q4_K_M.gguf"),
+            size_bytes: 1_280_835_840,
+            sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+            ctx: 32_768,
+            min_ram_gb: 8,
+            good_for: &["cleanup", "autocorrect", "summary"],
+            description: "Best balance of speed and quality. Fast enough for every dictation, good short summaries.",
+            license: "Apache-2.0",
+        },
+        LocalModel {
+            id: "llama-3.2-3b",
+            name: "Llama 3.2 3B",
+            family: "Meta",
+            file: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+            url: hf!(
+                "Llama-3.2-3B-Instruct-GGUF",
+                "e7d0997e49c9cb00d88b4c1a6a16aa894b0bbc31",
+                "Llama-3.2-3B-Instruct-Q4_K_M.gguf"
+            ),
+            size_bytes: 2_019_377_600,
+            sha256: "6c99cc00ae910f6a532a80022cb4bc1939094527a089c29294b841c0bd87f74d",
+            ctx: 16_384,
+            min_ram_gb: 8,
+            good_for: &["cleanup", "autocorrect", "summary"],
+            description: "Solid all-rounder, strongest in English.",
+            license: "Llama 3.2 Community License",
+        },
+        LocalModel {
+            id: "gemma-3-4b",
+            name: "Gemma 3 4B",
+            family: "Google",
+            file: "gemma-3-4b-it-Q4_K_M.gguf",
+            url: hf!("gemma-3-4b-it-GGUF", "5a3566e716d80f709ed7b79817eaf7733d2a1fce", "gemma-3-4b-it-Q4_K_M.gguf"),
+            size_bytes: 2_489_894_016,
+            sha256: "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19",
+            ctx: 32_768,
+            min_ram_gb: 8,
+            good_for: &["summary", "cleanup", "autocorrect"],
+            description: "Good writing in many languages. Meeting summaries and rewrites.",
+            license: "Gemma Terms of Use",
+        },
+        LocalModel {
+            id: "qwen3.5-4b",
+            name: "Qwen3.5 4B",
+            family: "Qwen",
+            file: "Qwen3.5-4B-Q4_K_M.gguf",
+            url: hf!("Qwen3.5-4B-GGUF", "e87f176479d0855a907a41277aca2f8ee7a09523", "Qwen3.5-4B-Q4_K_M.gguf"),
+            size_bytes: 2_740_937_888,
+            sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+            ctx: 32_768,
+            min_ram_gb: 8,
+            good_for: &["summary", "cleanup", "autocorrect"],
+            description: "Better summaries and long meetings, still quick on Apple Silicon.",
+            license: "Apache-2.0",
+        },
+        LocalModel {
+            id: "qwen3.5-9b",
+            name: "Qwen3.5 9B",
+            family: "Qwen",
+            file: "Qwen3.5-9B-Q4_K_M.gguf",
+            url: hf!("Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5", "Qwen3.5-9B-Q4_K_M.gguf"),
+            size_bytes: 5_680_522_464,
+            sha256: "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+            ctx: 32_768,
+            min_ram_gb: 16,
+            good_for: &["summary"],
+            description: "Highest quality. Best for meeting summaries; too slow for every dictation.",
+            license: "Apache-2.0",
+        },
+    ]
+}
+
+/// The model suggested for most computers.
+pub fn recommended_id() -> &'static str {
+    RECOMMENDED
+}
+
+pub fn find(id: &str) -> Option<LocalModel> {
+    catalog().into_iter().find(|m| m.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_consistent() {
+        let all = catalog();
+        assert!(all.iter().any(|m| m.id == recommended_id()));
+        let mut ids: Vec<_> = all.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len(), "ids are unique");
+        for m in &all {
+            assert_eq!(m.sha256.len(), 64, "{}", m.id);
+            assert!(m.url.ends_with(m.file), "{}", m.id);
+            assert!(m.url.starts_with("https://huggingface.co/"), "{}", m.id);
+            assert!(!m.good_for.is_empty() && m.good_for.iter().all(|t| TASKS.contains(t)), "{}", m.id);
+            assert!(m.ctx >= 8192);
+            // The id is used as an INI section name.
+            assert!(m.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'), "{}", m.id);
+        }
+    }
+}

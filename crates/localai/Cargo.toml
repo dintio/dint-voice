@@ -1,0 +1,29 @@
+[package]
+name = "dint-localai"
+description = "Free local AI for Dint Voice: a pinned llama.cpp server plus a curated list of small GGUF chat models, run on this computer only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-engine.workspace = true
+dint-exec.workspace = true
+dint-llm.workspace = true
+dint-net.workspace = true
+dint-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+getrandom = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+flate2 = "1.1"
+tar = "0.4.46"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -196,7 +196,10 @@ fn part_path(target: &Path) -> PathBuf {
 }
 
 /// Downloads `url` to `target` via `<target>.part`, verifying size and digest.
-pub(crate) fn fetch(
+///
+/// Resumes an earlier `.part` with an HTTP range request; `cancel` aborts and
+/// keeps the `.part`. Blocking. Also used for the local AI runtime and models.
+pub fn fetch(
     target: &Path,
     url: &str,
     expected_size: Option<u64>,

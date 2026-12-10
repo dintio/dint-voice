@@ -1,8 +1,39 @@
+# Build output
 /target
+/target-*/
+dist/
+apps/desktop/gen/
+
+# Dependencies
+node_modules/
+
+# Local worktrees / editor / OS
+.worktrees/
+.vscode/
+.idea/
 .DS_Store
+
+# Local databases
 *.db
 *.db-wal
 *.db-shm
-node_modules/
-dist/
-apps/desktop/gen/
+
+# AI models: downloaded by the app at runtime, never committed
+/models/
+*.gguf
+*.ggml
+ggml-*.bin
+*.onnx
+*.safetensors
+*.mlmodel
+*.mlmodelc/
+*.mlpackage/
+*.pt
+*.pth
+*.ckpt
+*.tflite
+
+# Env / secrets
+.env
+.env.*
+!.env.example
