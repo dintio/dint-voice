@@ -161,6 +161,8 @@ fn not_running_without_an_instance() {
 
 fn raw(handle: &ServerHandle) -> BufReader<Stream> {
     let stream = Stream::connect(handle.endpoint_name()).unwrap();
+    // Named pipes have no I/O timeouts; there the server's timeouts end the test.
+    #[cfg(unix)]
     stream.set_recv_timeout(Some(T)).unwrap();
     BufReader::new(stream)
 }
