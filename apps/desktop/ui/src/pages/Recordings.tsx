@@ -90,11 +90,12 @@ export function RecordingsPage() {
   const allowScreen = async () => {
     try {
       const s = await onboardingApi.requestPermission("screen");
+      // Granted or not, this process may only see it after a restart.
+      setAsked(true);
       if (s.state === "granted") {
         loadTargets();
         return;
       }
-      setAsked(true);
       await onboardingApi.openPermissionSettings("screen");
     } catch (e) {
       setError(errorText(e));
