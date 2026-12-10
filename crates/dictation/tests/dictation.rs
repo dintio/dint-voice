@@ -328,9 +328,12 @@ impl Harness {
         let (lock, cv) = &*self.statuses;
         let mut list = lock.lock().unwrap();
         loop {
-            if let Some(s) =
-                list.iter().find(|s| matches!(s, Status::Idle | Status::Inserted { .. } | Status::Failed(_)))
-            {
+            if let Some(s) = list.iter().find(|s| {
+                matches!(
+                    s,
+                    Status::Idle | Status::Inserted { .. } | Status::NotInserted { .. } | Status::Failed(_)
+                )
+            }) {
                 return s.clone();
             }
             let left = deadline.checked_duration_since(Instant::now()).expect("timed out waiting for status");
@@ -471,8 +474,10 @@ fn all_inserters_fail_reports_and_keeps_history() {
     let broken = FakeInserter::new(InsertMethod::Accessibility, true);
     let h = harness(engine("tekst"), FakeMic::default(), vec![broken], false);
     h.record(50);
-    let Status::Failed(msg) = h.wait_done() else { panic!("{:?}", h.statuses()) };
-    assert!(msg.contains("Could not insert"), "{msg}");
+    let Status::NotInserted { dictation, message } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert!(message.contains("Could not insert"), "{message}");
+    assert_eq!(dictation.raw_text, "tekst", "the recognized text is handed to the host");
+    assert_eq!(dictation.insert_method, Some(InsertMethod::None));
     assert_eq!(h.finished_events(), 1, "still saved to history");
 }
 

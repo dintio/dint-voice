@@ -141,6 +141,12 @@ pub fn dictation_notification(prev: DictationState, status: &DictationStatus) ->
     }
     let lang = Lang::En;
     match status.state {
+        // Recognized but not inserted: the text is in the history.
+        DictationState::Failed if status.dictation.is_some() => Some(Notification::new(
+            NotificationKind::Error { code: "E_NOT_INSERTED".into() },
+            "Dictation not inserted",
+            "No text field was focused. The text is saved in Dictations.",
+        )),
         DictationState::Failed => {
             let detail = status.message.as_deref().map(dint_diag::redact_text).unwrap_or_default();
             let detail: String = detail.chars().take(dint_notify::MAX_TEXT_CHARS).collect();

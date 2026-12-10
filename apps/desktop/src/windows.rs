@@ -77,6 +77,8 @@ const MAIN_LIMITS: WindowLimits =
 const SETTINGS_LIMITS: WindowLimits = WindowLimits::SETTINGS;
 /// An overlay error disappears by itself after this long.
 const ERROR_VISIBLE: Duration = Duration::from_secs(10);
+/// A dictation that could not be inserted stays longer (time to click Copy).
+const KEPT_TEXT_VISIBLE: Duration = Duration::from_secs(20);
 
 const MEDIA_EXTENSIONS: &[&str] =
     &["wav", "m4a", "mp3", "flac", "ogg", "opus", "aac", "mp4", "mov", "mkv", "webm", "m4v"];
@@ -971,10 +973,16 @@ pub fn overlay_events(
         D::Inserted if prev != D::Inserted => out.push(OverlayEvent::DictationFinished),
         D::Idle if prev == D::Recording => out.push(OverlayEvent::DictationCancelled),
         D::Idle if prev == D::Transcribing => out.push(OverlayEvent::DictationFinished),
-        D::Failed if prev != D::Failed => {
-            let message = status.message.clone().unwrap_or_default();
-            out.push(OverlayEvent::Error { kind: error_kind(&message), message: Some(message) });
-        }
+        D::Failed if prev != D::Failed => match &status.dictation {
+            // Recognized but not inserted: show the text with Copy / Open.
+            Some(d) if !d.final_text.trim().is_empty() => {
+                out.push(OverlayEvent::NotInserted { text: d.final_text.clone() });
+            }
+            _ => {
+                let message = status.message.clone().unwrap_or_default();
+                out.push(OverlayEvent::Error { kind: error_kind(&message), message: Some(message) });
+            }
+        },
         _ => {}
     }
     out
@@ -1106,7 +1114,8 @@ fn start_ticker(app: &AppHandle) {
                     break;
                 }
                 rt.model.apply(OverlayEvent::Tick { now_ms });
-                if rt.error_since.is_some_and(|t| t.elapsed() >= ERROR_VISIBLE) {
+                let limit = if rt.model.kept_text().is_some() { KEPT_TEXT_VISIBLE } else { ERROR_VISIBLE };
+                if rt.error_since.is_some_and(|t| t.elapsed() >= limit) {
                     rt.model.apply(OverlayEvent::ErrorDismissed);
                 }
                 rt.visible
@@ -1143,6 +1152,16 @@ async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
             open_page(&app, "settings");
         }
         "dismiss" => apply_overlay_event(&app, OverlayEvent::ErrorDismissed),
+        "copy" => {
+            let text = app.state::<Windows>().overlay().model.kept_text().map(str::to_owned);
+            let text = text.ok_or_else(|| CmdError::from("There is no text to copy"))?;
+            copy_text(&text).map_err(CmdError::from)?;
+            apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
+        }
+        "open_history" => {
+            apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
+            open_page(&app, "dictations");
+        }
         "apply" | "ignore" => apply_overlay_event(&app, OverlayEvent::SuggestionResolved),
         "undo" => apply_overlay_event(&app, OverlayEvent::CorrectionUndone),
         other => return Err(CmdError::from(format!("unknown overlay action {other:?}"))),
@@ -1769,6 +1788,27 @@ mod tests {
         };
         let ev = overlay_events(D::Recording, &failed, start);
         assert!(matches!(ev[0], OverlayEvent::Error { kind: OverlayErrorKind::NoMicrophone, .. }));
+        // Recognized but not inserted: the overlay gets the text.
+        let kept = DictationStatus {
+            state: D::Failed,
+            message: Some("No way to insert text into this app is available".into()),
+            dictation: Some(crate::commands::DictationDto {
+                id: "1".into(),
+                created_at: String::new(),
+                raw_text: "hallo".into(),
+                final_text: "Hallo.".into(),
+                language: None,
+                target_app: None,
+                insert_method: Some("none"),
+                duration_ms: 0,
+                model: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            overlay_events(D::Transcribing, &kept, start),
+            [OverlayEvent::NotInserted { text: "Hallo.".into() }]
+        );
 
         // Driving the model: visible while recording, hidden when done.
         let mut m = OverlayModel::default();

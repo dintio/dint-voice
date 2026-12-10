@@ -14,6 +14,8 @@ const BUTTON_LABEL: Record<OverlayButton, string> = {
   resume_meeting: "Resume",
   stop_meeting: "Stop",
   fix: "Fix",
+  copy: "Copy",
+  open_history: "Open",
 };
 
 /** Recording overlay: a compact pill with level bars, state, timer and buttons. Never takes focus. */
@@ -105,7 +107,9 @@ export function OverlayWindow() {
       {balloon && (
         <div className={`overlay-balloon style-${balloon.style}`} role="status" aria-live="polite">
           {balloon.original && <s className="overlay-balloon-original">{balloon.original}</s>}
-          <span className="overlay-balloon-text">{balloon.text}</span>
+          <span className="overlay-balloon-text selectable" title={balloon.text}>
+            {balloon.text}
+          </span>
           {balloon.buttons.map((b) => (
             <button key={b} type="button" className="overlay-btn" onClick={() => act(b)}>
               {BUTTON_LABEL[b]}

@@ -374,7 +374,7 @@ export type OsVersion = { major: number, minor: number, patch: number, };
 /**
  * Buttons the overlay can show.
  */
-export type OverlayButton = "stop" | "lock" | "apply" | "ignore" | "undo" | "pause_meeting" | "resume_meeting" | "stop_meeting" | "fix";
+export type OverlayButton = "stop" | "lock" | "apply" | "ignore" | "undo" | "pause_meeting" | "resume_meeting" | "stop_meeting" | "fix" | "copy" | "open_history";
 
 /**
  * Overlay state (table "Toestanden").

@@ -150,6 +150,12 @@ pub enum OverlayEvent {
         /// Optional detail (for [`OverlayErrorKind::Other`]).
         message: Option<String>,
     },
+    /// The dictation was recognized but could not be inserted (no text
+    /// field focused). Shown like an error, with the text and Copy / Open.
+    NotInserted {
+        /// The recognized (final) text.
+        text: String,
+    },
     /// The error was dismissed (click on "Fix" or close).
     ErrorDismissed,
     /// Dictation refused/limited because of a password field or blocked app.
@@ -181,6 +187,10 @@ pub enum OverlayButton {
     StopMeeting,
     /// Open settings on the right tab.
     Fix,
+    /// Copy the text that could not be inserted.
+    Copy,
+    /// Open the dictation history.
+    OpenHistory,
 }
 
 /// Icon in the pill.
@@ -281,6 +291,8 @@ pub struct OverlayModel {
     meeting_paused_at: Option<u64>,
     dictating: bool,
     error: Option<(OverlayErrorKind, Option<String>)>,
+    /// Text of a dictation that could not be inserted (shown in `error`).
+    kept_text: Option<String>,
 }
 
 impl Default for OverlayModel {
@@ -312,12 +324,18 @@ impl OverlayModel {
             meeting_paused_at: None,
             dictating: false,
             error: None,
+            kept_text: None,
         }
     }
 
     /// Current state.
     pub fn state(&self) -> OverlayState {
         self.state
+    }
+
+    /// Text of the dictation that could not be inserted, while shown.
+    pub fn kept_text(&self) -> Option<&str> {
+        if self.state == OverlayState::Error { self.kept_text.as_deref() } else { None }
     }
 
     /// Changes the label language.
@@ -355,6 +373,7 @@ impl OverlayModel {
             }
             OverlayEvent::DictationStarted { target_app, secure_field, locked } => {
                 self.error = None;
+                self.kept_text = None;
                 self.suggestion = None;
                 self.expires_ms = None;
                 self.dictating = true;
@@ -447,11 +466,21 @@ impl OverlayModel {
                 self.suggestion = None;
                 self.expires_ms = None;
                 self.error = Some((kind, message));
+                self.kept_text = None;
+                self.state = S::Error;
+            }
+            OverlayEvent::NotInserted { text } => {
+                self.clear_dictation();
+                self.suggestion = None;
+                self.expires_ms = None;
+                self.error = None;
+                self.kept_text = Some(text);
                 self.state = S::Error;
             }
             OverlayEvent::ErrorDismissed => {
                 if self.state == S::Error {
                     self.error = None;
+                    self.kept_text = None;
                     self.state = self.rest_state();
                 }
             }
@@ -570,6 +599,17 @@ impl OverlayModel {
                     },
                     OverlayButton::StopMeeting,
                 ];
+            }
+            S::Error if self.kept_text.is_some() => {
+                v.icon = Some(PillIcon::Error);
+                v.text = if nl { "Geen tekstveld · bewaard" } else { "No text field · saved" }.into();
+                v.buttons = vec![OverlayButton::Copy, OverlayButton::OpenHistory];
+                v.balloon = Some(BalloonView {
+                    text: self.kept_text.clone().unwrap_or_default(),
+                    original: None,
+                    style: BalloonStyle::Notice,
+                    buttons: Vec::new(),
+                });
             }
             S::Error => {
                 v.icon = Some(PillIcon::Error);
@@ -807,6 +847,33 @@ mod tests {
         m.apply(E::Error { kind: OverlayErrorKind::Other, message: Some("Kapot".into()) });
         assert_eq!(m.view().text, "Kapot");
         assert_eq!(m.apply(E::ErrorDismissed).state, OverlayState::Idle);
+    }
+
+    #[test]
+    fn not_inserted_keeps_the_text_until_dismissed() {
+        let mut m = OverlayModel::default();
+        start(&mut m);
+        m.apply(E::ProcessingStarted);
+        let v = m.apply(E::NotInserted { text: "hallo wereld".into() });
+        assert_eq!(v.state, OverlayState::Error);
+        assert_eq!(v.text, "No text field · saved");
+        assert_eq!(v.buttons, [OverlayButton::Copy, OverlayButton::OpenHistory]);
+        assert_eq!(v.balloon.as_ref().map(|b| b.text.as_str()), Some("hallo wereld"));
+        assert!(v.clickable);
+        assert_eq!(m.kept_text(), Some("hallo wereld"));
+        // The late "finished" event does not hide it.
+        assert_eq!(m.apply(E::DictationFinished).state, OverlayState::Error);
+        assert_eq!(m.apply(E::ErrorDismissed).state, OverlayState::Idle);
+        assert_eq!(m.kept_text(), None);
+        // A plain error afterwards has no text.
+        m.apply(E::NotInserted { text: "x".into() });
+        let v = m.apply(E::Error { kind: OverlayErrorKind::Other, message: Some("Kapot".into()) });
+        assert_eq!(v.buttons, [OverlayButton::Fix]);
+        assert!(v.balloon.is_none());
+        // A new dictation clears it.
+        m.apply(E::NotInserted { text: "y".into() });
+        start(&mut m);
+        assert_eq!(m.kept_text(), None);
     }
 
     #[test]

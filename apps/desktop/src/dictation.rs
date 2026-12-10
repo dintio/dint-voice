@@ -273,20 +273,30 @@ fn on_status(app: &AppHandle, status: Status) {
         }
         Status::Transcribing => DictationStatus { state: DictationState::Transcribing, ..Default::default() },
         Status::Inserted { dictation } => {
-            if let Err(e) = app.state::<AppState>().store().insert_dictation(&dictation) {
-                tracing::error!(%e, "saving dictation failed");
-            }
-            crate::ai::on_dictation_saved(app, &dictation);
-            let _ = app.emit(DICTATIONS_CHANGED_EVENT, ());
+            save_dictation(app, &dictation);
             DictationStatus {
                 state: DictationState::Inserted,
                 dictation: Some(dictation.into()),
                 ..Default::default()
             }
         }
+        // Recognized but not inserted (no text field focused): keep it in the
+        // history and hand the text to the overlay so it can be copied.
+        Status::NotInserted { dictation, message } => {
+            save_dictation(app, &dictation);
+            DictationStatus { dictation: Some(dictation.into()), ..DictationStatus::failed(message) }
+        }
         Status::Failed(message) => DictationStatus::failed(message),
     };
     emit_status(app, ui);
+}
+
+fn save_dictation(app: &AppHandle, dictation: &dint_core::Dictation) {
+    if let Err(e) = app.state::<AppState>().store().insert_dictation(dictation) {
+        tracing::error!(%e, "saving dictation failed");
+    }
+    crate::ai::on_dictation_saved(app, dictation);
+    let _ = app.emit(DICTATIONS_CHANGED_EVENT, ());
 }
 
 impl Runtime {

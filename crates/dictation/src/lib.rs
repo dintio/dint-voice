@@ -73,7 +73,8 @@ impl Default for DictationConfig {
 ///
 /// Serializes with an internal `state` tag for the web UI, e.g.
 /// `{"state":"recording","level":0.2}`, `{"state":"inserted","dictation":{..}}`,
-/// `{"state":"failed","message":".."}`.
+/// `{"state":"failed","message":".."}` (plus `"dictation"` when the text was
+/// recognized but not inserted).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Idle,
@@ -87,6 +88,12 @@ pub enum Status {
     Inserted {
         dictation: dint_core::Dictation,
     },
+    /// Text was recognized but could not be inserted (e.g. no text field
+    /// focused). The dictation is complete and should still be kept.
+    NotInserted {
+        dictation: dint_core::Dictation,
+        message: String,
+    },
     /// Something went wrong; a human readable message.
     Failed(String),
 }
@@ -97,17 +104,26 @@ impl serde::Serialize for Status {
         #[serde(tag = "state", rename_all = "snake_case")]
         enum Wire<'a> {
             Idle,
-            Recording { level: f32 },
+            Recording {
+                level: f32,
+            },
             Transcribing,
-            Inserted { dictation: &'a dint_core::Dictation },
-            Failed { message: &'a str },
+            Inserted {
+                dictation: &'a dint_core::Dictation,
+            },
+            Failed {
+                message: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                dictation: Option<&'a dint_core::Dictation>,
+            },
         }
         match self {
             Self::Idle => Wire::Idle,
             Self::Recording { level } => Wire::Recording { level: *level },
             Self::Transcribing => Wire::Transcribing,
             Self::Inserted { dictation } => Wire::Inserted { dictation },
-            Self::Failed(message) => Wire::Failed { message },
+            Self::NotInserted { dictation, message } => Wire::Failed { message, dictation: Some(dictation) },
+            Self::Failed(message) => Wire::Failed { message, dictation: None },
         }
         .serialize(serializer)
     }
@@ -194,6 +210,28 @@ mod tests {
         assert_eq!(json(&Status::Idle), r#"{"state":"idle"}"#);
         assert_eq!(json(&Status::Recording { level: 0.5 }), r#"{"state":"recording","level":0.5}"#);
         assert_eq!(json(&Status::Failed("x".into())), r#"{"state":"failed","message":"x"}"#);
+    }
+
+    #[test]
+    fn not_inserted_serializes_as_failed_with_dictation() {
+        let dictation = dint_core::Dictation {
+            id: dint_core::Id::new(),
+            created_at: dint_core::now(),
+            raw_text: "hallo".into(),
+            final_text: "Hallo.".into(),
+            language: None,
+            target_app: None,
+            insert_method: Some(dint_core::InsertMethod::None),
+            duration_ms: 0,
+            model: None,
+            audio: None,
+            voice_mode: None,
+            engine: None,
+        };
+        let v = serde_json::to_value(Status::NotInserted { dictation, message: "no field".into() }).unwrap();
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["message"], "no field");
+        assert_eq!(v["dictation"]["final_text"], "Hallo.");
     }
 
     #[test]

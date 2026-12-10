@@ -81,10 +81,8 @@ export function DictationsPage() {
     };
   }, [query]);
 
-  // New dictations show up without a manual refresh.
-  useTauriEvent("dictation-status", (s) => {
-    if (s.state === "inserted") load(0);
-  });
+  // New dictations (also ones that could not be inserted) show up without a manual refresh.
+  useTauriEvent("dictations-changed", () => load(0));
 
   const replace = (item: HistoryItem) => setItems((list) => list?.map((x) => (x.id === item.id ? item : x)) ?? null);
 

@@ -418,7 +418,7 @@ impl Shared {
             }
             Outcome::NotInserted(dictation, msg) => {
                 self.emit_finished(&dictation);
-                self.status(Status::Failed(msg));
+                self.status(Status::NotInserted { dictation, message: msg });
             }
             Outcome::Failed(msg) => self.status(Status::Failed(msg)),
         }
