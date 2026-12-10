@@ -1,14 +1,8 @@
 import { useEffect, useState } from "react";
-import { errorText } from "../api";
-import {
-  formatBytes,
-  opsApi,
-  type BundleFile,
-  type CliInfo,
-  type DiagnosticsSettings,
-  type SystemInfo,
-} from "../api/ops";
+import { opsApi, type BundleFile, type CliInfo, type DiagnosticsSettings, type SystemInfo } from "../api/ops";
+import { useAction } from "../hooks";
 import { Switch } from "../pages/Plugins";
+import { errorText, formatBytes } from "../utils";
 
 const LEVELS: DiagnosticsSettings["logLevel"][] = ["error", "warn", "info", "debug", "trace"];
 
@@ -24,8 +18,9 @@ export function DiagnosticsSection() {
   const [cli, setCli] = useState<CliInfo | null>(null);
   const [preview, setPreview] = useState<BundleFile[] | null>(null);
   const [pluginOutput, setPluginOutput] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const action = useAction({ onError: (e) => setMessage({ text: errorText(e), error: true }) });
+  const busy = action.busy;
 
   useEffect(() => {
     opsApi.getDiagnosticsSettings().then(setSettings).catch((e) => setMessage({ text: errorText(e), error: true }));
@@ -42,17 +37,12 @@ export function DiagnosticsSection() {
     }
   };
 
-  const act = async (f: () => Promise<string | null | void>) => {
-    setBusy(true);
+  const act = (f: () => Promise<string | null | void>) => {
     setMessage(null);
-    try {
+    return action.run(async () => {
       const r = await f();
       if (r) setMessage({ text: r, error: false });
-    } catch (e) {
-      setMessage({ text: errorText(e), error: true });
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const total = preview?.reduce((n, f) => n + f.bytes, 0) ?? 0;

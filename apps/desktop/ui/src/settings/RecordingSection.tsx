@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { api, errorText, type DownloadProgress, type Settings } from "../api";
+import { api, type Settings } from "../api";
+import { useModelDownload } from "../hooks";
 import {
   DIARIZE_KEY,
   LIVE_TRANSCRIPT_KEY,
@@ -10,9 +10,10 @@ import {
   type RecordingInfo,
   type SystemAudioStatus,
 } from "../api/meetings";
-import { formatBytes, mediaApi, type StorageInfo } from "../api/media";
+import { mediaApi, type StorageInfo } from "../api/media";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "../components/UpdateBanner";
+import { errorText, formatBytes } from "../utils";
 
 const KEYS = [
   MIC_DEVICE_KEY,
@@ -41,38 +42,20 @@ export function RecordingSection() {
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-
   // Progress of the speaker-detection model download (shared `model-download` event).
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<DownloadProgress>("model-download", (e) => {
-      if (e.payload.model !== info?.diarize.model) return;
-      if (e.payload.done) {
-        setProgress(null);
-        if (e.payload.error) setError(`Download failed: ${e.payload.error}`);
-        meetingsApi.info().then(setInfo).catch(() => {});
-      } else {
-        setProgress(e.payload);
-      }
-    }).then((u) => (disposed ? u() : (unlisten = u)));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [info?.diarize.model]);
+  const { progress, start } = useModelDownload({
+    accept: (model) => model === info?.diarize.model,
+    onDone: (p) => {
+      if (p.error) setError(`Download failed: ${p.error}`);
+      meetingsApi.info().then(setInfo).catch(() => {});
+    },
+  });
 
   const downloadDiarize = async () => {
     if (!info) return;
-    try {
-      setError(null);
-      setProgress({ model: info.diarize.model, downloaded: 0, total: null, done: false, error: null });
-      await api.downloadModel(info.diarize.model);
-    } catch (e) {
-      setProgress(null);
-      setError(errorText(e));
-    }
+    setError(null);
+    const failed = await start(info.diarize.model);
+    if (failed) setError(failed);
   };
 
   useEffect(() => {

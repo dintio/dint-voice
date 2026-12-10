@@ -20,6 +20,7 @@ pub const WINDOWS_GRAPHICS_CAPTURE_MIN_BUILD: u64 = 18362;
 /// How system audio (meetings) can be captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum SystemAudioMethod {
     /// macOS 14.2+ Core Audio process tap (per app).
     ProcessTap,
@@ -36,6 +37,7 @@ pub enum SystemAudioMethod {
 /// How live typing into the focused field works (best available method).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum LiveTypingMethod {
     /// macOS Accessibility API (`AXUIElement`).
     Accessibility,
@@ -56,6 +58,7 @@ pub enum LiveTypingMethod {
 /// Screenshot / screen capture API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum ScreenCaptureApi {
     ScreenCaptureKit,
     CgWindowList,
@@ -70,6 +73,7 @@ pub enum ScreenCaptureApi {
 /// How global shortcuts are registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum GlobalShortcutMethod {
     /// macOS event tap / Windows low-level hook (supports hold-to-talk).
     NativeHook,
@@ -84,6 +88,7 @@ pub enum GlobalShortcutMethod {
 
 /// Feature support derived from a profile. Features query this instead of OS versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct FeatureSupport {
     pub system_audio: SystemAudioMethod,
     /// Per-application system audio capture (process tap / process loopback).

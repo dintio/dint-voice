@@ -40,6 +40,7 @@ pub const SELF_HOSTED_KINDS: &[&str] = &["custom", "litellm"];
 /// Per-task override; empty provider = the global provider.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TaskOverride {
     pub provider: String,
     pub model: String,
@@ -48,12 +49,14 @@ pub struct TaskOverride {
 /// Everything in Settings → AI. Never contains secrets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AiSettings {
     pub provider: String,
     pub base_url: String,
     pub model: String,
     pub tasks: BTreeMap<String, TaskOverride>,
     /// `local` or `cloud`.
+    #[cfg_attr(feature = "ts", ts(type = "\"local\" | \"cloud\""))]
     pub stt_engine: String,
     pub stt_cloud: String,
     pub stt_cloud_model: String,

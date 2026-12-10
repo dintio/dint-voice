@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { OnboardingGate } from "./onboarding/Onboarding";
-import { listen } from "@tauri-apps/api/event";
 import { api, type AppInfo } from "./api";
 import { useUpdater } from "./updates";
 import { StatusPill } from "./components/StatusPill";
@@ -13,6 +12,7 @@ import { VocabularyPage } from "./pages/Vocabulary";
 import { ModesPage } from "./pages/Modes";
 import { SettingsPage } from "./pages/Settings";
 import { followTheme } from "./api/shell";
+import { useTauriEvent } from "./hooks";
 
 export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "plugins" | "settings";
 
@@ -41,21 +41,13 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
   useEffect(() => followTheme(), []);
 
   // The backend can ask the main window to show a page (tray, deep links).
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<string>("navigate", (e) => {
-      const [p, id] = e.payload.split("/") as [Page, string | undefined];
-      if (PAGES.some((x) => x.id === p)) {
-        setPage(p);
-        setDetail(id ?? null);
-      }
-    }).then((u) => (disposed ? u() : (unlisten = u)));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
+  useTauriEvent("navigate", (target) => {
+    const [p, id] = target.split("/") as [Page, string | undefined];
+    if (PAGES.some((x) => x.id === p)) {
+      setPage(p);
+      setDetail(id ?? null);
+    }
+  });
 
   useEffect(() => {
     api.appInfo().then(setInfo).catch((e) => console.error("app_info failed", e));

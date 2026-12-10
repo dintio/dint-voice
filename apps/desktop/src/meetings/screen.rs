@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 
-use super::{iso, lock, meter, relative_to, setting, video_dir, year_month};
+use super::{FinishedPayload, iso, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
 
@@ -31,7 +31,7 @@ pub mod camera;
 
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 pub const STATUS_EVENT: &str = "screen-status";
-/// Event after a screen recording was saved (`{ id }` or `{ id, error }`).
+/// Emitted with a [`FinishedPayload`] when a screen recording ends.
 pub const FINISHED_EVENT: &str = "screen-finished";
 pub const PERMISSION_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -101,8 +101,11 @@ pub fn output_size(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenTarget")]
 pub struct TargetDto {
     pub id: String,
+    #[ts(type = "\"display\" | \"window\" | \"webcam\"")]
     pub kind: &'static str,
     pub name: String,
     pub app: Option<String>,
@@ -136,6 +139,8 @@ pub async fn screen_targets() -> CmdResult<Vec<TargetDto>> {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Region")]
 pub struct RegionArg {
     pub x: f64,
     pub y: f64,
@@ -267,6 +272,8 @@ impl ActiveScreen {
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenStatus")]
 pub struct ScreenStatusDto {
     pub state: String,
     pub recording_id: Option<String>,
@@ -343,7 +350,7 @@ impl ActiveKind for ActiveScreen {
                 tracing::warn!("saving video file row: {e}");
             }
             let _ = app.emit(STATUS_EVENT, phase_dto("idle", None));
-            let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": rid.to_string() }));
+            let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(rid));
             None
         }))
     }
@@ -352,10 +359,7 @@ impl ActiveKind for ActiveScreen {
         // The session dropped (or drops) the encoder; stop the capture.
         self.stop_stream();
         if stage == FailStage::Arming {
-            let _ = self.app.emit(
-                FINISHED_EVENT,
-                serde_json::json!({ "id": self.recording.to_string(), "error": message }),
-            );
+            let _ = self.app.emit(FINISHED_EVENT, FinishedPayload::failed(self.recording, message));
         }
     }
 }
@@ -440,9 +444,12 @@ pub async fn screen_status(app: AppHandle) -> CmdResult<Value> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenRecording")]
 pub struct RecordingDto {
     pub id: String,
     /// `screen` or `camera`.
+    #[ts(type = "\"screen\" | \"camera\"")]
     pub kind: &'static str,
     pub started_at: String,
     pub duration_ms: u64,
@@ -572,6 +579,8 @@ static PICK_WINDOW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the matching pixels.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PickedRegion")]
 pub struct PickedRegionDto {
     pub x: f64,
     pub y: f64,

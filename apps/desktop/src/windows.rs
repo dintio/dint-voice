@@ -59,6 +59,10 @@ pub const OVERLAY_EVENT: &str = "overlay-view";
 pub const THEME_EVENT: &str = "theme-changed";
 /// Event with the progress of a dropped-file import (main window).
 pub const IMPORT_EVENT: &str = "import-status";
+/// Event asking the main window to show a page (payload: `"settings"`, `"meetings/<id>"`).
+pub const NAVIGATE_EVENT: &str = "navigate";
+/// Event (no payload) telling the quick-action popup it was shown.
+pub const QUICK_SHOWN_EVENT: &str = "quick-shown";
 
 /// Default of `shortcuts.quick` (single source: the settings registry).
 pub use dint_store::keys::QUICK_SHORTCUT_DEFAULT;
@@ -490,7 +494,7 @@ pub fn toggle_main(app: &AppHandle) {
 /// Open the main window on a page, e.g. `"settings"` or `"meetings/<id>"`.
 pub fn open_page(app: &AppHandle, page: &str) {
     show_main(app);
-    let _ = app.emit_to(MAIN, "navigate", page);
+    let _ = app.emit_to(MAIN, NAVIGATE_EVENT, page);
 }
 
 /// Open (or focus) the standalone settings window.
@@ -813,9 +817,12 @@ pub fn anchor_prefs(anchor: &str) -> PlacementPrefs {
 /// Shell preferences shown in Settings → General.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ShellSettings {
+    #[ts(type = "\"system\" | \"light\" | \"dark\"")]
     pub theme: String,
     pub overlay_enabled: bool,
+    #[ts(type = "\"caret\" | \"cursor\" | \"top_center\" | \"bottom_center\" | \"top_right\"")]
     pub overlay_anchor: String,
     pub keep_running_in_tray: bool,
     pub autostart: bool,
@@ -1162,7 +1169,7 @@ pub fn show_quick_at_cursor(app: &AppHandle) {
         let _ = w.set_size(PhysicalSize::new(p.width, p.height));
         let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
     }
-    let _ = w.emit_to(QUICK, "quick-shown", ());
+    let _ = w.emit_to(QUICK, QUICK_SHOWN_EVENT, ());
     #[cfg(target_os = "macos")]
     if panels::show_quick(app) {
         return;
@@ -1422,6 +1429,7 @@ async fn open_settings_window(app: AppHandle) -> CmdResult<()> {
 /// State shown in the quick popup.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct QuickState {
     pub dictating: bool,
     pub meeting: bool,
@@ -1543,8 +1551,10 @@ pub fn is_media_file(path: &std::path::Path) -> bool {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportStatus {
+#[derive(ts_rs::TS)]
+pub(crate) struct ImportStatus {
     file: String,
+    #[ts(type = "\"rejected\" | \"started\" | \"done\" | \"failed\"")]
     state: &'static str,
     meeting_id: Option<String>,
     error: Option<String>,

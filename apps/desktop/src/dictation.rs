@@ -32,6 +32,8 @@ module_commands!(
 pub const STATUS_EVENT: &str = "dictation-status";
 /// Event with model download progress.
 pub const DOWNLOAD_EVENT: &str = "model-download";
+/// Event (no payload) after a dictation was stored, edited or deleted.
+pub const DICTATIONS_CHANGED_EVENT: &str = "dictations-changed";
 
 /// Whether a change to `key` needs [`Runtime::apply`] (settings dispatcher).
 pub fn affects_runtime(key: &str) -> bool {
@@ -56,6 +58,7 @@ pub fn model_id(store: &dint_store::Store) -> String {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(ts_rs::TS)]
 pub enum DictationState {
     #[default]
     Idle,
@@ -68,15 +71,19 @@ pub enum DictationState {
 /// Payload of the `dictation-status` event.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct DictationStatus {
     pub state: DictationState,
     /// Input level 0.0..=1.0 while recording.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub level: Option<f32>,
     /// The stored dictation, once inserted.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub dictation: Option<DictationDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub message: Option<String>,
 }
 
@@ -233,7 +240,7 @@ fn on_status(app: &AppHandle, status: Status) {
                 tracing::error!(%e, "saving dictation failed");
             }
             crate::ai::on_dictation_saved(app, &dictation);
-            let _ = app.emit("dictations-changed", ());
+            let _ = app.emit(DICTATIONS_CHANGED_EVENT, ());
             DictationStatus {
                 state: DictationState::Inserted,
                 dictation: Some(dictation.into()),
@@ -357,6 +364,8 @@ pub async fn apply_dictation_settings(app: AppHandle) -> CmdResult<DictationSetu
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SpeechModel")]
 pub struct ModelDto {
     pub id: &'static str,
     pub name: &'static str,
@@ -369,12 +378,14 @@ pub struct ModelDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct DictationSetup {
     /// Accessibility (macOS): needed for the shortcut and for typing.
     pub accessibility: bool,
     pub model_installed: bool,
     pub model: String,
     pub shortcut: String,
+    #[ts(type = "\"hold\" | \"toggle\"")]
     pub shortcut_mode: &'static str,
     pub shortcut_error: Option<String>,
     pub live: bool,
@@ -436,7 +447,8 @@ pub async fn request_accessibility() -> CmdResult<bool> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DownloadProgress {
+#[derive(ts_rs::TS)]
+pub(crate) struct DownloadProgress {
     model: String,
     downloaded: u64,
     total: Option<u64>,

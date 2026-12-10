@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
-use super::super::{meter, relative_to, setting, video_dir, year_month};
+use super::super::{FinishedPayload, meter, relative_to, setting, video_dir, year_month};
 use crate::state::AppState;
 
 /// Event with a [`CameraStatusDto`] (about 5×/s while recording).
@@ -152,6 +152,8 @@ struct ActiveCamera {
 /// Live state for the UI.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "CameraStatus")]
 pub struct CameraStatusDto {
     /// `idle`, `arming`, `recording`, `finalizing`, `processing`, …
     pub state: String,
@@ -238,7 +240,7 @@ impl ActiveKind for ActiveCamera {
                 tracing::warn!("saving camera video row: {e}");
             }
             let _ = app.emit(STATUS_EVENT, phase_dto("idle", None));
-            let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": rid.to_string() }));
+            let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(rid));
             None
         }))
     }
@@ -250,10 +252,7 @@ impl ActiveKind for ActiveCamera {
             let _ = std::fs::remove_file(&self.capture.output);
         }
         if stage == FailStage::Arming {
-            let _ = self.app.emit(
-                FINISHED_EVENT,
-                serde_json::json!({ "id": self.recording.to_string(), "error": message }),
-            );
+            let _ = self.app.emit(FINISHED_EVENT, FinishedPayload::failed(self.recording, message));
         }
     }
 }

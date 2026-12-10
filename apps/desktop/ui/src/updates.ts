@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { api, AUTO_CHECK_KEY, errorText, type AppInfo } from "./api";
+import { api, AUTO_CHECK_KEY, type AppInfo } from "./api";
+import { errorText } from "./utils";
 
 export type UpdateState =
   | { phase: "idle" }

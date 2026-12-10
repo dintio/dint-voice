@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { errorText } from "../api";
+import { useAction } from "../hooks";
 import {
   LANGUAGE_NAMES,
   LANGUAGES,
   modeName,
   modesApi,
   ruleKind,
+  rulePattern,
   type AppMatchKind,
   type AppRule,
   type InsertMode,
@@ -14,6 +15,7 @@ import {
   type VoiceMode,
 } from "../api/ai";
 import { Switch } from "./Plugins";
+import { errorText } from "../utils";
 
 const INSERT_MODES: { value: InsertMode; label: string }[] = [
   { value: "live", label: "Live, while speaking" },
@@ -399,17 +401,9 @@ function ModeEditor(props: { mode: VoiceMode; isNew: boolean; onChange: (m: Voic
 function TestBox(props: { mode: VoiceMode }) {
   const [text, setText] = useState("");
   const [result, setResult] = useState<ModeTestResult | null>(null);
-  const [busy, setBusy] = useState(false);
-  const run = async (withAi: boolean) => {
-    setBusy(true);
-    try {
-      setResult(await modesApi.test(props.mode, text, withAi));
-    } catch (e) {
-      setResult({ prompt: null, output: null, error: errorText(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const action = useAction({ onError: (e) => setResult({ prompt: null, output: null, error: errorText(e) }) });
+  const busy = action.busy;
+  const run = (withAi: boolean) => action.run(async () => setResult(await modesApi.test(props.mode, text, withAi)));
   return (
     <div className="card ai-card">
       <div className="card-title">Try it</div>
@@ -455,7 +449,7 @@ function RulesEditor(props: { rules: AppRule[]; modes: VoiceMode[]; onSave: (r: 
   const add = () => {
     const p = pattern.trim();
     if (!p) return;
-    const rest = props.rules.filter((r) => !(ruleKind(r) === kind && r[kind] === p));
+    const rest = props.rules.filter((r) => !(ruleKind(r) === kind && rulePattern(r) === p));
     props.onSave([...rest, { [kind]: p, mode } as AppRule]);
     setPattern("");
   };
@@ -496,9 +490,9 @@ function RulesEditor(props: { rules: AppRule[]; modes: VoiceMode[]; onSave: (r: 
         {props.rules.map((r, i) => {
           const k = ruleKind(r);
           return (
-            <div className="row" key={`${k}-${r[k]}-${i}`}>
+            <div className="row" key={`${k}-${rulePattern(r)}-${i}`}>
               <div className="row-main">
-                <div className="row-text mono">{r[k]}</div>
+                <div className="row-text mono">{rulePattern(r)}</div>
                 <div className="row-meta">
                   {MATCH_KINDS.find((x) => x.value === k)?.label} →{" "}
                   {modeName(props.modes.find((m) => m.id === r.mode), r.mode)}

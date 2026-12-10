@@ -1,74 +1,15 @@
 // Typed wrappers for the shell commands (apps/desktop/src/{windows,lifecycle}.rs).
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import type { OverlayButton, OverlayView, QuickState, ShellSettings } from "../gen/types";
+import { invoke, subscribe } from "../ipc";
 
-export type Theme = "system" | "light" | "dark";
-export type OverlayAnchor = "caret" | "cursor" | "top_center" | "bottom_center" | "top_right";
-
-export interface ShellSettings {
-  theme: Theme;
-  overlayEnabled: boolean;
-  overlayAnchor: OverlayAnchor;
-  keepRunningInTray: boolean;
-  autostart: boolean;
-  autostartSupported: boolean;
-  /** Active quick-action shortcut; null = off. */
-  quickShortcut: string | null;
-  quickShortcutDefault: string;
-  /** Why the quick shortcut does not work (e.g. Accessibility permission). */
-  quickShortcutError: string | null;
-  /** Shortcut that starts or stops a meeting; null = off. */
-  meetingShortcut: string | null;
-  meetingShortcutDefault: string;
-  /** Why the meeting shortcut does not work. */
-  meetingShortcutError: string | null;
-}
-
-export type OverlayStateName =
-  | "idle"
-  | "listening"
-  | "processing"
-  | "ghost"
-  | "suggestion"
-  | "corrected"
-  | "meeting"
-  | "error"
-  | "blocked";
-
-export type OverlayButton =
-  | "stop"
-  | "lock"
-  | "apply"
-  | "ignore"
-  | "undo"
-  | "pause_meeting"
-  | "resume_meeting"
-  | "stop_meeting"
-  | "fix";
-
-export interface OverlayView {
-  state: OverlayStateName;
-  visible: boolean;
-  icon: "recording" | "spinner" | "check" | "suggestion" | "error" | "blocked" | "paused" | null;
-  text: string;
-  level: number | null;
-  timer: string | null;
-  target_app: string | null;
-  buttons: OverlayButton[];
-  balloon: { text: string; original: string | null; style: string; buttons: OverlayButton[] } | null;
-  clickable: boolean;
-  fix_tab: string | null;
-}
+export type { OverlayButton, OverlayView, QuickState, ShellSettings } from "../gen/types";
+export type Theme = ShellSettings["theme"];
+export type OverlayAnchor = ShellSettings["overlayAnchor"];
 
 export type OverlayAction = OverlayButton | "cancel" | "dismiss";
 
 export type QuickAction = "toggle_dictation" | "toggle_meeting" | "paste_last" | "history" | "settings" | "main";
 
-export interface QuickState {
-  dictating: boolean;
-  meeting: boolean;
-  hasLastDictation: boolean;
-}
 
 export const shellApi = {
   settings: () => invoke<ShellSettings>("shell_settings"),
@@ -106,26 +47,14 @@ export function applyTheme(theme: string) {
 /** Load the theme once and follow `theme-changed` events. Returns an unsubscribe function. */
 export function followTheme(): () => void {
   let disposed = false;
-  let unlisten: (() => void) | undefined;
   shellApi
     .settings()
     .then((s) => !disposed && applyTheme(s.theme))
     .catch(() => {});
-  listen<string>("theme-changed", (e) => applyTheme(e.payload)).then((u) => (disposed ? u() : (unlisten = u)));
+  const off = subscribe("theme-changed", applyTheme);
   return () => {
     disposed = true;
-    unlisten?.();
-  };
-}
-
-/** Subscribe to a Tauri event inside a React effect; returns the cleanup. */
-export function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
-  let disposed = false;
-  let unlisten: (() => void) | undefined;
-  listen<T>(event, (e) => handler(e.payload)).then((u) => (disposed ? u() : (unlisten = u)));
-  return () => {
-    disposed = true;
-    unlisten?.();
+    off();
   };
 }
 

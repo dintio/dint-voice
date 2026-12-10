@@ -46,6 +46,8 @@ const MIC_SOURCE_ID: &str = "io.dint.microphone/default";
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "MeetingStatus")]
 pub struct MeetingStatusDto {
     pub state: String,
     pub meeting_id: Option<String>,
@@ -60,13 +62,51 @@ pub struct MeetingStatusDto {
     pub mic_only: bool,
     /// Live draft transcript is running.
     pub live_transcript: bool,
+    /// `[done, total]` transcription chunks while processing (only then).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub progress: Option<(usize, usize)>,
+}
+
+/// Payload of the `*-finished` events ([`FINISHED_EVENT`],
+/// [`screen::FINISHED_EVENT`], [`screen::camera::FINISHED_EVENT`]): the meeting or
+/// recording id, plus why it failed or what it is doing now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+pub struct FinishedPayload {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    /// Set when the item is not done yet (e.g. `processing` after an import).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub state: Option<String>,
+}
+
+impl FinishedPayload {
+    pub fn done(id: impl ToString) -> Self {
+        Self { id: id.to_string(), ..Default::default() }
+    }
+
+    pub fn failed(id: impl ToString, error: impl ToString) -> Self {
+        Self { id: id.to_string(), error: Some(error.to_string()), state: None }
+    }
+
+    pub fn in_state(id: impl ToString, state: &str) -> Self {
+        Self { id: id.to_string(), error: None, state: Some(state.into()) }
+    }
 }
 
 /// Level of one track in [`MeetingStatusDto`].
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "TrackLevel")]
 pub struct TrackLevelDto {
     /// `microphone` | `system`.
+    #[ts(type = "\"microphone\" | \"system\"")]
     pub track: &'static str,
     pub level: f32,
 }
@@ -97,6 +137,7 @@ fn status_dto(
         paused: st == CoreState::Paused,
         warnings: warnings.values().cloned().collect(),
         live_transcript: live,
+        progress: None,
     }
 }
 
@@ -478,10 +519,7 @@ impl ActiveKind for ActiveMeeting {
         self.mark_failed();
         match stage {
             FailStage::Arming => {
-                let _ = self.app.emit(
-                    FINISHED_EVENT,
-                    serde_json::json!({ "id": self.meeting.id.to_string(), "error": message }),
-                );
+                let _ = self.app.emit(FINISHED_EVENT, FinishedPayload::failed(self.meeting.id, message));
                 crate::ops::notify(
                     &self.app,
                     Notification::new(
@@ -493,10 +531,7 @@ impl ActiveKind for ActiveMeeting {
             }
             FailStage::Stop => {
                 self.notify_stopped();
-                let _ = self.app.emit(
-                    FINISHED_EVENT,
-                    serde_json::json!({ "id": self.meeting.id.to_string(), "error": message }),
-                );
+                let _ = self.app.emit(FINISHED_EVENT, FinishedPayload::failed(self.meeting.id, message));
             }
             _ => {}
         }
@@ -551,7 +586,7 @@ fn create_import_meeting(app: &AppHandle, path: &Path) -> Result<Id<Meeting>, St
         updated_at: now,
     };
     app.state::<AppState>().store().insert_meeting(&m).map_err(|e| e.to_string())?;
-    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": m.id.to_string(), "state": "processing" }));
+    let _ = app.emit(FINISHED_EVENT, FinishedPayload::in_state(m.id, "processing"));
     Ok(m.id)
 }
 
@@ -698,7 +733,7 @@ fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, Strin
 fn fail_meeting(app: &AppHandle, id: Id<Meeting>, err: &str) {
     tracing::warn!(meeting = %id, "meeting processing failed: {err}");
     let _ = app.state::<AppState>().store().set_meeting_status(id, MeetingStatus::Failed, None);
-    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": id.to_string(), "error": err }));
+    let _ = app.emit(FINISHED_EVENT, FinishedPayload::failed(id, err));
 }
 
 /// Transcribe + summarise; meeting ends `ready` or `failed`.
@@ -749,11 +784,12 @@ fn process_inner(
                     // Overall progress across tracks.
                     let _ = app.emit(
                         STATUS_EVENT,
-                        serde_json::json!({
-                            "state": "processing",
-                            "meetingId": id.to_string(),
-                            "progress": [n * total + done, tracks_total * total.max(1)],
-                        }),
+                        MeetingStatusDto {
+                            state: "processing".into(),
+                            meeting_id: Some(id.to_string()),
+                            progress: Some((n * total + done, tracks_total * total.max(1))),
+                            ..Default::default()
+                        },
                     );
                 })?;
             clear_speakers(&mut segs);
@@ -809,7 +845,7 @@ fn process_inner(
     let _ = state.store().set_meeting_status(id, MeetingStatus::Ready, None);
     meeting.status = MeetingStatus::Ready;
     let minutes = segments.last().map_or(0, |s| s.end_ms / 60_000) as u32;
-    let _ = app.emit(FINISHED_EVENT, serde_json::json!({ "id": id.to_string() }));
+    let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(id));
     crate::ops::notify(
         app,
         Notification::localized(
@@ -1176,6 +1212,8 @@ fn recovered_track(path: &Path) -> Track {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Segment")]
 pub struct SegmentDto {
     pub id: String,
     pub start_ms: u64,
@@ -1189,6 +1227,8 @@ pub struct SegmentDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Speaker")]
 pub struct SpeakerDto {
     pub id: String,
     /// Diarization label ("S1").
@@ -1201,6 +1241,8 @@ pub struct SpeakerDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "MeetingAudio")]
 pub struct AudioDto {
     pub id: String,
     pub track: &'static str,
@@ -1212,12 +1254,16 @@ pub struct AudioDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "MeetingDetail")]
 pub struct MeetingDetailDto {
     pub id: String,
     pub title: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[ts(type = "\"recording\" | \"processing\" | \"ready\" | \"interrupted\" | \"failed\"")]
     pub status: &'static str,
+    #[ts(type = "\"desktop\" | \"phone\" | \"import\"")]
     pub source: &'static str,
     pub notes: String,
     pub segments: Vec<SegmentDto>,
@@ -1262,6 +1308,8 @@ async fn meeting_status(app: AppHandle) -> Value {
 /// System-audio availability plus whether recording it is enabled.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SystemAudioStatus")]
 pub struct SystemAudioStatusDto {
     #[serde(flatten)]
     pub status: SystemAudioStatus,
@@ -1279,6 +1327,8 @@ async fn system_audio_status(state: State<'_, AppState>) -> CmdResult<SystemAudi
 /// Result of [`request_system_audio_permission`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SystemAudioPermission")]
 pub struct SystemAudioPermissionDto {
     /// The OS reports the permission as granted (to this process).
     pub granted: bool,
@@ -1523,6 +1573,8 @@ async fn export_meeting(app: AppHandle, id: String, format: String) -> CmdResult
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Device")]
 pub struct DeviceDto {
     pub id: String,
     pub name: String,
@@ -1531,6 +1583,8 @@ pub struct DeviceDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "RecordingInfo")]
 pub struct RecordingInfoDto {
     pub mic_devices: Vec<DeviceDto>,
     pub system_audio: bool,
@@ -1543,6 +1597,8 @@ pub struct RecordingInfoDto {
 /// Speaker detection model state for Settings → Recording.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "DiarizeInfo")]
 pub struct DiarizeInfoDto {
     pub model: &'static str,
     pub name: &'static str,
@@ -1790,18 +1846,39 @@ mod tests {
             warnings: vec![],
             mic_only: false,
             live_transcript: true,
+            progress: None,
         };
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["levels"][1]["track"], "system");
         assert_eq!(v["levels"][1]["level"], 0.25);
         assert_eq!(v["micOnly"], false);
         assert_eq!(v["liveTranscript"], true);
+        assert!(v.get("progress").is_none(), "progress only while transcribing");
+        let p =
+            MeetingStatusDto { state: "processing".into(), progress: Some((3, 10)), ..Default::default() };
+        assert_eq!(serde_json::to_value(&p).unwrap()["progress"], serde_json::json!([3, 10]));
         let s = serde_json::to_value(SystemAudioStatusDto {
             status: SystemAudioStatus::Unsupported { message: "no".into() },
             enabled: true,
         })
         .unwrap();
         assert_eq!(s, serde_json::json!({ "state": "unsupported", "message": "no", "enabled": true }));
+    }
+
+    #[test]
+    fn finished_payload_serialization() {
+        assert_eq!(
+            serde_json::to_value(FinishedPayload::done("m")).unwrap(),
+            serde_json::json!({ "id": "m" })
+        );
+        assert_eq!(
+            serde_json::to_value(FinishedPayload::failed("m", "boom")).unwrap(),
+            serde_json::json!({ "id": "m", "error": "boom" })
+        );
+        assert_eq!(
+            serde_json::to_value(FinishedPayload::in_state("m", "processing")).unwrap(),
+            serde_json::json!({ "id": "m", "state": "processing" })
+        );
     }
 
     #[test]

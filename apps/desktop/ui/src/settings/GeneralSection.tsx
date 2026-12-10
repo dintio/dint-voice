@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { errorText } from "../api";
+import { useAction } from "../hooks";
 import {
   applyTheme,
   bindingFromKeyEvent,
@@ -10,6 +10,7 @@ import {
 } from "../api/shell";
 import { Switch } from "../pages/Plugins";
 import { onboardingApi } from "../onboarding/api";
+import { errorText } from "../utils";
 
 const ANCHORS: { value: OverlayAnchor; label: string }[] = [
   { value: "caret", label: "Next to the text cursor" },
@@ -246,25 +247,19 @@ function ShortcutRow({
   const current = value ?? "";
   const [draft, setDraft] = useState(current);
   const [recording, setRecording] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, run } = useAction({ onSuccess: () => {}, after: onSaved });
 
   useEffect(() => setDraft(current), [current]);
 
   const save = async (value: string) => {
-    setBusy(true);
     setError(null);
-    try {
+    const saved = await run(async () => {
       const normalized = await shellApi.validateShortcut(value);
       await shellApi.setSetting(settingKey, normalized);
       setDraft(normalized);
-    } catch (e) {
-      setDraft(current);
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-      onSaved();
-    }
+      return true;
+    });
+    if (!saved) setDraft(current);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {

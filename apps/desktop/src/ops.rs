@@ -189,6 +189,8 @@ pub use dint_store::keys::QuietHours as QuietHoursDto;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "NotificationSettings")]
 pub struct NotificationSettingsDto {
     /// Per kind key (`recording_started`, `error`, …).
     pub enabled: BTreeMap<String, bool>,
@@ -251,6 +253,8 @@ pub async fn set_notification_settings(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "NotificationEntry")]
 pub struct HistoryDto {
     pub id: u64,
     pub at: String,
@@ -342,6 +346,7 @@ fn bundle(state: &AppState, include_plugin_output: bool) -> CmdResult<dint_diag:
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct BundleFile {
     pub name: String,
     pub bytes: usize,
@@ -414,6 +419,7 @@ pub async fn open_logs_folder(app: AppHandle, state: State<'_, AppState>) -> Cmd
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct SystemInfo {
     pub profile: dint_probe::SystemProfile,
     pub features: dint_probe::FeatureSupport,
@@ -434,8 +440,10 @@ pub async fn system_info(state: State<'_, AppState>) -> CmdResult<SystemInfo> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct DiagnosticsSettings {
     /// `diagnostics.log_level` (applies after restart).
+    #[ts(type = "\"error\" | \"warn\" | \"info\" | \"debug\" | \"trace\"")]
     pub log_level: String,
     /// `ipc.control.enabled`: toggle/start/stop/status from the `dint` CLI.
     pub ipc_control: bool,

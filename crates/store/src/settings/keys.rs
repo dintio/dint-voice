@@ -103,6 +103,7 @@ pub struct LlmTaskConfig {
 /// Start after end means the window spans midnight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct QuietHours {
     pub start_minute: u16,
     pub end_minute: u16,

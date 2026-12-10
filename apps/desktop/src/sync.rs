@@ -145,6 +145,8 @@ enum Msg {
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncReport")]
 pub struct ReportDto {
     pub uploaded: usize,
     pub deduplicated: usize,
@@ -436,12 +438,15 @@ fn run(app: &AppHandle, st: &SyncState, queue: &UploadQueue<'_>, target: &dyn Sy
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncEntry")]
 pub struct EntryDto {
     pub id: String,
     /// File name only (no full paths in the UI list).
     pub name: String,
     pub size: u64,
     pub offset: u64,
+    #[ts(type = "\"pending\" | \"uploading\" | \"done\" | \"failed\" | \"cancelled\"")]
     pub status: &'static str,
     pub attempts: u32,
     pub last_error: Option<String>,
@@ -466,6 +471,8 @@ impl From<UploadEntry> for EntryDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncStatus")]
 pub struct SyncStatusDto {
     pub enabled: bool,
     pub configured: bool,
@@ -528,9 +535,12 @@ pub async fn sync_now(app: AppHandle) -> CmdResult<SyncStatusDto> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncSettings")]
 pub struct SyncSettingsDto {
     pub enabled: bool,
     /// `"folder"`, `"http"` or `null`.
+    #[ts(type = "\"folder\" | \"http\" | null")]
     pub target: Option<String>,
     pub folder: Option<String>,
     pub url: Option<String>,

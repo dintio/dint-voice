@@ -70,6 +70,7 @@ pub struct AuthStart {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum AuthStatus {
     Pending,
     Ok,
@@ -77,6 +78,7 @@ pub enum AuthStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AuthFile {
     pub name: String,
     pub provider: Option<String>,

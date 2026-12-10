@@ -23,6 +23,7 @@ pub use models::{ModelRecommendation, ModelTier, recommend_models};
 /// Operating system family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OsFamily {
     Macos,
     Windows,
@@ -48,6 +49,7 @@ impl OsFamily {
 /// Parsed OS version. `build` is the Windows build number (e.g. 22631) or the
 /// third component elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct OsVersion {
     pub major: u64,
     pub minor: u64,
@@ -86,6 +88,7 @@ impl std::fmt::Display for OsVersion {
 /// CPU architecture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Arch {
     X86_64,
     Aarch64,
@@ -105,6 +108,7 @@ impl Arch {
 /// Display server / windowing system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum DisplayServer {
     /// Native Wayland session.
     Wayland,
@@ -122,6 +126,7 @@ pub enum DisplayServer {
 /// Desktop environment / compositor (Linux); `NotApplicable` elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", tag = "kind", content = "name")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Desktop {
     Gnome,
     Kde,
@@ -137,6 +142,7 @@ pub enum Desktop {
 
 /// CPU summary (no serial or model id beyond the marketing brand).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CpuInfo {
     pub brand: String,
     pub physical_cores: Option<u32>,
@@ -145,6 +151,7 @@ pub struct CpuInfo {
 
 /// Raw system facts. Fast to gather (< 200 ms, no GPU, no permission prompts).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SystemProfile {
     pub os: OsFamily,
     /// Human-readable OS name from `os_info` ("Mac OS", "Ubuntu", "Windows").

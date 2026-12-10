@@ -58,6 +58,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct OnboardingState {
     /// Number of finished steps; the wizard resumes at this index.
     pub completed_step: u32,
@@ -150,6 +151,8 @@ async fn device_languages() -> CmdResult<Vec<String>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PermissionState")]
 pub enum PermState {
     Granted,
     Denied,
@@ -159,6 +162,8 @@ pub enum PermState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PermissionId")]
 pub enum PermId {
     Microphone,
     Accessibility,
@@ -221,6 +226,7 @@ impl PermId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct PermissionStatus {
     pub id: PermId,
     pub required: bool,
@@ -419,6 +425,7 @@ mod av {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct RecommendedSetup {
     /// Hardware tier (`low`/`medium`/`high`).
     pub tier: dint_probe::ModelTier,

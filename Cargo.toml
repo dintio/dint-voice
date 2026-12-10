@@ -50,6 +50,8 @@ rusqlite_migration = "2.9"
 tempfile = "3"
 toml = "1"
 semver = { version = "1", features = ["serde"] }
+# Rust -> TypeScript IPC types (derive only; see apps/desktop/src/contract.rs).
+ts-rs = "12.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

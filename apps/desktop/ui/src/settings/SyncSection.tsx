@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { errorText, shortTime } from "../api";
-import { formatBytes } from "../api/ops";
-import { SYNC_ITEMS, SYNC_STATUS_EVENT, syncApi, type SyncSettings, type SyncStatus } from "../api/sync";
+import { useAction, useTauriEvent } from "../hooks";
+import { SYNC_ITEMS, syncApi, type SyncSettings, type SyncStatus } from "../api/sync";
 import { Switch } from "../pages/Plugins";
+import { errorText, formatBytes, shortTime } from "../utils";
 
 export function SyncSection() {
   const [settings, setSettings] = useState<SyncSettings | null>(null);
@@ -11,9 +10,10 @@ export function SyncSection() {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
-  const [busy, setBusy] = useState(false);
 
   const fail = (e: unknown) => setMessage({ text: errorText(e), error: true });
+  const action = useAction({ onError: fail, onSuccess: () => {} });
+  const busy = action.busy;
 
   useEffect(() => {
     syncApi
@@ -24,11 +24,8 @@ export function SyncSection() {
       })
       .catch(fail);
     syncApi.status().then(setStatus).catch(fail);
-    const un = listen<SyncStatus>(SYNC_STATUS_EVENT, (e) => setStatus(e.payload));
-    return () => {
-      un.then((f) => f());
-    };
   }, []);
+  useTauriEvent("sync-status", setStatus);
 
   const save = useCallback(async (next: SyncSettings) => {
     setSettings(next);
@@ -52,17 +49,11 @@ export function SyncSection() {
     );
   }
 
-  const run = async (what: () => Promise<unknown>, ok?: (r: unknown) => string) => {
-    setBusy(true);
-    try {
+  const run = (what: () => Promise<unknown>, ok?: (r: unknown) => string) =>
+    action.run(async () => {
       const r = await what();
       setMessage(ok ? { text: ok(r), error: false } : null);
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const pickFolder = () =>
     run(async () => {

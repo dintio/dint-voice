@@ -1,16 +1,7 @@
 // First-run setup wizard (PLAN §9). Replaces the main window's content until
 // finished; resumes at the stored step after a restart.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { errorText } from "../api";
-import { subscribe } from "../api/shell";
-import {
-  baseLanguages,
-  defaultUiLanguage,
-  ONBOARDING_RESET_EVENT,
-  onboardingApi,
-  type OnboardingState,
-  type UiLanguage,
-} from "./api";
+import { baseLanguages, defaultUiLanguage, onboardingApi, type OnboardingState, type UiLanguage } from "./api";
 import { I18n, TRANSLATED_LANGUAGES, translator, type StringKey } from "./i18n";
 import {
   AiStep,
@@ -23,8 +14,10 @@ import {
   PermissionsStep,
   WelcomeStep,
   type StepProps,
-} from "./Steps";
+} from "./steps";
 import "../styles/onboarding.css";
+import { errorText } from "../utils";
+import { useTauriEvent } from "../hooks";
 
 interface StepDef {
   key: StringKey;
@@ -60,7 +53,7 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
   }, []);
 
   // Settings → "Run setup again".
-  useEffect(() => subscribe<OnboardingState>(ONBOARDING_RESET_EVENT, setState), []);
+  useTauriEvent("onboarding-reset", setState);
 
   if (failed || state?.completed) return <>{children}</>;
   if (!state) return <div className="onb-loading" />;
