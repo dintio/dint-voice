@@ -490,7 +490,7 @@ async fn camera_stop(app: AppHandle) -> CmdResult<()> {
 
 /// Async (never on the main thread); `camera::status` does not wait on a start.
 #[tauri::command]
-async fn camera_status(app: AppHandle) -> serde_json::Value {
+async fn camera_status(app: AppHandle) -> camera::CameraStatusDto {
     camera::status(&app)
 }
 

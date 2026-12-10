@@ -10,6 +10,7 @@ Domain terms used in the code and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 | Session controller | `dint_recording::RecordingController`: the single active recording slot and its lifecycle (start, pause, stop, abort, shutdown). |
 | Starting reservation | The slot is taken (`Phase::Starting`) before devices open, so concurrent starts fail fast without holding a lock across slow work. |
 | Kind adapter | `KindAdapter` / `ActiveKind`: per-kind code plugged into the controller (tracks, rows, status payload, post-processing). |
+| Status payload | `recording::StatusPayload`: the typed status DTO a kind emits on `meeting-status` / `screen-status` / `camera-status` (the controller's payload type parameter). |
 | Post work | The kind's work after the recording stopped (mux, `video_files` row, meeting transcription), run on a background thread. |
 | Recording control | `dint_recording::RecordingControl`: one decision point for dictation + recordings behind every entry point (UI, tray, overlay, shortcuts, control socket, deep links). |
 | Control snapshot | `ControlSnapshot`: dictation phase plus the active recording kind/phase; subscribers (tray, overlay, keep-awake) get it on change. |

@@ -19,11 +19,11 @@ use dint_video::{
     VideoTarget, VideoTrackWriter,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 
 use super::{FinishedPayload, iso, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::commands::{CmdError, CmdResult};
+use crate::recording::StatusPayload;
 use crate::state::AppState;
 
 #[path = "camera.rs"]
@@ -173,12 +173,12 @@ struct ScreenAdapter {
     region: Option<Region>,
 }
 
-impl KindAdapter for ScreenAdapter {
+impl KindAdapter<StatusPayload> for ScreenAdapter {
     fn kind(&self) -> Kind {
         Kind::Screen
     }
 
-    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared, RecordingError> {
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<StatusPayload>, RecordingError> {
         let state = self.app.state::<AppState>();
         let src = source(ctx.clock.clone())?;
         let target = src
@@ -284,16 +284,16 @@ pub struct ScreenStatusDto {
     pub error: Option<String>,
 }
 
-fn phase_dto(state: &str, error: Option<&str>) -> Value {
-    json(ScreenStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() })
+fn phase_dto(state: &str, error: Option<&str>) -> ScreenStatusDto {
+    ScreenStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() }
 }
 
-fn json(dto: ScreenStatusDto) -> Value {
-    serde_json::to_value(dto).unwrap_or_default()
+fn json(dto: ScreenStatusDto) -> StatusPayload {
+    StatusPayload::Screen(dto)
 }
 
-impl ActiveKind for ActiveScreen {
-    fn status(&self, s: &RecordingSession) -> Value {
+impl ActiveKind<StatusPayload> for ActiveScreen {
+    fn status(&self, s: &RecordingSession) -> StatusPayload {
         let stats = self.stats.stats();
         json(ScreenStatusDto {
             state: s.state().as_str().into(),
@@ -306,15 +306,19 @@ impl ActiveKind for ActiveScreen {
         })
     }
 
-    fn phase_status(&self, phase: Phase, error: Option<&str>) -> Value {
-        phase_dto(phase.as_str(), error)
+    fn phase_status(&self, phase: Phase, error: Option<&str>) -> StatusPayload {
+        json(phase_dto(phase.as_str(), error))
     }
 
     fn before_stop(&mut self) {
         self.stop_stream();
     }
 
-    fn finish(mut self: Box<Self>, f: &FinishedRecording, _t0_ns: Option<u64>) -> Result<PostWork, String> {
+    fn finish(
+        mut self: Box<Self>,
+        f: &FinishedRecording,
+        _t0_ns: Option<u64>,
+    ) -> Result<PostWork<StatusPayload>, String> {
         self.stop_stream();
         let screen = f.tracks.iter().find(|t| t.kind == CoreTrack::Screen).cloned();
         let mic = f.tracks.iter().find(|t| t.kind == CoreTrack::Microphone).map(|t| t.path.clone());
@@ -493,9 +497,9 @@ pub async fn screen_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
 
 /// Async so it never runs on the main thread; never waits on a start.
 #[tauri::command]
-pub async fn screen_status(app: AppHandle) -> CmdResult<Value> {
+pub async fn screen_status(app: AppHandle) -> CmdResult<ScreenStatusDto> {
     Ok(match crate::recording::controller(&app).status(Kind::Screen) {
-        Ok(Some(v)) => v,
+        Ok(Some(v)) => v.screen().unwrap_or_else(|| phase_dto("idle", None)),
         Ok(None) => phase_dto("idle", None),
         Err(phase) => phase_dto(phase.as_str(), None),
     })

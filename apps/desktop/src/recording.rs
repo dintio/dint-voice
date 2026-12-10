@@ -19,10 +19,39 @@ use dint_recording::{
 use dint_store::Store;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
+use crate::meetings::MeetingStatusDto;
+use crate::meetings::screen::ScreenStatusDto;
+use crate::meetings::screen::camera::CameraStatusDto;
 use crate::state::AppState;
 
+/// Status payload of a recording kind: the typed DTO of its status event
+/// (`meeting-status` → [`MeetingStatusDto`], …), as declared in the IPC
+/// contract. Serializes exactly like the inner DTO.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
+pub enum StatusPayload {
+    Meeting(MeetingStatusDto),
+    Screen(ScreenStatusDto),
+    Camera(CameraStatusDto),
+}
+
+impl StatusPayload {
+    pub fn meeting(self) -> Option<MeetingStatusDto> {
+        if let Self::Meeting(d) = self { Some(d) } else { None }
+    }
+    pub fn screen(self) -> Option<ScreenStatusDto> {
+        if let Self::Screen(d) = self { Some(d) } else { None }
+    }
+    pub fn camera(self) -> Option<CameraStatusDto> {
+        if let Self::Camera(d) = self { Some(d) } else { None }
+    }
+}
+
+/// The controller with the app's typed status payloads.
+pub type Controller = RecordingController<StatusPayload>;
+
 /// Managed state: the one controller.
-pub struct Recordings(pub RecordingController);
+pub struct Recordings(pub Controller);
 
 /// Managed state: the one control over dictation and recordings.
 pub struct Control(pub RecordingControl);
@@ -127,7 +156,7 @@ pub fn status_event(kind: Kind) -> &'static str {
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let lock_path = crate::meetings::lock_path(&app.state::<AppState>());
     let cfg = ControllerConfig::new(crate::meetings::DEVICE_ID, lock_path, Arc::new(MonotonicClock::new()));
-    let controller = RecordingController::new(cfg, Arc::new(AppStore(app.clone())));
+    let controller = Controller::new(cfg, Arc::new(AppStore(app.clone())));
     let handle = app.clone();
     controller.set_sink(Arc::new(move |event| on_event(&handle, event)));
     app.manage(Recordings(controller));
@@ -158,10 +187,16 @@ pub fn notify(app: &AppHandle) {
     }
 }
 
-fn on_event(app: &AppHandle, event: SessionEvent) {
+fn on_event(app: &AppHandle, event: SessionEvent<StatusPayload>) {
     match event {
         SessionEvent::Status { kind, payload } => {
-            if let Err(e) = app.emit(status_event(kind), payload) {
+            let event = status_event(kind);
+            let sent = match payload {
+                StatusPayload::Meeting(d) => app.emit(event, d),
+                StatusPayload::Screen(d) => app.emit(event, d),
+                StatusPayload::Camera(d) => app.emit(event, d),
+            };
+            if let Err(e) = sent {
                 tracing::warn!(%e, "emitting recording status failed");
             }
         }
@@ -174,7 +209,7 @@ fn on_event(app: &AppHandle, event: SessionEvent) {
 }
 
 /// The controller (cheap clone). Panics before `setup`, like `app.state`.
-pub fn controller(app: &AppHandle) -> RecordingController {
+pub fn controller(app: &AppHandle) -> Controller {
     app.state::<Recordings>().0.clone()
 }
 
@@ -240,4 +275,34 @@ pub fn control_error(e: RecordingError) -> dint_ipc::ControlError {
         ErrorKind::Unavailable | ErrorKind::Failed => Ipc::Internal,
     };
     ControlError::new(kind, e.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The emitted payload is the contract's DTO, field for field.
+    #[test]
+    fn status_payload_serializes_as_its_dto() {
+        let m = MeetingStatusDto { state: "recording".into(), mic_only: true, ..Default::default() };
+        let s = ScreenStatusDto { state: "idle".into(), error: Some("x".into()), ..Default::default() };
+        let c = CameraStatusDto { state: "arming".into(), bytes: 7, ..Default::default() };
+        for (payload, dto) in [
+            (StatusPayload::Meeting(m.clone()), serde_json::to_value(&m).unwrap()),
+            (StatusPayload::Screen(s.clone()), serde_json::to_value(&s).unwrap()),
+            (StatusPayload::Camera(c.clone()), serde_json::to_value(&c).unwrap()),
+        ] {
+            assert_eq!(serde_json::to_value(&payload).unwrap(), dto);
+        }
+        assert_eq!(serde_json::to_value(&s).unwrap()["recordingId"], serde_json::Value::Null);
+        assert!(StatusPayload::Meeting(m).screen().is_none());
+        assert_eq!(StatusPayload::Camera(c).camera().map(|d| d.bytes), Some(7));
+    }
+
+    #[test]
+    fn status_events_match_the_contract() {
+        assert_eq!(status_event(Kind::Meeting), "meeting-status");
+        assert_eq!(status_event(Kind::Screen), "screen-status");
+        assert_eq!(status_event(Kind::Camera), "camera-status");
+    }
 }

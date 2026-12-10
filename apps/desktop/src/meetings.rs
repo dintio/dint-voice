@@ -33,6 +33,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::commands::{CmdError, CmdResult};
+use crate::recording::StatusPayload;
 use crate::state::AppState;
 use export::{ExportDoc, ExportSegment, Format};
 #[allow(clippy::wildcard_imports)]
@@ -261,7 +262,7 @@ struct MeetingAdapter {
     meeting: Meeting,
 }
 
-impl KindAdapter for MeetingAdapter {
+impl KindAdapter<StatusPayload> for MeetingAdapter {
     fn kind(&self) -> Kind {
         Kind::Meeting
     }
@@ -270,7 +271,7 @@ impl KindAdapter for MeetingAdapter {
         rec.meeting = Some(self.meeting.id);
     }
 
-    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared, RecordingError> {
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<StatusPayload>, RecordingError> {
         let state = self.app.state::<AppState>();
         let media_dir = state.dirs.audio().join(year_month(self.meeting.started_at));
         std::fs::create_dir_all(&media_dir).map_err(|e| format!("creating audio folder: {e}"))?;
@@ -324,9 +325,8 @@ struct ActiveMeeting {
     disk_notified: bool,
 }
 
-fn idle_dto() -> Value {
-    serde_json::to_value(MeetingStatusDto { state: "idle".into(), mic_only: true, ..Default::default() })
-        .unwrap_or_default()
+fn idle_dto() -> MeetingStatusDto {
+    MeetingStatusDto { state: "idle".into(), mic_only: true, ..Default::default() }
 }
 
 impl ActiveMeeting {
@@ -348,7 +348,7 @@ impl ActiveMeeting {
     }
 }
 
-impl ActiveKind for ActiveMeeting {
+impl ActiveKind<StatusPayload> for ActiveMeeting {
     fn persist_before(&mut self, _rec: &Recording, _s: &RecordingSession) -> Result<(), String> {
         let state = self.app.state::<AppState>();
         state.store().insert_meeting(&self.meeting).map_err(|e| format!("saving meeting: {e}"))
@@ -432,21 +432,19 @@ impl ActiveKind for ActiveMeeting {
         }
     }
 
-    fn status(&self, s: &RecordingSession) -> Value {
-        serde_json::to_value(status_dto(s, self.meeting.id, &self.warnings, self.live.is_some()))
-            .unwrap_or_default()
+    fn status(&self, s: &RecordingSession) -> StatusPayload {
+        StatusPayload::Meeting(status_dto(s, self.meeting.id, &self.warnings, self.live.is_some()))
     }
 
-    fn phase_status(&self, phase: Phase, _error: Option<&str>) -> Value {
-        match phase {
+    fn phase_status(&self, phase: Phase, _error: Option<&str>) -> StatusPayload {
+        StatusPayload::Meeting(match phase {
             Phase::Idle => idle_dto(),
-            _ => serde_json::to_value(MeetingStatusDto {
+            _ => MeetingStatusDto {
                 state: phase.as_str().into(),
                 mic_only: self.tracks.len() < 2,
                 ..Default::default()
-            })
-            .unwrap_or_default(),
-        }
+            },
+        })
     }
 
     fn before_stop(&mut self) {
@@ -455,7 +453,11 @@ impl ActiveKind for ActiveMeeting {
         }
     }
 
-    fn finish(mut self: Box<Self>, f: &FinishedRecording, _t0_ns: Option<u64>) -> Result<PostWork, String> {
+    fn finish(
+        mut self: Box<Self>,
+        f: &FinishedRecording,
+        _t0_ns: Option<u64>,
+    ) -> Result<PostWork<StatusPayload>, String> {
         self.notify_stopped();
         let state = self.app.state::<AppState>();
         let id = self.meeting.id;
@@ -1293,16 +1295,11 @@ async fn meeting_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
 }
 
 #[tauri::command]
-async fn meeting_status(app: AppHandle) -> Value {
+async fn meeting_status(app: AppHandle) -> MeetingStatusDto {
     match crate::recording::controller(&app).status(Kind::Meeting) {
-        Ok(Some(v)) => v,
+        Ok(Some(v)) => v.meeting().unwrap_or_else(idle_dto),
         Ok(None) => idle_dto(),
-        Err(_) => serde_json::to_value(MeetingStatusDto {
-            state: "arming".into(),
-            mic_only: true,
-            ..Default::default()
-        })
-        .unwrap_or_default(),
+        Err(_) => MeetingStatusDto { state: "arming".into(), mic_only: true, ..Default::default() },
     }
 }
 

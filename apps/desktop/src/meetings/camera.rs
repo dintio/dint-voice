@@ -15,10 +15,10 @@ use dint_store::{Recording, VideoContainer, VideoFile, keys};
 use dint_video::camera::{self, CameraBackend, CameraCapture, CameraDevice, CameraMonitor};
 use dint_video::{CameraRecorder, CameraTrackWriter, Codec, Encoder as _, FfmpegEncoder};
 use serde::Serialize;
-use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
 use super::super::{FinishedPayload, meter, relative_to, setting, video_dir, year_month};
+use crate::recording::StatusPayload;
 use crate::state::AppState;
 
 /// Event with a [`CameraStatusDto`] (about 5×/s while recording).
@@ -88,12 +88,12 @@ struct CameraAdapter {
     size: (u32, u32),
 }
 
-impl KindAdapter for CameraAdapter {
+impl KindAdapter<StatusPayload> for CameraAdapter {
     fn kind(&self) -> Kind {
         Kind::Camera
     }
 
-    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared, RecordingError> {
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<StatusPayload>, RecordingError> {
         let state = self.app.state::<AppState>();
         let program = ffmpeg()?;
         let (w, h) = self.size;
@@ -165,15 +165,15 @@ pub struct CameraStatusDto {
     pub error: Option<String>,
 }
 
-fn phase_dto(state: &str, error: Option<&str>) -> Value {
-    json(CameraStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() })
+fn phase_dto(state: &str, error: Option<&str>) -> CameraStatusDto {
+    CameraStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() }
 }
 
-fn json(dto: CameraStatusDto) -> Value {
-    serde_json::to_value(dto).unwrap_or_default()
+fn json(dto: CameraStatusDto) -> StatusPayload {
+    StatusPayload::Camera(dto)
 }
 
-impl ActiveKind for ActiveCamera {
+impl ActiveKind<StatusPayload> for ActiveCamera {
     fn poll(&mut self, _s: &RecordingSession) -> Option<StopReason> {
         // ffmpeg died (camera unplugged, crash): save what was recorded.
         let e = self.monitor.exited()?;
@@ -181,7 +181,7 @@ impl ActiveKind for ActiveCamera {
         Some(StopReason::Error)
     }
 
-    fn status(&self, s: &RecordingSession) -> Value {
+    fn status(&self, s: &RecordingSession) -> StatusPayload {
         json(CameraStatusDto {
             state: s.state().as_str().into(),
             recording_id: Some(self.recording.to_string()),
@@ -192,8 +192,8 @@ impl ActiveKind for ActiveCamera {
         })
     }
 
-    fn phase_status(&self, phase: Phase, error: Option<&str>) -> Value {
-        phase_dto(phase.as_str(), error)
+    fn phase_status(&self, phase: Phase, error: Option<&str>) -> StatusPayload {
+        json(phase_dto(phase.as_str(), error))
     }
 
     fn check_pause(&self) -> Result<(), String> {
@@ -202,7 +202,11 @@ impl ActiveKind for ActiveCamera {
         Err("Pausing a camera recording is not supported yet".into())
     }
 
-    fn finish(self: Box<Self>, f: &FinishedRecording, t0_ns: Option<u64>) -> Result<PostWork, String> {
+    fn finish(
+        self: Box<Self>,
+        f: &FinishedRecording,
+        t0_ns: Option<u64>,
+    ) -> Result<PostWork<StatusPayload>, String> {
         let audio_offset_s = t0_ns.map_or(0.0, |t0| super::av_offset_s(self.video_t0_ns, t0));
         let video = f.tracks.iter().find(|t| t.kind == CoreTrack::Camera).cloned();
         let mic = f.tracks.iter().find(|t| t.kind == CoreTrack::Microphone).map(|t| t.path.clone());
@@ -262,9 +266,9 @@ impl ActiveKind for ActiveCamera {
 }
 
 /// Current status (`idle` when nothing runs; never waits on a start).
-pub fn status(app: &AppHandle) -> Value {
+pub fn status(app: &AppHandle) -> CameraStatusDto {
     match crate::recording::controller(app).status(Kind::Camera) {
-        Ok(Some(v)) => v,
+        Ok(Some(v)) => v.camera().unwrap_or_else(|| phase_dto("idle", None)),
         Ok(None) => phase_dto("idle", None),
         Err(phase) => phase_dto(phase.as_str(), None),
     }
