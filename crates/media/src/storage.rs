@@ -571,7 +571,8 @@ impl MediaWriter {
     pub fn finalize(mut self) -> Result<MediaFile> {
         let w = self.writer.take().ok_or_else(|| MediaError::InvalidData("writer closed".into()))?;
         w.finalize()?;
-        // Write access: Windows refuses to flush a read-only handle (Access denied).
+        // Write access: Windows' FlushFileBuffers fails with "Access is denied"
+        // on a read-only handle.
         fs::OpenOptions::new().write(true).open(&self.part_path)?.sync_all()?;
         fs::rename(&self.part_path, &self.final_path)?;
         if let Some(dir) = self.final_path.parent()
