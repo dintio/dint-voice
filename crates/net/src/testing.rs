@@ -75,9 +75,7 @@ impl MockServer {
             for (i, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { break };
                 let reply = script[i.min(script.len() - 1)].clone();
-                if let Some(rec) = handle(stream, &reply) {
-                    log2.lock().unwrap().push(rec);
-                }
+                handle(stream, &reply, &log2);
             }
         });
         Self { port, log }
@@ -96,7 +94,9 @@ impl MockServer {
     }
 }
 
-fn handle(stream: TcpStream, reply: &Reply) -> Option<Recorded> {
+/// Read one request, record it, then reply. Recording before replying means a
+/// client that got its response always finds its request in [`MockServer::requests`].
+fn handle(stream: TcpStream, reply: &Reply, log: &Mutex<Vec<Recorded>>) -> Option<()> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -133,6 +133,7 @@ fn handle(stream: TcpStream, reply: &Reply) -> Option<Recorded> {
             body.extend_from_slice(&chunk[..n]);
         }
     }
+    log.lock().unwrap().push(Recorded { method, path, headers, body });
     let mut out = stream;
     let mut head = format!(
         "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -146,5 +147,5 @@ fn handle(stream: TcpStream, reply: &Reply) -> Option<Recorded> {
     let _ = out.write_all(head.as_bytes());
     let _ = out.write_all(&reply.body);
     let _ = out.flush();
-    Some(Recorded { method, path, headers, body })
+    Some(())
 }

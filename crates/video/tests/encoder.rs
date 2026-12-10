@@ -1,23 +1,19 @@
 //! Encoder tests: a fake ffmpeg shell script (always), and a real 30-frame
 //! encode when `ffmpeg` is on PATH (skipped otherwise).
 
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
+// The fake ffmpeg is a shell script, so most tests (and their helpers) are
+// unix-only; keep the shared imports quiet on Windows.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dint_capture::real_files;
-#[cfg(unix)]
 use dint_capture::testing::faulty_files;
-#[cfg(unix)]
-use dint_capture::{RecordingSession, SessionConfig, TrackSpec, TrackWriter};
-#[cfg(unix)]
+use dint_capture::{RecordingSession, SessionConfig, TrackSpec, TrackWriter, real_files};
 use dint_core::{FakeClock, RecordingClock, RecordingState, StopReason, Track, TrackKind};
 use dint_video::*;
 
-#[cfg(unix)]
 fn box_bytes(kind: &[u8; 4], payload: usize) -> Vec<u8> {
     let mut v = ((payload + 8) as u32).to_be_bytes().to_vec();
     v.extend_from_slice(kind);
@@ -28,8 +24,6 @@ fn box_bytes(kind: &[u8; 4], payload: usize) -> Vec<u8> {
 /// Fake ffmpeg: logs argv, answers `-encoders`, and for an encode reads
 /// stdin until EOF and writes ftyp+moov then one moof+mdat per `frame_bytes`
 /// of input. Behaviour switches via env-free script variants.
-/// Unix-only: the fake is a `/bin/sh` script.
-#[cfg(unix)]
 fn fake_ffmpeg(dir: &Path, mode: &str) -> PathBuf {
     let init: Vec<u8> = [box_bytes(b"ftyp", 16), box_bytes(b"moov", 32)].concat();
     let frag: Vec<u8> = [box_bytes(b"moof", 16), box_bytes(b"mdat", 64)].concat();

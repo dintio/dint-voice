@@ -107,7 +107,58 @@ pub struct Runtime {
     shortcut: Mutex<Option<ShortcutController>>,
     /// Shortcut problem shown in Settings (e.g. missing permission).
     shortcut_error: Mutex<Option<String>>,
-    download_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    download: Mutex<Option<ActiveDownload>>,
+    /// Serialises shortcut (re)starts: `apply()` and the permission retry
+    /// can run at the same time (settings save, download done, window focus).
+    shortcut_op: Mutex<()>,
+}
+
+impl Runtime {
+    /// (Re)start the dictation shortcut listener and record any error.
+    fn start_shortcut(&self, state: &AppState, p: &Prefs) {
+        let _op = lock(&self.shortcut_op);
+        self.start_shortcut_locked(state, p);
+    }
+
+    /// Caller holds `shortcut_op`.
+    fn start_shortcut_locked(&self, state: &AppState, p: &Prefs) {
+        if let Some(old) = lock(&self.shortcut).take() {
+            old.stop();
+        }
+        let result =
+            ShortcutController::start(state.registry.clone(), &p.binding, p.mode, self.dictator.clone());
+        let error = match result {
+            Ok(c) => {
+                tracing::info!(binding = %p.binding, mode = ?p.mode, "dictation shortcut active");
+                *lock(&self.shortcut) = Some(c);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(binding = %p.binding, %e, "dictation shortcut not available");
+                Some(e.to_string())
+            }
+        };
+        *lock(&self.shortcut_error) = error;
+    }
+
+    /// Retry a failed shortcut once the OS permission is there (e.g. the user
+    /// granted Accessibility after launch), so it works without a restart.
+    /// A working shortcut is left alone.
+    pub fn retry_shortcut_if_failed(&self, app: &AppHandle) {
+        let _op = lock(&self.shortcut_op);
+        if lock(&self.shortcut_error).is_none() || !dint_shortcuts::has_permission() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        let p = prefs(&state);
+        self.start_shortcut_locked(&state, &p);
+    }
+}
+
+/// The running model download (one at a time).
+struct ActiveDownload {
+    model: String,
+    cancel: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -191,37 +242,27 @@ impl Runtime {
             dictator,
             shortcut: Mutex::new(None),
             shortcut_error: Mutex::new(None),
-            download_cancel: Mutex::new(None),
+            download: Mutex::new(None),
+            shortcut_op: Mutex::new(()),
         }
     }
 
-    /// (Re)apply settings: dictation config and the global shortcut.
     /// A model download (speech or diarization; one at a time) is running.
     pub fn is_downloading(&self) -> bool {
-        lock(&self.download_cancel).is_some()
+        lock(&self.download).is_some()
     }
 
+    /// Id of the model being downloaded, if any.
+    pub fn downloading_model(&self) -> Option<String> {
+        lock(&self.download).as_ref().map(|d| d.model.clone())
+    }
+
+    /// (Re)apply settings: dictation config and the global shortcut.
     pub fn apply(&self, app: &AppHandle) {
         let state = app.state::<AppState>();
         let p = prefs(&state);
         self.dictator.set_config(p.config.clone());
-        if let Some(old) = lock(&self.shortcut).take() {
-            old.stop();
-        }
-        let result =
-            ShortcutController::start(state.registry.clone(), &p.binding, p.mode, self.dictator.clone());
-        let error = match result {
-            Ok(c) => {
-                tracing::info!(binding = %p.binding, mode = ?p.mode, "dictation shortcut active");
-                *lock(&self.shortcut) = Some(c);
-                None
-            }
-            Err(e) => {
-                tracing::warn!(binding = %p.binding, %e, "dictation shortcut not available");
-                Some(e.to_string())
-            }
-        };
-        *lock(&self.shortcut_error) = error;
+        self.start_shortcut(&state, &p);
 
         // Load the model in the background so the first dictation is fast.
         let model = p.config.model;
@@ -316,6 +357,8 @@ pub struct DictationSetup {
     pub live: bool,
     pub models: Vec<ModelDto>,
     pub downloading: bool,
+    /// Model being downloaded (speech or diarization).
+    pub downloading_model: Option<String>,
 }
 
 fn setup(app: &AppHandle) -> DictationSetup {
@@ -347,11 +390,17 @@ fn setup(app: &AppHandle) -> DictationSetup {
             })
             .collect(),
         downloading: runtime.is_downloading(),
+        downloading_model: runtime.downloading_model(),
     }
 }
 
 #[tauri::command]
 pub async fn dictation_setup(app: AppHandle) -> CmdResult<DictationSetup> {
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<Runtime>().retry_shortcut_if_failed(&handle);
+    })
+    .await;
     Ok(setup(&app))
 }
 
@@ -372,20 +421,25 @@ struct DownloadProgress {
     error: Option<String>,
 }
 
-/// Download a speech model in the background; progress via `model-download`.
+/// Download a model in the background; progress via `model-download`.
+/// With `select`, the model becomes the dictation model once it is installed,
+/// so the download can finish while the user moves on (e.g. in onboarding).
 #[tauri::command]
-pub async fn download_model(app: AppHandle, model: String) -> CmdResult<()> {
+pub async fn download_model(app: AppHandle, model: String, select: Option<bool>) -> CmdResult<()> {
+    let select = select.unwrap_or(false);
     let runtime = app.state::<Runtime>();
     let cancel = {
-        let mut slot = lock(&runtime.download_cancel);
+        let mut slot = lock(&runtime.download);
         if slot.is_some() {
             return Err(CmdError::from("A download is already running"));
         }
         let c = Arc::new(AtomicBool::new(false));
-        *slot = Some(c.clone());
+        *slot = Some(ActiveDownload { model: model.clone(), cancel: c.clone() });
         c
     };
     let dir = app.state::<AppState>().dirs.models();
+    // Only select the model if the user did not pick another one meanwhile.
+    let model_before = stored_model(&app.state::<AppState>());
     let handle = app.clone();
     std::thread::Builder::new()
         .name("dint-model-download".into())
@@ -405,16 +459,24 @@ pub async fn download_model(app: AppHandle, model: String) -> CmdResult<()> {
                 }
             };
             let result = dint_engine::download(&dir, &model, &mut progress, &cancel);
-            *lock(&handle.state::<Runtime>().download_cancel) = None;
             let error = match result {
                 Ok(path) => {
                     tracing::info!(path = %path.display(), "model downloaded");
+                    let state = handle.state::<AppState>();
+                    if select && stored_model(&state) == model_before {
+                        let store = state.store();
+                        if let Err(e) = store.set_setting(MODEL_KEY, &serde_json::json!(model)) {
+                            tracing::warn!(%e, "selecting the downloaded model failed");
+                        }
+                    }
                     handle.state::<Runtime>().apply(&handle);
                     None
                 }
                 Err(e) if cancel.load(Ordering::SeqCst) => Some(format!("Cancelled ({e})")),
                 Err(e) => Some(e.to_string()),
             };
+            // Cleared after selecting, so the UI never sees "not downloading, not installed".
+            *lock(&handle.state::<Runtime>().download) = None;
             let p = DownloadProgress { model, downloaded: 0, total: None, done: true, error };
             let _ = handle.emit(DOWNLOAD_EVENT, p);
         })
@@ -422,10 +484,15 @@ pub async fn download_model(app: AppHandle, model: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Raw stored `dictation.model` (None = default).
+fn stored_model(state: &AppState) -> Option<serde_json::Value> {
+    state.store().setting::<serde_json::Value>(MODEL_KEY).ok().flatten()
+}
+
 #[tauri::command]
 pub fn cancel_download(runtime: State<'_, Runtime>) -> CmdResult<()> {
-    if let Some(c) = lock(&runtime.download_cancel).as_ref() {
-        c.store(true, Ordering::SeqCst);
+    if let Some(d) = lock(&runtime.download).as_ref() {
+        d.cancel.store(true, Ordering::SeqCst);
     }
     Ok(())
 }

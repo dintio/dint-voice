@@ -1,12 +1,20 @@
 // First-run setup wizard (PLAN §9). Replaces the main window's content until
 // finished; resumes at the stored step after a restart.
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { errorText } from "../api";
 import { subscribe } from "../api/shell";
-import { defaultUiLanguage, ONBOARDING_RESET_EVENT, onboardingApi, type OnboardingState, type UiLanguage } from "./api";
-import { I18n, translator, type StringKey } from "./i18n";
+import {
+  baseLanguages,
+  defaultUiLanguage,
+  ONBOARDING_RESET_EVENT,
+  onboardingApi,
+  type OnboardingState,
+  type UiLanguage,
+} from "./api";
+import { I18n, TRANSLATED_LANGUAGES, translator, type StringKey } from "./i18n";
 import {
   AiStep,
+  BackgroundDownload,
   DictationStep,
   DoneStep,
   LanguagesStep,
@@ -62,7 +70,7 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
 }
 
 function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: OnboardingState) => void }) {
-  const [lang, setLang] = useState<UiLanguage>(initial.language ?? defaultUiLanguage());
+  const [lang, setLang] = useState<UiLanguage>(initial.language ?? defaultUiLanguage(TRANSLATED_LANGUAGES));
   const [step, setStep] = useState(Math.min(initial.completedStep, STEPS.length - 1));
   const [reached, setReached] = useState(Math.min(initial.completedStep, STEPS.length - 1));
   const [canNext, setCanNext] = useState(true);
@@ -73,7 +81,21 @@ function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: Onb
     document.documentElement.lang = lang;
   }, [lang]);
 
+  // Nothing chosen yet: follow the OS preference list (the WebView often only knows one language).
+  useEffect(() => {
+    if (initial.language) return;
+    onboardingApi
+      .deviceLanguages()
+      .then((langs) => {
+        const preferred = baseLanguages(langs).find((l) => TRANSLATED_LANGUAGES.includes(l));
+        if (preferred && !userChose.current) setLang(preferred);
+      })
+      .catch(() => {});
+  }, [initial.language]);
+
+  const userChose = useRef(false);
   const changeLang = useCallback((l: UiLanguage) => {
+    userChose.current = true;
     setLang(l);
     onboardingApi.setLanguage(l).catch((e) => console.error("ui.language", e));
   }, []);
@@ -157,6 +179,7 @@ function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: Onb
           <button type="button" className="btn onb-back" disabled={step === 0} onClick={() => go(step - 1)}>
             {t("back")}
           </button>
+          {def.Component !== ModelsStep && <BackgroundDownload />}
           <div className="onb-foot-right">
             {!last && def.optional && (
               <button type="button" className="btn ghost" onClick={() => go(step + 1)}>

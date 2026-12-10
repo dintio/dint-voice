@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn path_arg_guards_dash() {
-        assert_eq!(path_arg(Path::new("-y.m4a")), OsString::from("./-y.m4a"));
+        assert_eq!(path_arg(Path::new("-y.m4a")), Path::new(".").join("-y.m4a").into_os_string());
         assert_eq!(path_arg(Path::new("/tmp/a.m4a")), OsString::from("/tmp/a.m4a"));
         assert_eq!(path_arg(Path::new("; rm -rf ~ #.m4a")), OsString::from("; rm -rf ~ #.m4a"));
     }

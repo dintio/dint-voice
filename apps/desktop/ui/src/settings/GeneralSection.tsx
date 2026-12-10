@@ -37,6 +37,12 @@ export function GeneralSection() {
       .catch((e) => setError(errorText(e)));
   }, []);
 
+  const reload = () =>
+    shellApi
+      .settings()
+      .then(setS)
+      .catch((e) => setError(errorText(e)));
+
   const update = async (patch: Partial<ShellSettings>, save: () => Promise<unknown>) => {
     if (!s) return;
     const before = s;
@@ -177,14 +183,24 @@ export function GeneralSection() {
               </div>
             </div>
 
-            <QuickShortcutRow
-              settings={s}
-              onSaved={() =>
-                shellApi
-                  .settings()
-                  .then(setS)
-                  .catch((e) => setError(errorText(e)))
-              }
+            <ShortcutRow
+              settingKey="shortcuts.quick"
+              title="Quick actions shortcut"
+              description="Opens the quick actions anywhere."
+              value={s.quickShortcut}
+              suggested={s.quickShortcutDefault}
+              serverError={s.quickShortcutError}
+              onSaved={reload}
+            />
+
+            <ShortcutRow
+              settingKey="shortcuts.meeting"
+              title="Meeting shortcut"
+              description="Starts a meeting recording anywhere; press it again to stop."
+              value={s.meetingShortcut}
+              suggested={s.meetingShortcutDefault}
+              serverError={s.meetingShortcutError}
+              onSaved={reload}
             />
 
             {document.documentElement.dataset.window !== "settings" && (
@@ -209,23 +225,41 @@ export function GeneralSection() {
   );
 }
 
-/** Record or type the global shortcut that opens the quick-action popup. */
-function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSaved: () => void }) {
-  const [draft, setDraft] = useState(settings.quickShortcut ?? "");
+/** Record or type a global shortcut (quick actions, meeting). */
+function ShortcutRow({
+  settingKey,
+  title,
+  description,
+  value,
+  suggested,
+  serverError,
+  onSaved,
+}: {
+  settingKey: "shortcuts.quick" | "shortcuts.meeting";
+  title: string;
+  description: string;
+  value: string | null;
+  suggested: string;
+  serverError: string | null;
+  onSaved: () => void;
+}) {
+  const current = value ?? "";
+  const [draft, setDraft] = useState(current);
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => setDraft(settings.quickShortcut ?? ""), [settings.quickShortcut]);
+  useEffect(() => setDraft(current), [current]);
 
   const save = async (value: string) => {
     setBusy(true);
     setError(null);
     try {
       const normalized = await shellApi.validateShortcut(value);
+      await shellApi.setSetting(settingKey, normalized);
       setDraft(normalized);
-      await shellApi.setSetting("shortcuts.quick", normalized);
     } catch (e) {
+      setDraft(current);
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -244,7 +278,7 @@ function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSa
     e.preventDefault();
     if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
       setRecording(false);
-      setDraft(settings.quickShortcut ?? "");
+      setDraft(current);
       return;
     }
     const binding = bindingFromKeyEvent(e);
@@ -255,14 +289,14 @@ function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSa
     }
   };
 
-  const shownError = error ?? settings.quickShortcutError;
+  const shownError = error ?? serverError;
   return (
     <div className="setting-row">
       <div>
-        <div>Quick actions shortcut</div>
+        <div>{title}</div>
         <div className="small muted">
-          Opens the quick actions anywhere. Click Record and press the keys, or type e.g.{" "}
-          <code>{settings.quickShortcutDefault}</code>. Leave empty to turn it off.
+          {description} Click Record and press the keys, or type e.g. <code>{suggested}</code>. Leave empty to turn it
+          off.
         </div>
         {shownError && <div className="small error-text">{shownError}</div>}
       </div>
@@ -272,13 +306,13 @@ function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSa
           value={recording ? "Press the shortcut…" : draft}
           readOnly={recording}
           placeholder="Off"
-          aria-label="Quick actions shortcut"
+          aria-label={title}
           spellCheck={false}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           onBlur={() => {
             if (recording) setRecording(false);
-            else if (draft !== (settings.quickShortcut ?? "")) void save(draft);
+            else if (draft !== current) void save(draft);
           }}
         />
         <button
@@ -295,8 +329,8 @@ function QuickShortcutRow({ settings, onSaved }: { settings: ShellSettings; onSa
         </button>
         <button
           className="btn small"
-          disabled={busy || draft === settings.quickShortcutDefault}
-          onClick={() => void save(settings.quickShortcutDefault)}
+          disabled={busy || draft === suggested}
+          onClick={() => void save(suggested)}
         >
           Default
         </button>

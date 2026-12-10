@@ -740,8 +740,9 @@ mod tests {
 
     #[test]
     fn path_scoping() {
-        // `_dir` keeps the temp dir alive for the whole test on every platform.
-        let (_dir, s) = store();
+        // `d` is only needed by the unix symlink check; keep it alive regardless.
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let (d, s) = store();
         assert!(s.resolve("2026/12/a.wav").is_ok());
         for bad in ["../x.wav", "/etc/passwd", "2026/../../x", ""] {
             assert!(matches!(s.resolve(bad), Err(MediaError::PathOutsideRoot(_))), "{bad}");
@@ -750,7 +751,7 @@ mod tests {
         // Symlink escape.
         #[cfg(unix)]
         {
-            let outside = _dir.path().join("outside");
+            let outside = d.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, s.root().join("link")).unwrap();
             assert!(matches!(s.resolve("link/x.wav"), Err(MediaError::PathOutsideRoot(_))));
