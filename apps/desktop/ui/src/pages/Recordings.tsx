@@ -76,6 +76,23 @@ export function RecordingsPage() {
     }
   };
 
+  /** Ask macOS for Screen Recording: shows the system prompt the first time;
+   *  once asked, macOS no longer prompts, so open System Settings instead. */
+  const allowScreen = async () => {
+    try {
+      const s = await onboardingApi.requestPermission("screen");
+      // Granted or not, this process may only see it after a restart.
+      setAsked(true);
+      if (s.state === "granted") {
+        loadTargets();
+        return;
+      }
+      await onboardingApi.openPermissionSettings("screen");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const live = LIVE.includes(status.state);
   const displays = targets.filter((t) => t.kind === "display");
   const targetIsDisplay = displays.some((t) => t.id === target);
