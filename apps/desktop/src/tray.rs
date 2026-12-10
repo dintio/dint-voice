@@ -1,8 +1,8 @@
 //! Tray icon and menu (plan 01 "System Tray").
 //!
 //! The menu comes from the UI-free model `dint_shell::tray::build_menu`
-//! (state from the dictation `StatusCell` + `meetings::is_recording`) and is
-//! rebuilt on every `dictation-status` change via [`refresh`]. Clicks are
+//! (state from the dictation `StatusCell` + the `RecordingControl` snapshot) and is
+//! rebuilt on every change via [`refresh`] (lifecycle recording watch). Clicks are
 //! routed by item id through `TrayMenu::action_for` → [`route`].
 
 use std::sync::Mutex;
@@ -92,13 +92,19 @@ fn tray_icon(app: &AppHandle) -> Option<tauri::image::Image<'static>> {
 }
 
 /// Tray state from the dictation status and the meeting state.
-pub fn tray_state(dictation: DictationState, message: Option<&str>, meeting: bool) -> TrayState {
+pub fn tray_state(
+    dictation: DictationState,
+    message: Option<&str>,
+    meeting: bool,
+    paused: bool,
+) -> TrayState {
     match dictation {
         DictationState::Recording => TrayState::Recording,
         DictationState::Transcribing => TrayState::Processing,
         DictationState::Failed => {
             TrayState::Error { message: message.unwrap_or("Dictation failed").chars().take(60).collect() }
         }
+        _ if meeting && paused => TrayState::Paused,
         _ if meeting => TrayState::Recording,
         _ => TrayState::Idle,
     }
@@ -112,8 +118,9 @@ fn current_menu(app: &AppHandle) -> TrayMenu {
             (s.state, s.message.clone())
         })
         .unwrap_or_default();
-    let meeting = crate::meetings::is_recording(app);
-    let state = tray_state(dictation, message.as_deref(), meeting);
+    let snap = app.try_state::<crate::recording::Control>().map(|c| c.0.snapshot()).unwrap_or_default();
+    let meeting = snap.meeting();
+    let state = tray_state(dictation, message.as_deref(), meeting, snap.paused);
     let mut ctx = TrayContext {
         locale: Locale::En,
         dictating: dictation == DictationState::Recording,
@@ -123,8 +130,8 @@ fn current_menu(app: &AppHandle) -> TrayMenu {
     if let Some(app_state) = app.try_state::<AppState>() {
         let store = app_state.store();
         ctx.has_last_dictation = store.recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
-        ctx.dictate_shortcut = store.setting::<String>(crate::dictation::SHORTCUT_KEY).ok().flatten();
-        ctx.selected_microphone = store.setting::<String>(crate::meetings::MIC_DEVICE_KEY).ok().flatten();
+        ctx.dictate_shortcut = Some(store.get_or_default(&dint_store::keys::DICTATION_SHORTCUT));
+        ctx.selected_microphone = store.get_or_default(&dint_store::keys::RECORDING_MIC_DEVICE);
         drop(store);
         ctx.microphones = microphones(&app_state);
     }
@@ -267,36 +274,22 @@ pub fn route(action: &TrayAction) -> Route {
 }
 
 fn execute(app: &AppHandle, route: Route) -> Result<(), String> {
+    use crate::recording::message;
+    use dint_recording::{Kind, Mode};
+    let control = crate::recording::control(app);
     match route {
-        Route::StartDictation => {
-            let runtime = app.try_state::<crate::dictation::Runtime>().ok_or("Dictation is not ready")?;
-            runtime.dictator.start().map_err(|e| e.to_string())
-        }
+        Route::StartDictation => control.start(Mode::Dictation).map(|_| ()).map_err(message),
         Route::StopDictation => {
-            if let Some(r) = app.try_state::<crate::dictation::Runtime>() {
-                r.dictator.stop();
-            }
+            control.stop_dictation();
             Ok(())
         }
-        Route::StartMeeting => {
-            crate::meetings::start_meeting(app)?;
-            crate::windows::on_meeting_state(app, true);
-            Ok(())
-        }
-        Route::StopMeeting => {
-            crate::meetings::stop_meeting(app)?;
-            crate::windows::on_meeting_state(app, false);
-            Ok(())
-        }
-        Route::PauseMeeting(paused) => crate::meetings::pause_meeting(app, paused),
+        Route::StartMeeting => control.start(Mode::Recording(Kind::Meeting)).map(|_| ()).map_err(message),
+        Route::StopMeeting => control.stop(Some(Kind::Meeting)).map_err(message),
+        Route::PauseMeeting(paused) => control.pause(Some(Kind::Meeting), paused).map_err(message),
         Route::SelectMicrophone(device) => {
             let state = app.state::<AppState>();
             let store = state.store();
-            match device {
-                Some(id) => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &id),
-                None => store.set_setting(crate::meetings::MIC_DEVICE_KEY, &serde_json::Value::Null),
-            }
-            .map_err(|e| e.to_string())
+            store.set(&dint_store::keys::RECORDING_MIC_DEVICE, &device).map_err(|e| e.to_string())
         }
         Route::CopyLastDictation => {
             // A3: the only place the tray writes the clipboard, after an explicit click.
@@ -380,11 +373,15 @@ mod tests {
 
     #[test]
     fn state_follows_dictation_and_meeting() {
-        assert_eq!(tray_state(DictationState::Idle, None, false), TrayState::Idle);
-        assert_eq!(tray_state(DictationState::Recording, None, false), TrayState::Recording);
-        assert_eq!(tray_state(DictationState::Inserted, None, true), TrayState::Recording);
-        assert_eq!(tray_state(DictationState::Transcribing, None, false), TrayState::Processing);
-        assert!(matches!(tray_state(DictationState::Failed, Some("x"), false), TrayState::Error { .. }));
+        assert_eq!(tray_state(DictationState::Idle, None, false, false), TrayState::Idle);
+        assert_eq!(tray_state(DictationState::Recording, None, false, false), TrayState::Recording);
+        assert_eq!(tray_state(DictationState::Inserted, None, true, false), TrayState::Recording);
+        assert_eq!(tray_state(DictationState::Idle, None, true, true), TrayState::Paused);
+        assert_eq!(tray_state(DictationState::Transcribing, None, false, false), TrayState::Processing);
+        assert!(matches!(
+            tray_state(DictationState::Failed, Some("x"), false, false),
+            TrayState::Error { .. }
+        ));
     }
 
     #[test]

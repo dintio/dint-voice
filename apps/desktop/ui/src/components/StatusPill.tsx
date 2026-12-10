@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { api, type DictationStatus } from "../api";
+import { useTauriEvent } from "../hooks";
 
 const LABELS: Record<DictationStatus["state"], string> = {
   idle: "Ready",
@@ -15,18 +15,9 @@ export function StatusPill() {
   const [status, setStatus] = useState<DictationStatus>({ state: "idle" });
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
     api.dictationStatus().then(setStatus).catch(() => {});
-    listen<DictationStatus>("dictation-status", (e) => setStatus(e.payload)).then((u) => {
-      if (disposed) u();
-      else unlisten = u;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
   }, []);
+  useTauriEvent("dictation-status", setStatus);
 
   const level = status.state === "recording" ? Math.max(0, Math.min(1, status.level ?? 0)) : 0;
   return (

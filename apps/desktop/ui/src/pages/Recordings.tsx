@@ -1,25 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { errorText, shortTime } from "../api";
-import {
-  SCREEN_FINISHED_EVENT,
-  SCREEN_STATUS_EVENT,
-  meetingsApi,
-  type ScreenRecording,
-  type ScreenStatus,
-  type ScreenTarget,
-} from "../api/meetings";
-import { formatBytes, mediaApi, timecode, type PickedRegion } from "../api/media";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { onboardingApi } from "../onboarding/api";
+import { useAction, useLiveStatus } from "../hooks";
+import { meetingsApi, type ScreenRecording, type ScreenStatus, type ScreenTarget } from "../api/meetings";
+import { mediaApi, type PickedRegion } from "../api/media";
+import { SystemAudioPanel } from "../components/SystemAudioPanel";
 import { CameraPanel } from "../components/CameraPanel";
 import { ErrorNote } from "../components/ErrorNote";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player } from "../components/Player";
+import { errorText, formatBytes, shortTime, timecode } from "../utils";
 
 const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
 /** `list_recordings` rows; `kind` tells screen and camera recordings apart. */
-type Recording = ScreenRecording & { kind?: "screen" | "camera" };
+type Recording = ScreenRecording;
+const IDLE: ScreenStatus = { state: "idle", recordingId: null, elapsedMs: 0, level: 0, paused: false, droppedFrames: 0, error: null };
 
 export function RecordingsPage() {
   const [targets, setTargets] = useState<ScreenTarget[]>([]);
@@ -27,13 +22,11 @@ export function RecordingsPage() {
   const [recordings, setRecordings] = useState<Recording[] | null>(null);
   const [region, setRegion] = useState<PickedRegion | null>(null);
   const [picking, setPicking] = useState(false);
-  const [status, setStatus] = useState<ScreenStatus>({ state: "idle", elapsedMs: 0, level: 0, paused: false, droppedFrames: 0 });
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState(false);
   /** The user went through the allow flow; macOS applies the grant only after a restart. */
   const [asked, setAsked] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState<string | null>(null);
 
   const reload = useCallback(() => {
@@ -43,6 +36,14 @@ export function RecordingsPage() {
       .catch((e) => setError(errorText(e)));
   }, []);
 
+  const status = useLiveStatus(meetingsApi.screenStatus, IDLE, "screen-status", "screen-finished", reload);
+  const fail = useCallback((e: unknown) => {
+    const msg = errorText(e);
+    if (msg.includes("E_PERMISSION")) setPermission(true);
+    else setError(msg);
+  }, []);
+  const { busy, run } = useAction({ onError: fail, onSuccess: () => setError(null), after: reload });
+
   const loadTargets = useCallback(() => {
     meetingsApi
       .screenTargets()
@@ -51,39 +52,13 @@ export function RecordingsPage() {
         setPermission(false);
         setTarget((cur) => (cur && t.some((x) => x.id === cur) ? cur : (t[0]?.id ?? "")));
       })
-      .catch((e) => {
-        const msg = errorText(e);
-        if (msg.includes("E_PERMISSION")) setPermission(true);
-        else setError(msg);
-      });
-  }, []);
+      .catch(fail);
+  }, [fail]);
 
   useEffect(() => {
     reload();
     loadTargets();
-    meetingsApi.screenStatus().then(setStatus).catch(() => {});
-    const un1 = listen<ScreenStatus>(SCREEN_STATUS_EVENT, (e) => setStatus(e.payload));
-    const un2 = listen(SCREEN_FINISHED_EVENT, reload);
-    return () => {
-      un1.then((f) => f());
-      un2.then((f) => f());
-    };
   }, [reload, loadTargets]);
-
-  const run = async (f: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await f();
-      setError(null);
-    } catch (e) {
-      const msg = errorText(e);
-      if (msg.includes("E_PERMISSION")) setPermission(true);
-      else setError(msg);
-    } finally {
-      setBusy(false);
-      reload();
-    }
-  };
 
   /** Ask macOS for Screen Recording: shows the system prompt the first time;
    *  once asked, macOS no longer prompts, so open System Settings instead. */
@@ -240,6 +215,7 @@ export function RecordingsPage() {
         {status.error && <ErrorNote text={status.error} />}
         <div className="muted small">The screen is recorded with your microphone. System audio is not captured yet.</div>
       </div>
+      <SystemAudioPanel busyElsewhere={live} />
       <CameraPanel screenBusy={live} onFinished={reload} />
       <div className="list">
         {recordings === null ? null : recordings.length === 0 ? (

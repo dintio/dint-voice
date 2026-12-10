@@ -9,6 +9,26 @@ use serde_json::Value;
 
 use crate::{client, net_err, trim_base};
 
+/// Plugin id prefix of the cloud STT plugins (`io.dint.stt.<provider>`).
+pub const STT_PLUGIN_PREFIX: &str = "io.dint.stt.";
+/// Id of the speech engine each cloud STT plugin registers.
+pub const STT_ENGINE_ID: &str = "cloud";
+
+/// Plugin id of the cloud STT plugin for `provider`, e.g. `io.dint.stt.openai`.
+pub fn stt_plugin_id(provider: &str) -> String {
+    format!("{STT_PLUGIN_PREFIX}{provider}")
+}
+
+/// Registry id of the cloud STT engine for `provider`, e.g. `io.dint.stt.openai/cloud`.
+pub fn cloud_engine_id(provider: &str) -> String {
+    format!("{}/{STT_ENGINE_ID}", stt_plugin_id(provider))
+}
+
+/// True for plugin ids or registry ids of a cloud STT plugin / engine.
+pub fn is_cloud_engine(id: &str) -> bool {
+    id.starts_with(STT_PLUGIN_PREFIX)
+}
+
 /// Cloud STT via OpenAI-style `/v1/audio/transcriptions`.
 ///
 /// Works with OpenAI, Groq and self-hosted servers such as faster-whisper /
@@ -38,7 +58,7 @@ impl OpenAiStt {
         net: &NetConfig,
     ) -> Self {
         Self {
-            manifest: PluginManifest::builtin(&format!("io.dint.stt.{id}"), name, &[Permission::Network]),
+            manifest: PluginManifest::builtin(&stt_plugin_id(id), name, &[Permission::Network]),
             engine: Arc::new(SttEngine {
                 name: name.into(),
                 base: trim_base(base_url),
@@ -81,7 +101,7 @@ impl Plugin for OpenAiStt {
         &self.manifest
     }
     fn register(&self, r: &mut Registrar<'_>) -> Result<()> {
-        r.speech_engine("cloud", self.engine.clone())
+        r.speech_engine(STT_ENGINE_ID, self.engine.clone())
     }
 }
 
@@ -189,6 +209,19 @@ mod tests {
 
     fn audio() -> AudioChunk {
         AudioChunk { sample_rate: 16_000, samples: vec![0.1; 16_000] }
+    }
+
+    #[test]
+    fn cloud_engine_ids() {
+        assert_eq!(stt_plugin_id("groq"), "io.dint.stt.groq");
+        assert_eq!(cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
+        assert!(is_cloud_engine(&cloud_engine_id("custom")));
+        assert!(is_cloud_engine("io.dint.stt.groq"));
+        assert!(!is_cloud_engine("io.dint.transcribe-cpp/local"));
+
+        let mut reg = dint_plugin::Registry::new();
+        reg.load(Arc::new(OpenAiStt::openai("k".into(), &NetConfig::default()))).unwrap();
+        assert_eq!(reg.ids("speech-engine"), [cloud_engine_id("openai")]);
     }
 
     #[test]

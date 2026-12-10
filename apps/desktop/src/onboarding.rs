@@ -8,7 +8,7 @@
 
 use dint_engine::CatalogModel;
 use dint_probe::ModelRecommendation;
-use dint_store::Store;
+use dint_store::{Store, keys};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -32,8 +32,6 @@ module_commands!(
 pub const WIZARD_VERSION: u32 = 1;
 /// Number of wizard steps (welcome … done).
 pub const STEP_COUNT: u32 = 8;
-pub const COMPLETED_KEY: &str = "onboarding.completed";
-pub const LANGUAGE_KEY: &str = "ui.language";
 /// Whether `code` is a plain ISO 639 language code (`nl`, `fil`). Any such
 /// code can be the UI language; untranslated ones show English text.
 pub fn valid_language(code: &str) -> bool {
@@ -60,6 +58,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct OnboardingState {
     /// Number of finished steps; the wizard resumes at this index.
     pub completed_step: u32,
@@ -70,39 +69,39 @@ pub struct OnboardingState {
 }
 
 fn read_state(store: &Store) -> dint_store::Result<OnboardingState> {
-    let language = store.setting::<String>(LANGUAGE_KEY)?.filter(|l| valid_language(l));
+    let language = store.get(&keys::UI_LANGUAGE)?.filter(|l| valid_language(l));
     Ok(OnboardingState {
-        completed_step: store.get(&dint_store::keys::ONBOARDING_COMPLETED_STEP)?.min(STEP_COUNT),
-        completed: store.setting::<bool>(COMPLETED_KEY)?.unwrap_or(false),
+        completed_step: store.get(&keys::ONBOARDING_COMPLETED_STEP)?.min(STEP_COUNT),
+        completed: store.get(&keys::ONBOARDING_COMPLETED)?,
         version: WIZARD_VERSION,
         language,
     })
 }
 
 fn set_step(store: &Store, step: u32) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &step.min(STEP_COUNT))?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &step.min(STEP_COUNT))?;
     read_state(store)
 }
 
 fn finish(store: &Store) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &STEP_COUNT)?;
-    store.set_setting(COMPLETED_KEY, &true)?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &STEP_COUNT)?;
+    store.set(&keys::ONBOARDING_COMPLETED, &true)?;
     read_state(store)
 }
 
 fn reset(store: &Store) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &0)?;
-    store.set_setting(COMPLETED_KEY, &false)?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &0)?;
+    store.set(&keys::ONBOARDING_COMPLETED, &false)?;
     read_state(store)
 }
 
 /// Installs from before the wizard existed: skip it when the user already dictated.
 fn migrate_existing_install(store: &Store) -> dint_store::Result<()> {
-    if store.setting::<bool>(COMPLETED_KEY)?.is_none()
-        && store.get(&dint_store::keys::ONBOARDING_COMPLETED_STEP)? == 0
+    if !store.is_stored(&keys::ONBOARDING_COMPLETED)?
+        && store.get(&keys::ONBOARDING_COMPLETED_STEP)? == 0
         && !store.recent_dictations(1)?.is_empty()
     {
-        store.set_setting(COMPLETED_KEY, &true)?;
+        store.set(&keys::ONBOARDING_COMPLETED, &true)?;
     }
     Ok(())
 }
@@ -138,7 +137,7 @@ async fn onboarding_set_language(state: State<'_, AppState>, language: String) -
         return Err(CmdError::from(format!("unsupported language {language:?}")));
     }
     let store = state.store();
-    store.set_setting(LANGUAGE_KEY, &language)?;
+    store.set(&keys::UI_LANGUAGE, &Some(language))?;
     Ok(read_state(&store)?)
 }
 
@@ -152,6 +151,8 @@ async fn device_languages() -> CmdResult<Vec<String>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PermissionState")]
 pub enum PermState {
     Granted,
     Denied,
@@ -161,6 +162,8 @@ pub enum PermState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PermissionId")]
 pub enum PermId {
     Microphone,
     Accessibility,
@@ -223,6 +226,7 @@ impl PermId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct PermissionStatus {
     pub id: PermId,
     pub required: bool,
@@ -242,13 +246,14 @@ pub fn av_state(status: isize) -> PermState {
     }
 }
 
-/// Screen & System Audio Recording from the capture crate's status.
-pub fn screen_state(status: &dint_capture::SystemAudioStatus) -> PermState {
-    match status {
-        dint_capture::SystemAudioStatus::Available => PermState::Granted,
+/// Screen recording (macOS: "Screen & System Audio Recording"; on 14.2+
+/// system audio has its own "System Audio Recording Only" permission).
+pub fn screen_recording_state(macos: bool, permitted: bool) -> PermState {
+    match (macos, permitted) {
+        (false, _) => PermState::Unsupported,
+        (true, true) => PermState::Granted,
         // macOS cannot tell "denied" from "not asked" without prompting.
-        dint_capture::SystemAudioStatus::NeedsPermission { .. } => PermState::NotDetermined,
-        dint_capture::SystemAudioStatus::Unsupported { .. } => PermState::Unsupported,
+        (true, false) => PermState::NotDetermined,
     }
 }
 
@@ -277,7 +282,9 @@ fn status_of(app: &AppHandle, id: PermId) -> PermissionStatus {
                 bool_state(dint_shortcuts::has_permission())
             }
         }
-        PermId::Screen => screen_state(&dint_capture::system_audio_status()),
+        PermId::Screen => {
+            screen_recording_state(cfg!(target_os = "macos"), dint_capture::screen_recording_permitted())
+        }
         PermId::Notifications => {
             app.notification().permission_state().map(notification_state).unwrap_or(PermState::Unsupported)
         }
@@ -314,7 +321,7 @@ async fn request_permission(app: AppHandle, id: String) -> CmdResult<PermissionS
             crate::dictation::request_accessibility().await?;
         }
         PermId::Screen => {
-            tauri::async_runtime::spawn_blocking(dint_capture::request_system_audio_permission)
+            tauri::async_runtime::spawn_blocking(dint_capture::request_screen_recording)
                 .await
                 .map_err(CmdError::from)?;
         }
@@ -421,6 +428,7 @@ mod av {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct RecommendedSetup {
     /// Hardware tier (`low`/`medium`/`high`).
     pub tier: dint_probe::ModelTier,
@@ -603,15 +611,9 @@ mod tests {
         assert_eq!(av_state(2), PermState::Denied);
         assert_eq!(av_state(3), PermState::Granted);
         assert_eq!(av_state(9), PermState::Unsupported);
-        assert_eq!(screen_state(&dint_capture::SystemAudioStatus::Available), PermState::Granted);
-        assert_eq!(
-            screen_state(&dint_capture::SystemAudioStatus::NeedsPermission { message: String::new() }),
-            PermState::NotDetermined
-        );
-        assert_eq!(
-            screen_state(&dint_capture::SystemAudioStatus::Unsupported { message: String::new() }),
-            PermState::Unsupported
-        );
+        assert_eq!(screen_recording_state(true, true), PermState::Granted);
+        assert_eq!(screen_recording_state(true, false), PermState::NotDetermined);
+        assert_eq!(screen_recording_state(false, false), PermState::Unsupported);
         use tauri::plugin::PermissionState as P;
         assert_eq!(notification_state(P::Granted), PermState::Granted);
         assert_eq!(notification_state(P::Denied), PermState::Denied);
@@ -662,7 +664,7 @@ mod tests {
             assert_eq!(set_step(&store, 3).unwrap().completed_step, 3);
             assert_eq!(set_step(&store, 99).unwrap().completed_step, STEP_COUNT);
             set_step(&store, 2).unwrap();
-            store.set_setting(LANGUAGE_KEY, "nl").unwrap();
+            store.set(&keys::UI_LANGUAGE, &Some("nl".to_owned())).unwrap();
         }
         let store = Store::open(&db).unwrap();
         let s = read_state(&store).unwrap();

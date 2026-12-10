@@ -459,37 +459,6 @@ fn second_session_is_refused_while_one_is_active() {
 }
 
 #[test]
-fn recorder_is_idempotent_and_exclusive_under_concurrency() {
-    let rig = Arc::new(Rig::new());
-    let recorder = Arc::new(Recorder::new());
-    let barrier = Arc::new(std::sync::Barrier::new(50));
-    let handles: Vec<_> = (0..50)
-        .map(|i| {
-            let (rig, recorder, barrier) = (rig.clone(), recorder.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                barrier.wait();
-                // Half the callers repeat the same request id.
-                let req = if i % 2 == 0 { "req-A".to_string() } else { format!("req-{i}") };
-                let mut cfg = rig.config(&format!("rec{i}"));
-                cfg.request_id = Some(req.clone());
-                recorder
-                    .start(Some(&req), || Ok(rig.session_with(cfg, false)))
-                    .map(|o| matches!(o, StartOutcome::Started(_)))
-            })
-        })
-        .collect();
-    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let started = results.iter().filter(|r| matches!(r, Ok(true))).count();
-    assert_eq!(started, 1, "{results:?}");
-    let cur = recorder.current().unwrap();
-    let req = cur.lock().unwrap().request_id().unwrap().to_string();
-    // Same request id → existing session, other id → refused.
-    let again = recorder.start(Some(&req), || unreachable!()).unwrap();
-    assert!(matches!(again, StartOutcome::Existing(_)));
-    assert!(recorder.start(Some("other"), || unreachable!()).is_err());
-}
-
-#[test]
 fn level_warning_for_silent_microphone() {
     let rig = Rig::new();
     let mut s = rig.session(false);
@@ -591,6 +560,45 @@ fn video_writer_can_be_attached_and_is_finalized() {
     assert_eq!(done.tracks.len(), 2);
     assert!(s.manifest().tracks.iter().any(|t| t.kind == TrackKind::Screen && t.finalized));
     assert!(s.attach_writer(Box::new(Dummy(rig.dir.join("x"), false)), "x").is_err());
+}
+
+#[test]
+fn attached_writers_begin_at_t0() {
+    struct Begin(std::path::PathBuf, Arc<std::sync::Mutex<Vec<u64>>>);
+    impl TrackWriter for Begin {
+        fn kind(&self) -> TrackKind {
+            TrackKind::Screen
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes_written(&self) -> u64 {
+            0
+        }
+        fn media_ns(&self) -> u64 {
+            0
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn finalize(self: Box<Self>) -> std::io::Result<FinishedTrack> {
+            Ok(FinishedTrack { kind: TrackKind::Screen, path: self.0, bytes: 0, duration_ms: 0 })
+        }
+        fn begin(&mut self, t0_ns: u64) {
+            self.1.lock().unwrap().push(t0_ns);
+        }
+    }
+    let rig = Rig::new();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = rig.session(false);
+    s.attach_writer(Box::new(Begin(rig.dir.join("audio/v.part"), calls.clone())), "v").unwrap();
+    s.start().unwrap();
+    assert!(calls.lock().unwrap().is_empty(), "not while arming");
+    rig.run(&mut s, 10, 0.1);
+    assert_eq!(s.state(), RecordingState::Recording);
+    assert_eq!(*calls.lock().unwrap(), vec![s.manifest().t0_clock_ns.unwrap()], "once, with the session t0");
+    rig.run(&mut s, 50, 0.1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 #[test]

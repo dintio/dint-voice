@@ -24,6 +24,7 @@ impl<'a> TargetInfo<'a> {
 /// What a rule matches on. Patterns are case-insensitive globs with `*`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum AppMatch {
     /// macOS bundle id or Linux desktop file id, e.g. `com.apple.mail`, `com.jetbrains.*`.
     BundleId(String),
@@ -77,6 +78,7 @@ impl AppMatch {
 
 /// `pattern → mode` for automatic mode selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AppRule {
     #[serde(flatten)]
     pub when: AppMatch,

@@ -27,6 +27,7 @@ pub const BLOCKED_VISIBLE_MS: u64 = 3000;
 /// Overlay state (table "Toestanden").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OverlayState {
     /// Not dictating; hidden.
     Idle,
@@ -160,6 +161,7 @@ pub enum OverlayEvent {
 /// Buttons the overlay can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OverlayButton {
     /// Stop the dictation.
     Stop,
@@ -184,6 +186,7 @@ pub enum OverlayButton {
 /// Icon in the pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum PillIcon {
     /// Red recording dot.
     Recording,
@@ -204,6 +207,7 @@ pub enum PillIcon {
 /// Style of the balloon text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum BalloonStyle {
     /// Grey italic tentative text.
     Ghost,
@@ -215,6 +219,7 @@ pub enum BalloonStyle {
 
 /// The cursor balloon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct BalloonView {
     /// Main text.
     pub text: String,
@@ -228,6 +233,7 @@ pub struct BalloonView {
 
 /// What the overlay should render.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct OverlayView {
     /// Current state.
     pub state: OverlayState,

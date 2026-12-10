@@ -1,36 +1,10 @@
 // Typed wrappers for the onboarding commands (apps/desktop/src/onboarding.rs).
-import { invoke } from "@tauri-apps/api/core";
+import type { OnboardingState, PermissionId, PermissionStatus, RecommendedSetup } from "../gen/types";
+import { invoke } from "../ipc";
 
 /** ISO 639 language code (`en`, `nl`, `de`). Languages without translations show English text. */
 export type UiLanguage = string;
-export const ONBOARDING_RESET_EVENT = "onboarding-reset";
-
-export interface OnboardingState {
-  completedStep: number;
-  completed: boolean;
-  version: number;
-  language: UiLanguage | null;
-}
-
-export type PermissionId = "microphone" | "accessibility" | "screen" | "camera" | "notifications";
-export type PermissionState = "granted" | "denied" | "not_determined" | "unsupported";
-
-export interface PermissionStatus {
-  id: PermissionId;
-  required: boolean;
-  state: PermissionState;
-  settingsUrl: string | null;
-  needsRestart: boolean;
-}
-
-export interface RecommendedSetup {
-  tier: "low" | "medium" | "high";
-  ramGb: number;
-  live: string;
-  accurate: string;
-  alternatives: string[];
-  languages: string[];
-}
+export type { OnboardingState, PermissionId, PermissionState, PermissionStatus, RecommendedSetup } from "../gen/types";
 
 export const onboardingApi = {
   state: () => invoke<OnboardingState>("onboarding_state"),

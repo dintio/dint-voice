@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dint_secrets::{SecretRef, SecretStore, SecretString};
-use dint_store::{Store, UploadEntry};
+use dint_store::{Store, UploadEntry, keys};
 use dint_sync::{DirTarget, HttpTarget, RunReport, SyncItem, SyncPolicy, SyncTarget, UploadQueue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,10 +38,6 @@ module_commands!(
 /// Emitted with a [`SyncStatusDto`] after every run and settings change.
 pub const STATUS_EVENT: &str = "sync-status";
 
-const ENABLED_KEY: &str = "sync.enabled";
-const TARGET_KEY: &str = "sync.target";
-const FOLDER_KEY: &str = "sync.folder";
-const URL_KEY: &str = "sync.url";
 const TOKEN_ACCOUNT: &str = "sync.token";
 const INTERVAL: Duration = Duration::from_secs(60);
 /// Dictations staged per `dictations-changed` (newest first; older ones were staged before).
@@ -84,22 +80,41 @@ pub fn validate_url(raw: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-/// Sync target from settings (`get(key)` → stored JSON). `Ok(None)` = sync off or no target.
-pub fn target_spec(get: impl Fn(&str) -> Option<Value>) -> Result<Option<TargetSpec>, String> {
-    if !get(ENABLED_KEY).and_then(|v| v.as_bool()).unwrap_or(false) {
+/// The `sync.*` target settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetSettings {
+    pub enabled: bool,
+    pub target: Option<String>,
+    pub folder: Option<String>,
+    pub url: Option<String>,
+}
+
+impl TargetSettings {
+    pub fn load(store: &Store) -> Self {
+        Self {
+            enabled: store.get_or_default(&keys::SYNC_ENABLED),
+            target: store.get_or_default(&keys::SYNC_TARGET),
+            folder: store.get_or_default(&keys::SYNC_FOLDER),
+            url: store.get_or_default(&keys::SYNC_URL),
+        }
+    }
+}
+
+/// Sync target from settings. `Ok(None)` = sync off or no target.
+pub fn target_spec(s: &TargetSettings) -> Result<Option<TargetSpec>, String> {
+    if !s.enabled {
         return Ok(None);
     }
-    let text =
-        |k: &str| get(k).and_then(|v| v.as_str().map(str::trim).map(str::to_owned)).filter(|s| !s.is_empty());
-    let target = text(TARGET_KEY);
+    let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let target = text(&s.target);
     match target.as_deref() {
         None => Ok(None),
-        Some("folder") => match text(FOLDER_KEY) {
+        Some("folder") => match text(&s.folder) {
             Some(f) if Path::new(&f).is_absolute() => Ok(Some(TargetSpec::Folder(PathBuf::from(f)))),
             Some(_) => Err("the sync folder must be an absolute path".into()),
             None => Ok(None),
         },
-        Some("http") => match text(URL_KEY) {
+        Some("http") => match text(&s.url) {
             Some(u) => validate_url(&u).map(|u| Some(TargetSpec::Http(u))),
             None => Ok(None),
         },
@@ -119,10 +134,6 @@ fn build_target(spec: &TargetSpec, token: Option<String>) -> Result<Box<dyn Sync
     }
 }
 
-fn stored(store: &Store) -> impl Fn(&str) -> Option<Value> + '_ {
-    move |k| store.setting::<Value>(k).ok().flatten()
-}
-
 // --- state and worker ----------------------------------------------------------
 
 enum Msg {
@@ -134,6 +145,8 @@ enum Msg {
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncReport")]
 pub struct ReportDto {
     pub uploaded: usize,
     pub deduplicated: usize,
@@ -284,7 +297,7 @@ fn stage(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 
 fn handle(app: &AppHandle, store: &Store, msg: Msg) {
     let Some(st) = app.try_state::<SyncState>() else { return };
-    let spec = match target_spec(stored(store)) {
+    let spec = match target_spec(&TargetSettings::load(store)) {
         Ok(Some(spec)) => spec,
         Ok(None) => return,
         Err(e) => {
@@ -341,7 +354,7 @@ fn handle(app: &AppHandle, store: &Store, msg: Msg) {
         }
         Msg::Meeting(id) => {
             if queue.policy().allows(SyncItem::Meetings) {
-                match crate::meetings::export(app, &id, "json") {
+                match dint_meetings::export(store, &id, dint_meetings::Format::Json) {
                     Ok(json) => {
                         let name = format!("{id}.json");
                         match stage(&outbox(app).join("meetings"), &name, json.as_bytes()) {
@@ -425,12 +438,15 @@ fn run(app: &AppHandle, st: &SyncState, queue: &UploadQueue<'_>, target: &dyn Sy
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncEntry")]
 pub struct EntryDto {
     pub id: String,
     /// File name only (no full paths in the UI list).
     pub name: String,
     pub size: u64,
     pub offset: u64,
+    #[ts(type = "\"pending\" | \"uploading\" | \"done\" | \"failed\" | \"cancelled\"")]
     pub status: &'static str,
     pub attempts: u32,
     pub last_error: Option<String>,
@@ -455,6 +471,8 @@ impl From<UploadEntry> for EntryDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncStatus")]
 pub struct SyncStatusDto {
     pub enabled: bool,
     pub configured: bool,
@@ -469,8 +487,9 @@ fn status(app: &AppHandle) -> SyncStatusDto {
     let state = app.state::<AppState>();
     let (enabled, spec, open) = {
         let store = state.store();
-        let enabled = store.setting::<bool>(ENABLED_KEY).ok().flatten().unwrap_or(false);
-        let spec = target_spec(stored(&store));
+        let settings = TargetSettings::load(&store);
+        let enabled = settings.enabled;
+        let spec = target_spec(&settings);
         (enabled, spec, store.open_uploads().unwrap_or_default())
     };
     let (running, last_run, last_report, mut last_error) = match app.try_state::<SyncState>() {
@@ -516,9 +535,12 @@ pub async fn sync_now(app: AppHandle) -> CmdResult<SyncStatusDto> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SyncSettings")]
 pub struct SyncSettingsDto {
     pub enabled: bool,
     /// `"folder"`, `"http"` or `null`.
+    #[ts(type = "\"folder\" | \"http\" | null")]
     pub target: Option<String>,
     pub folder: Option<String>,
     pub url: Option<String>,
@@ -536,8 +558,7 @@ fn item_keys() -> impl Iterator<Item = SyncItem> {
 fn read_settings(app: &AppHandle) -> CmdResult<SyncSettingsDto> {
     let state = app.state::<AppState>();
     let store = state.store();
-    let get = stored(&store);
-    let text = |k: &str| get(k).and_then(|v| v.as_str().map(str::to_owned));
+    let s = TargetSettings::load(&store);
     let policy = SyncPolicy::from_store(&store)?;
     let items = item_keys().map(|i| (i.as_str().to_owned(), policy.allows(i))).collect();
     let has_token = app
@@ -546,10 +567,10 @@ fn read_settings(app: &AppHandle) -> CmdResult<SyncSettingsDto> {
         .and_then(|s| s.exists(&SecretRef::app(TOKEN_ACCOUNT)).ok())
         .unwrap_or(false);
     Ok(SyncSettingsDto {
-        enabled: get(ENABLED_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
-        target: text(TARGET_KEY),
-        folder: text(FOLDER_KEY),
-        url: text(URL_KEY),
+        enabled: s.enabled,
+        target: s.target,
+        folder: s.folder,
+        url: s.url,
         items,
         has_token,
     })
@@ -577,13 +598,13 @@ pub async fn set_sync_settings(app: AppHandle, settings: SyncSettingsDto) -> Cmd
     {
         let state = app.state::<AppState>();
         let store = state.store();
-        store.set_setting(ENABLED_KEY, &settings.enabled)?;
-        store.set_setting(TARGET_KEY, &target)?;
-        store.set_setting(FOLDER_KEY, &folder)?;
-        store.set_setting(URL_KEY, &url)?;
+        store.set(&keys::SYNC_ENABLED, &settings.enabled)?;
+        store.set(&keys::SYNC_TARGET, &target.map(str::to_owned))?;
+        store.set(&keys::SYNC_FOLDER, &folder.map(str::to_owned))?;
+        store.set(&keys::SYNC_URL, &url)?;
         for item in item_keys() {
-            if let Some(on) = settings.items.get(item.as_str()) {
-                store.set_setting(&format!("sync.items.{}", item.as_str()), on)?;
+            if let (Some(on), Some(key)) = (settings.items.get(item.as_str()), item.key()) {
+                store.set(key, on)?;
             }
         }
     }
@@ -604,7 +625,7 @@ pub async fn pick_sync_folder(app: AppHandle) -> CmdResult<Option<String>> {
     };
     let path = picked.into_path()?;
     let path = path.display().to_string();
-    app.state::<AppState>().store().set_setting(FOLDER_KEY, &path)?;
+    app.state::<AppState>().store().set(&keys::SYNC_FOLDER, &Some(path.clone()))?;
     Ok(Some(path))
 }
 
@@ -633,8 +654,8 @@ pub async fn test_connection(app: AppHandle) -> CmdResult<String> {
         let state = app.state::<AppState>();
         let store = state.store();
         // Test even when sync itself is still off.
-        let get = |k: &str| if k == ENABLED_KEY { Some(Value::Bool(true)) } else { stored(&store)(k) };
-        target_spec(get).map_err(CmdError::from)?
+        let settings = TargetSettings { enabled: true, ..TargetSettings::load(&store) };
+        target_spec(&settings).map_err(CmdError::from)?
     };
     let Some(spec) = spec else { return Err(CmdError::from("no sync target configured")) };
     let token = match (&spec, app.try_state::<SyncState>()) {
@@ -655,15 +676,16 @@ pub async fn test_connection(app: AppHandle) -> CmdResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use serde_json::json;
 
     use super::*;
 
     fn spec(pairs: &[(&str, Value)]) -> Result<Option<TargetSpec>, String> {
-        let map: HashMap<String, Value> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        target_spec(|k| map.get(k).cloned())
+        let store = Store::open_in_memory().unwrap();
+        for (k, v) in pairs {
+            store.set_json(dint_store::keys::find(k).unwrap(), v.clone()).unwrap();
+        }
+        target_spec(&TargetSettings::load(&store))
     }
 
     #[test]

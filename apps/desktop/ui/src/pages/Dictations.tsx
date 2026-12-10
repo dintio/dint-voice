@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { api, clock, errorText, shortTime, type DictationStatus, type SearchHit } from "../api";
+import { useTauriEvent } from "../hooks";
+import { api, type SearchHit } from "../api";
 import {
   historyApi,
   LANGUAGE_NAMES,
@@ -12,6 +12,7 @@ import {
   type VoiceMode,
 } from "../api/ai";
 import { Snippet } from "../components/Snippet";
+import { clock, errorText, shortTime } from "../utils";
 
 const PAGE = 50;
 
@@ -81,17 +82,9 @@ export function DictationsPage() {
   }, [query]);
 
   // New dictations show up without a manual refresh.
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<DictationStatus>("dictation-status", (e) => {
-      if (e.payload.state === "inserted") load(0);
-    }).then((u) => (disposed ? u() : (unlisten = u)));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [load]);
+  useTauriEvent("dictation-status", (s) => {
+    if (s.state === "inserted") load(0);
+  });
 
   const replace = (item: HistoryItem) => setItems((list) => list?.map((x) => (x.id === item.id ? item : x)) ?? null);
 

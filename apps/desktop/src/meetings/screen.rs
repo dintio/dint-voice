@@ -4,25 +4,26 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dint_capture::{FinishedTrack, RecordingSession, SharedSession, Ticker, TrackWriter, spawn_ticker};
-use dint_core::{
-    Id, MonotonicClock, RecordingClock, RecordingState as CoreState, StopReason as CoreStop,
-    TrackKind as CoreTrack,
+use dint_capture::{FinishedRecording, RecordingSession};
+use dint_core::{Id, MonotonicClock, RecordingClock, RecordingState as CoreState, TrackKind as CoreTrack};
+use dint_recording::{
+    ActiveKind, FailStage, Kind, KindAdapter, Phase, PostWork, PrepareCtx, Prepared, RecordingError,
 };
-use dint_store::{Recording, RecordingKind, RecordingState, StopReason, Store, VideoContainer, VideoFile};
+use dint_store::{Recording, RecordingKind, Store, VideoContainer, VideoFile, keys};
 use dint_video::{
-    CaptureOptions, Codec, EncodeJob, Fps, Region, TargetKind, VideoSource, VideoStream, VideoTarget,
-    VideoTrackWriter,
+    CaptureOptions, Codec, EncodeJob, Fps, Region, TargetKind, VideoSource, VideoStatsHandle, VideoStream,
+    VideoTarget, VideoTrackWriter,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 
-use super::{DEVICE_ID, Meetings, iso, lock, meter, relative_to, setting, video_dir, year_month};
+use super::{FinishedPayload, iso, lock, meter, relative_to, setting, video_dir, year_month};
 use crate::commands::{CmdError, CmdResult};
+use crate::recording::StatusPayload;
 use crate::state::AppState;
 
 #[path = "camera.rs"]
@@ -30,90 +31,12 @@ pub mod camera;
 
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 pub const STATUS_EVENT: &str = "screen-status";
+/// Emitted with a [`FinishedPayload`] when a screen recording ends.
+pub const FINISHED_EVENT: &str = "screen-finished";
 pub const PERMISSION_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 const FFMPEG_HINT: &str =
     "ffmpeg is required for screen recording. Install it with `brew install ffmpeg` and try again.";
-
-/// The screen slot in [`Meetings::screen`]. `Starting` reserves it while the
-/// capture opens and the session arms, so the mutex is never held across
-/// slow work (status queries must not wait on a start).
-pub(crate) enum ScreenSlot {
-    Starting,
-    Active(Box<ScreenRecording>),
-}
-
-/// Type of [`Meetings::screen`]'s slot.
-pub(crate) type ActiveScreen = ScreenSlot;
-
-pub(crate) struct ScreenRecording {
-    recording: Id<Recording>,
-    session: SharedSession,
-    writer: Arc<Mutex<Option<VideoTrackWriter>>>,
-    stream: Option<Box<dyn VideoStream>>,
-    ticker: Option<Ticker>,
-    stop_status: Arc<AtomicBool>,
-    encoder: String,
-    job: EncodeJob,
-}
-
-/// True while a screen recording runs or is starting.
-pub(crate) fn is_busy(app: &AppHandle) -> bool {
-    app.try_state::<Meetings>().is_some_and(|m| lock(&m.screen).is_some())
-}
-
-fn take_active(meetings: &Meetings) -> Option<ScreenRecording> {
-    let mut slot = lock(&meetings.screen);
-    match slot.take() {
-        Some(ScreenSlot::Active(a)) => Some(*a),
-        other => {
-            *slot = other;
-            None
-        }
-    }
-}
-
-/// Clears a `Starting` reservation when `start` returns early.
-struct Reservation(AppHandle);
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        let meetings = self.0.state::<Meetings>();
-        let mut slot = lock(&meetings.screen);
-        if matches!(*slot, Some(ScreenSlot::Starting)) {
-            *slot = None;
-        }
-    }
-}
-
-/// How a started session is doing, for the status loops (pure; tested).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionEnd {
-    Running,
-    /// Finished on its own (disk full, all sources lost): run the stop path.
-    Finished,
-    /// Back to Idle/Failed without finishing (arming failed): nothing to save.
-    Aborted {
-        code: &'static str,
-        message: String,
-    },
-}
-
-pub(crate) fn session_end(s: &RecordingSession) -> SessionEnd {
-    if s.finished().is_some() {
-        return SessionEnd::Finished;
-    }
-    if let Some(a) = s.aborted() {
-        return SessionEnd::Aborted { code: a.code, message: a.message.clone() };
-    }
-    match s.state() {
-        CoreState::Idle | CoreState::Failed => SessionEnd::Aborted {
-            code: "E_STATE",
-            message: format!("the recording session ended unexpectedly ({})", s.state().as_str()),
-        },
-        _ => SessionEnd::Running,
-    }
-}
 
 /// Audio offset for the mux in seconds (pure; tested): how much later the
 /// microphone timeline (`mic_t0_ns`) started than the video
@@ -176,47 +99,13 @@ pub fn output_size(
     Ok((w, h))
 }
 
-/// Shares the writer between the session (sync/pause/finalize) and the host
-/// (start timeline, pump).
-struct SharedWriter(Arc<Mutex<Option<VideoTrackWriter>>>, PathBuf);
-
-impl TrackWriter for SharedWriter {
-    fn kind(&self) -> CoreTrack {
-        CoreTrack::Screen
-    }
-    fn path(&self) -> &Path {
-        &self.1
-    }
-    fn bytes_written(&self) -> u64 {
-        lock(&self.0).as_ref().map_or(0, |w| w.bytes_written())
-    }
-    fn media_ns(&self) -> u64 {
-        lock(&self.0).as_ref().map_or(0, |w| w.media_ns())
-    }
-    fn sync(&mut self) -> std::io::Result<()> {
-        lock(&self.0).as_mut().map_or(Ok(()), |w| w.sync())
-    }
-    fn finalize(self: Box<Self>) -> std::io::Result<FinishedTrack> {
-        let w =
-            lock(&self.0).take().ok_or_else(|| std::io::Error::other("video writer already finalized"))?;
-        Box::new(w).finalize()
-    }
-    fn pause(&mut self) {
-        if let Some(w) = lock(&self.0).as_mut() {
-            w.pause();
-        }
-    }
-    fn resume(&mut self) {
-        if let Some(w) = lock(&self.0).as_mut() {
-            w.resume();
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenTarget")]
 pub struct TargetDto {
     pub id: String,
+    #[ts(type = "\"display\" | \"window\" | \"webcam\"")]
     pub kind: &'static str,
     pub name: String,
     pub app: Option<String>,
@@ -250,6 +139,8 @@ pub async fn screen_targets() -> CmdResult<Vec<TargetDto>> {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Region")]
 pub struct RegionArg {
     pub x: f64,
     pub y: f64,
@@ -263,142 +154,126 @@ pub async fn screen_start(app: AppHandle, target_id: String, region: Option<Regi
 }
 
 fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<String, String> {
-    let meetings = app.state::<Meetings>();
-    if lock(&meetings.active).is_some() {
-        return Err("A meeting is recording; stop it first".into());
+    let adapter = ScreenAdapter { app: app.clone(), target_id: target_id.to_owned(), region };
+    crate::recording::control(app)
+        .start_recording(Kind::Screen, |precheck| {
+            let info = crate::recording::controller(app).start_with(Box::new(adapter), precheck)?;
+            tracing::info!(recording = %info.recording, "screen recording started");
+            Ok(info.recording.uuid().to_string())
+        })
+        .map_err(crate::recording::message)
+}
+
+/// Builds a screen recording: ScreenCaptureKit frames into a
+/// `VideoTrackWriter` (started at the session t0 through
+/// `TrackWriter::begin`) plus the microphone in the same session.
+struct ScreenAdapter {
+    app: AppHandle,
+    target_id: String,
+    region: Option<Region>,
+}
+
+impl KindAdapter<StatusPayload> for ScreenAdapter {
+    fn kind(&self) -> Kind {
+        Kind::Screen
     }
-    if camera::is_recording() {
-        return Err("A camera recording is running; stop it first".into());
-    }
-    let reservation = {
-        let mut slot = lock(&meetings.screen);
-        if slot.is_some() {
-            return Err("A screen recording is already running".into());
+
+    fn prepare(self: Box<Self>, ctx: &PrepareCtx) -> Result<Prepared<StatusPayload>, RecordingError> {
+        let state = self.app.state::<AppState>();
+        let src = source(ctx.clock.clone())?;
+        let target = src
+            .list_targets()
+            .map_err(video_err)?
+            .into_iter()
+            .find(|t| t.id == self.target_id)
+            .ok_or("That screen or window is no longer available")?;
+        let fps = setting(&state, &keys::VIDEO_FPS).clamp(5, 60);
+        let max = max_size(&setting(&state, &keys::VIDEO_MAX_RESOLUTION));
+        let (w, h) = output_size(&target, self.region, max)?;
+        let codec = match setting(&state, &keys::VIDEO_CODEC).as_str() {
+            "hevc" => Codec::Hevc,
+            _ => Codec::H264,
+        };
+        let mut job = EncodeJob::new(w, h, Fps::new(fps)).codec(codec);
+        if let Some(kbps) = setting(&state, &keys::VIDEO_BITRATE_KBPS).filter(|k| *k > 0) {
+            job = job.bitrate_kbps(kbps);
         }
-        *slot = Some(ScreenSlot::Starting);
-        Reservation(app.clone())
-    };
-    let state = app.state::<AppState>();
-    let clock: Arc<MonotonicClock> = Arc::new(MonotonicClock::new());
-    let src = source(clock.clone())?;
-    let target = src
-        .list_targets()
-        .map_err(video_err)?
-        .into_iter()
-        .find(|t| t.id == target_id)
-        .ok_or("That screen or window is no longer available")?;
-    let fps = setting::<u32>(&state, "video.fps").unwrap_or(30).clamp(5, 60);
-    let max = max_size(&setting::<String>(&state, "video.max_resolution").unwrap_or_else(|| "1080p".into()));
-    let (w, h) = output_size(&target, region, max)?;
-    let codec = match setting::<String>(&state, "video.codec").as_deref() {
-        Some("hevc") => Codec::Hevc,
-        _ => Codec::H264,
-    };
-    let mut job = EncodeJob::new(w, h, Fps::new(fps)).codec(codec);
-    if let Some(kbps) = setting::<u32>(&state, "video.bitrate_kbps").filter(|k| *k > 0) {
-        job = job.bitrate_kbps(kbps);
-    }
-    if let Some(enc) = setting::<String>(&state, "video.encoder").filter(|e| !e.is_empty() && e != "auto") {
-        job = job.encoder(enc);
-    }
-    let encoder = dint_video::FfmpegEncoder::from_path().map_err(|_| FFMPEG_HINT.to_owned())?;
+        let enc = setting(&state, &keys::VIDEO_ENCODER);
+        if !enc.is_empty() && enc != "auto" {
+            job = job.encoder(enc);
+        }
+        let encoder = dint_video::FfmpegEncoder::from_path().map_err(|_| FFMPEG_HINT.to_owned())?;
 
-    let now = dint_core::now();
-    let rec = Recording::new(RecordingKind::Screen, DEVICE_ID);
-    let rid = rec.id.uuid().to_string();
-    let dir = video_dir(&state).join(year_month(now));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let final_path = dir.join(format!("{rid}-screen.mp4"));
-    let writer = VideoTrackWriter::create(
-        CoreTrack::Screen,
-        &final_path,
-        &job,
-        &encoder,
-        &dint_capture::real_files(),
-        clock.clone(),
-    )
-    .map_err(video_err)?;
-    let sink = writer.frame_sink();
-    let part = dint_capture::part_path(&final_path);
-    let writer = Arc::new(Mutex::new(Some(writer)));
-
-    let (min_free, keep, lost, device) = {
-        let s = state.store();
-        (
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_VIDEO).unwrap_or(500),
-            s.get(&dint_store::keys::RECORDING_PAUSE_KEEP_SOURCES_S).unwrap_or(300),
-            s.get(&dint_store::keys::RECORDING_ALL_SOURCES_LOST_S).unwrap_or(30),
-            s.setting::<Option<String>>(super::MIC_DEVICE_KEY).ok().flatten().flatten(),
+        let dir = video_dir(&state).join(year_month(dint_core::now()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let final_path = dir.join(format!("{}-screen.mp4", ctx.recording_id));
+        let writer = VideoTrackWriter::create(
+            CoreTrack::Screen,
+            &final_path,
+            &job,
+            &encoder,
+            &dint_capture::real_files(),
+            ctx.clock.clone(),
         )
-    };
-    let mut cfg = super::session_config(&rid, dir, super::lock_path(&state), min_free, keep, lost);
-    cfg.kind = dint_core::RecordingKind::Screen;
-    cfg.disk = dint_capture::DiskGuardConfig {
-        min_free_bytes: min_free.max(100) * 1024 * 1024,
-        ..dint_capture::DiskGuardConfig::video()
-    };
-    cfg.extra_bytes_per_sec = u64::from(job.bitrate_kbps.unwrap_or(6000)) * 1000 / 8;
-    let mut session = RecordingSession::new(cfg, vec![super::mic_track(device)], clock.clone())
+        .map_err(video_err)?;
+        let sink = writer.frame_sink();
+        let stats = writer.stats_handle();
+
+        let mut cfg = ctx.session_config(dir);
+        cfg.kind = dint_core::RecordingKind::Screen;
+        cfg.extra_bytes_per_sec = u64::from(job.bitrate_kbps.unwrap_or(6000)) * 1000 / 8;
+        let mut session = RecordingSession::new(
+            cfg,
+            vec![super::mic_track(ctx.settings.mic_device.clone())],
+            ctx.clock.clone(),
+        )
         .map_err(|e| e.to_string())?;
-    session
-        .attach_writer(Box::new(SharedWriter(writer.clone(), part)), "io.dint.screen-macos")
-        .map_err(|e| e.to_string())?;
-    let opts = CaptureOptions {
-        fps: Fps::new(fps),
-        show_cursor: setting::<bool>(&state, "video.show_cursor").unwrap_or(true),
-        region,
-        max_size: Some((w, h)),
-        queue_depth: 5,
-    };
-    let stream = src.start(&target, &opts, sink).map_err(video_err)?;
-    if let Err(e) = session.start() {
-        let _ = stream.stop();
-        return Err(format!("{e} ({})", e.code()));
+        session.attach_writer(Box::new(writer), "io.dint.screen-macos").map_err(|e| e.to_string())?;
+        let opts = CaptureOptions {
+            fps: Fps::new(fps),
+            show_cursor: setting(&state, &keys::VIDEO_SHOW_CURSOR),
+            region: self.region,
+            max_size: Some((w, h)),
+            queue_depth: 5,
+        };
+        let stream = src.start(&target, &opts, sink).map_err(video_err)?;
+        let encoder = job.encoder.clone().unwrap_or_else(|| codec.as_str().to_owned());
+        let active = ActiveScreen {
+            app: self.app.clone(),
+            recording: ctx.recording,
+            stats,
+            stream: Some(stream),
+            encoder,
+            job,
+        };
+        Ok(Prepared { session, active: Box::new(active) })
     }
-    {
-        let s = state.store();
-        if let Err(e) = s.start_recording(&rec) {
-            let _ = session.cancel();
-            let _ = stream.stop();
-            return Err(format!("saving recording: {e}"));
+}
+
+/// The live screen recording.
+struct ActiveScreen {
+    app: AppHandle,
+    recording: Id<Recording>,
+    stats: VideoStatsHandle,
+    stream: Option<Box<dyn VideoStream>>,
+    encoder: String,
+    job: EncodeJob,
+}
+
+impl ActiveScreen {
+    fn stop_stream(&mut self) {
+        if let Some(s) = self.stream.take()
+            && let Err(e) = s.stop()
+        {
+            tracing::warn!("stopping screen capture: {e}");
         }
     }
-    let session: SharedSession = Arc::new(Mutex::new(session));
-    let ticker = match spawn_ticker(session.clone(), Duration::from_millis(100)) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = stream.stop();
-            let _ = lock(&session).stop(CoreStop::Error);
-            let _ = state.store().finish_recording(
-                rec.id,
-                RecordingState::Failed,
-                Some(StopReason::Error),
-                0,
-                Some("E_TICKER"),
-            );
-            return Err(e.to_string());
-        }
-    };
-    let stop_status = Arc::new(AtomicBool::new(false));
-    let encoder_name = job.encoder.clone().unwrap_or_else(|| codec.as_str().to_owned());
-    *lock(&meetings.screen) = Some(ScreenSlot::Active(Box::new(ScreenRecording {
-        recording: rec.id,
-        session: session.clone(),
-        writer: writer.clone(),
-        stream: Some(stream),
-        ticker: Some(ticker),
-        stop_status: stop_status.clone(),
-        encoder: encoder_name,
-        job,
-    })));
-    drop(reservation);
-    spawn_status(app.clone(), rec.id, session, writer, stop_status);
-    tracing::info!(recording = %rec.id, "screen recording started");
-    Ok(rid)
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenStatus")]
 pub struct ScreenStatusDto {
     pub state: String,
     pub recording_id: Option<String>,
@@ -409,200 +284,98 @@ pub struct ScreenStatusDto {
     pub error: Option<String>,
 }
 
-fn status_of(
-    id: Id<Recording>,
-    session: &RecordingSession,
-    writer: &Arc<Mutex<Option<VideoTrackWriter>>>,
-) -> ScreenStatusDto {
-    let stats = lock(writer).as_ref().map(|w| w.stats());
-    ScreenStatusDto {
-        state: session.state().as_str().into(),
-        recording_id: Some(id.to_string()),
-        elapsed_ms: session.active_duration().as_millis() as u64,
-        level: session.levels().first().map(|(_, l)| meter(l.rms_dbfs)).unwrap_or(0.0),
-        paused: session.state() == CoreState::Paused,
-        dropped_frames: stats.as_ref().map_or(0, |s| s.dropped_frames),
-        error: stats.and_then(|s| s.error),
-    }
+fn phase_dto(state: &str, error: Option<&str>) -> ScreenStatusDto {
+    ScreenStatusDto { state: state.into(), error: error.map(str::to_owned), ..Default::default() }
 }
 
-fn spawn_status(
-    app: AppHandle,
-    id: Id<Recording>,
-    session: SharedSession,
-    writer: Arc<Mutex<Option<VideoTrackWriter>>>,
-    stop: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new().name("dint-screen-status".into()).spawn(move || {
-        let mut started = false;
-        while !stop.load(Ordering::SeqCst) {
-            let (dto, ended) = {
-                let mut s = lock(&session);
-                let _ = s.take_notices();
-                if !started
-                    && s.state() == CoreState::Recording
-                    && let Some(t0) = s.manifest().t0_clock_ns
-                    && let Some(w) = lock(&writer).as_mut()
-                {
-                    w.start(t0);
-                    if let Err(e) = w.spawn_pump() {
-                        tracing::warn!("video pump: {e}");
-                    }
-                    started = true;
-                }
-                (status_of(id, &s, &writer), session_end(&s))
+fn json(dto: ScreenStatusDto) -> StatusPayload {
+    StatusPayload::Screen(dto)
+}
+
+impl ActiveKind<StatusPayload> for ActiveScreen {
+    fn status(&self, s: &RecordingSession) -> StatusPayload {
+        let stats = self.stats.stats();
+        json(ScreenStatusDto {
+            state: s.state().as_str().into(),
+            recording_id: Some(self.recording.to_string()),
+            elapsed_ms: s.active_duration().as_millis() as u64,
+            level: s.levels().first().map(|(_, l)| meter(l.rms_dbfs)).unwrap_or(0.0),
+            paused: s.state() == CoreState::Paused,
+            dropped_frames: stats.dropped_frames,
+            error: stats.error,
+        })
+    }
+
+    fn phase_status(&self, phase: Phase, error: Option<&str>) -> StatusPayload {
+        json(phase_dto(phase.as_str(), error))
+    }
+
+    fn before_stop(&mut self) {
+        self.stop_stream();
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        f: &FinishedRecording,
+        _t0_ns: Option<u64>,
+    ) -> Result<PostWork<StatusPayload>, String> {
+        self.stop_stream();
+        let screen = f.tracks.iter().find(|t| t.kind == CoreTrack::Screen).cloned();
+        let mic = f.tracks.iter().find(|t| t.kind == CoreTrack::Microphone).map(|t| t.path.clone());
+        let screen = screen.ok_or("The screen track could not be saved")?;
+        let ActiveScreen { app, recording: rid, job, encoder, .. } = *self;
+        Ok(Box::new(move || {
+            let state = app.state::<AppState>();
+            let vf = VideoFile {
+                id: Id::new(),
+                recording: rid,
+                relative_path: relative_to(state.dirs.root(), &screen.path).unwrap_or_default(),
+                container: VideoContainer::Mp4,
+                codec: job.codec.as_str().into(),
+                encoder,
+                width: job.width,
+                height: job.height,
+                fps_num: job.fps.num,
+                fps_den: job.fps.den,
+                duration_ms: screen.duration_ms,
+                bytes: screen.bytes,
+                sha256: None,
+                created_at: dint_core::now(),
             };
-            match ended {
-                SessionEnd::Running => {
-                    let _ = app.emit(STATUS_EVENT, &dto);
-                }
-                SessionEnd::Finished => {
-                    let _ = app.emit(STATUS_EVENT, &dto);
-                    let _ = stop_screen(&app, CoreStop::Error);
-                    break;
-                }
-                SessionEnd::Aborted { code, message } => {
-                    abort_screen(&app, id, code, &message);
-                    break;
-                }
+            // The video timeline starts at the session t0 (the pacer is
+            // started with it), so microphone and screen share t0: no offset.
+            let muxed = save_video(
+                &state.store,
+                vf,
+                &screen.path,
+                mic.map(|mic| {
+                    let path = screen.path.clone();
+                    move || mux(&path, &mic, 0.0)
+                }),
+            );
+            if let Some(Err(e)) = muxed {
+                tracing::warn!("muxing microphone into video failed: {e}");
             }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    });
-}
-
-/// The session went back to Idle/Failed without finishing (arming failed):
-/// stop the capture, release the slot, mark the recording failed and tell the
-/// UI. Only acts while `id` is still the active recording.
-fn abort_screen(app: &AppHandle, id: Id<Recording>, code: &str, message: &str) {
-    let meetings = app.state::<Meetings>();
-    let active = {
-        let mut slot = lock(&meetings.screen);
-        match slot.take() {
-            Some(ScreenSlot::Active(a)) if a.recording == id => *a,
-            other => {
-                *slot = other;
-                return;
-            }
-        }
-    };
-    let mut active = active;
-    active.stop_status.store(true, Ordering::SeqCst);
-    if let Some(s) = active.stream.take() {
-        let _ = s.stop();
+            let _ = app.emit(STATUS_EVENT, phase_dto("idle", None));
+            let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(rid));
+            None
+        }))
     }
-    drop(active.ticker.take());
-    // Drops the encoder (ffmpeg) if the session did not already.
-    drop(lock(&active.writer).take());
-    tracing::warn!(recording = %id, code, "screen recording aborted: {message}");
-    let state = app.state::<AppState>();
-    let _ =
-        state.store().finish_recording(id, RecordingState::Failed, Some(StopReason::Error), 0, Some(code));
-    let _ = app.emit(
-        STATUS_EVENT,
-        ScreenStatusDto { state: "idle".into(), error: Some(message.to_owned()), ..Default::default() },
-    );
-    let _ = app.emit("screen-finished", serde_json::json!({ "id": id.to_string(), "error": message }));
+
+    fn fail(mut self: Box<Self>, stage: FailStage, _code: &str, message: &str) {
+        // The session dropped (or drops) the encoder; stop the capture.
+        self.stop_stream();
+        if stage == FailStage::Arming {
+            let _ = self.app.emit(FINISHED_EVENT, FinishedPayload::failed(self.recording, message));
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn screen_stop(app: AppHandle) -> CmdResult<()> {
-    stop_screen(&app, CoreStop::User).map_err(CmdError::from)
-}
-
-/// Stop a running screen or camera recording (shutdown); no-op when idle.
-pub fn stop_if_recording(app: &AppHandle) {
-    camera::stop_if_recording(app);
-    if app.try_state::<Meetings>().is_some_and(|m| matches!(*lock(&m.screen), Some(ScreenSlot::Active(_))))
-        && let Err(e) = stop_screen(app, CoreStop::User)
-    {
-        tracing::warn!("stopping screen recording at shutdown: {e}");
-    }
-}
-
-fn stop_screen(app: &AppHandle, reason: CoreStop) -> Result<(), String> {
-    let meetings = app.state::<Meetings>();
-    let Some(mut active) = take_active(&meetings) else {
-        return Err("No screen recording is running".into());
-    };
-    active.stop_status.store(true, Ordering::SeqCst);
-    if let Some(s) = active.stream.take()
-        && let Err(e) = s.stop()
-    {
-        tracing::warn!("stopping screen capture: {e}");
-    }
-    let finished = {
-        let mut s = lock(&active.session);
-        match s.finished().cloned() {
-            Some(f) => Ok(f),
-            None => s.stop(reason),
-        }
-    };
-    drop(active.ticker.take());
-    let _ = app.emit(STATUS_EVENT, ScreenStatusDto { state: "processing".into(), ..Default::default() });
-    let state = app.state::<AppState>();
-    let finished = match finished {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = state.store().finish_recording(
-                active.recording,
-                RecordingState::Failed,
-                Some(StopReason::Error),
-                0,
-                Some(e.code()),
-            );
-            return Err(e.to_string());
-        }
-    };
-    let duration_ms = finished.duration.as_millis() as u64;
-    let rec_state =
-        if finished.state == CoreState::Done { RecordingState::Done } else { RecordingState::Failed };
-    let _ = state.store().finish_recording(
-        active.recording,
-        rec_state,
-        StopReason::parse(finished.stop_reason.as_str()),
-        duration_ms,
-        None,
-    );
-    let screen = finished.tracks.iter().find(|t| t.kind == CoreTrack::Screen).cloned();
-    let mic = finished.tracks.iter().find(|t| t.kind == CoreTrack::Microphone).map(|t| t.path.clone());
-    let Some(screen) = screen else { return Err("The screen track could not be saved".into()) };
-    let root = state.dirs.root().to_path_buf();
-    let (app2, rid, job, encoder) =
-        (app.clone(), active.recording, active.job.clone(), active.encoder.clone());
-    std::thread::spawn(move || {
-        // The video timeline starts at the session t0 (the pacer is started
-        // with it), so microphone and screen share t0: no offset.
-        if let Some(mic) = mic
-            && let Err(e) = mux(&screen.path, &mic, 0.0)
-        {
-            tracing::warn!("muxing microphone into video failed: {e}");
-        }
-        let state = app2.state::<AppState>();
-        let bytes = std::fs::metadata(&screen.path).map(|m| m.len()).unwrap_or(screen.bytes);
-        let vf = VideoFile {
-            id: Id::new(),
-            recording: rid,
-            relative_path: relative_to(&root, &screen.path).unwrap_or_default(),
-            container: VideoContainer::Mp4,
-            codec: job.codec.as_str().into(),
-            encoder,
-            width: job.width,
-            height: job.height,
-            fps_num: job.fps.num,
-            fps_den: job.fps.den,
-            duration_ms: screen.duration_ms,
-            bytes,
-            sha256: dint_exec::sha256_file(&screen.path).ok(),
-            created_at: dint_core::now(),
-        };
-        if let Err(e) = state.store().insert_video_file(&vf) {
-            tracing::warn!("saving video file row: {e}");
-        }
-        let _ = app2.emit(STATUS_EVENT, ScreenStatusDto { state: "idle".into(), ..Default::default() });
-        let _ = app2.emit("screen-finished", serde_json::json!({ "id": rid.to_string() }));
-    });
-    Ok(())
+    crate::recording::control(&app)
+        .stop(Some(Kind::Screen))
+        .map_err(|e| CmdError::from(crate::recording::message(e)))
 }
 
 /// Offsets below this are treated as zero (no `-itsoffset`).
@@ -638,58 +411,108 @@ pub fn mux_args(video: &Path, audio: &Path, out: &Path, audio_offset_s: f64) -> 
     a
 }
 
+/// Temp output of [`mux`] next to `video` (removed on failure, swept at start-up).
+pub(crate) fn mux_temp(video: &Path) -> PathBuf {
+    video.with_extension("mux.mp4")
+}
+
 pub(crate) fn mux(video: &Path, audio: &Path, audio_offset_s: f64) -> Result<(), String> {
     let reg = dint_exec::ToolRegistry::new();
     let tool = dint_exec::approve_from_path("ffmpeg", "ffmpeg", None).map_err(|_| FFMPEG_HINT.to_owned())?;
     let id = tool.id.clone();
     reg.register(tool).map_err(|e| e.to_string())?;
-    let tmp = video.with_extension("mux.mp4");
-    let r = super::transcribe::run_ffmpeg(
+    let tmp = mux_temp(video);
+    let r = dint_meetings::transcribe::run_ffmpeg(
         &reg,
         &id,
         &mux_args(video, audio, &tmp, audio_offset_s),
         Duration::from_secs(3600),
-    );
-    match r {
-        Ok(()) => std::fs::rename(&tmp, video).map_err(|e| e.to_string()),
+    )
+    .and_then(|()| std::fs::rename(&tmp, video).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Save a finished video: insert its `video_files` row first (pointing at
+/// the playable fragmented MP4), then run `mux` (adds the microphone in
+/// place), then update size and hash. A mux that is interrupted (quit,
+/// crash) or fails still leaves a usable row. Returns the mux result, if a
+/// mux ran. The store lock is never held across the mux.
+pub(crate) fn save_video(
+    store: &Mutex<Store>,
+    mut vf: VideoFile,
+    path: &Path,
+    mux: Option<impl FnOnce() -> Result<(), String>>,
+) -> Option<Result<(), String>> {
+    vf.bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(vf.bytes);
+    vf.sha256 = None;
+    let (id, duration_ms) = (vf.id, vf.duration_ms);
+    let inserted = match lock(store).insert_video_file(&vf) {
+        Ok(()) => true,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+            tracing::warn!("saving video file row: {e}");
+            false
+        }
+    };
+    let muxed = mux.map(|m| m());
+    if inserted {
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(vf.bytes);
+        match dint_exec::sha256_file(path) {
+            Ok(sha) => {
+                if let Err(e) = lock(store).finalize_video_file(id, duration_ms, bytes, &sha) {
+                    tracing::warn!("updating video file row: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("hashing video file: {e}"),
+        }
+    }
+    muxed
+}
+
+/// Remove `*.mux.mp4` leftovers of muxes interrupted by a quit or crash
+/// (the video rows point at the original files).
+pub(crate) fn sweep_mux_temps(dir: &Path, depth: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 0 {
+                sweep_mux_temps(&path, depth - 1);
+            }
+        } else if path.to_string_lossy().ends_with(".mux.mp4") {
+            tracing::info!(path = %path.display(), "removing an interrupted mux");
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
 
 #[tauri::command]
 pub async fn screen_pause(app: AppHandle, paused: bool) -> CmdResult<()> {
-    let meetings = app.state::<Meetings>();
-    let session = match lock(&meetings.screen).as_ref() {
-        Some(ScreenSlot::Active(a)) => a.session.clone(),
-        _ => return Err(CmdError::from("No screen recording is running")),
-    };
-    let mut s = lock(&session);
-    let r = if paused { s.pause() } else { s.resume() };
-    r.map_err(CmdError::from)
+    crate::recording::control(&app)
+        .pause(Some(Kind::Screen), paused)
+        .map_err(|e| CmdError::from(crate::recording::message(e)))
 }
 
-/// Async so it never runs on the main thread; the slot lock is released
-/// before the session lock is taken.
+/// Async so it never runs on the main thread; never waits on a start.
 #[tauri::command]
-pub async fn screen_status(meetings: State<'_, Meetings>) -> CmdResult<ScreenStatusDto> {
-    let (id, session, writer) = match lock(&meetings.screen).as_ref() {
-        Some(ScreenSlot::Active(a)) => (a.recording, a.session.clone(), a.writer.clone()),
-        Some(ScreenSlot::Starting) => {
-            return Ok(ScreenStatusDto { state: "arming".into(), ..Default::default() });
-        }
-        None => return Ok(ScreenStatusDto { state: "idle".into(), ..Default::default() }),
-    };
-    Ok(status_of(id, &lock(&session), &writer))
+pub async fn screen_status(app: AppHandle) -> CmdResult<ScreenStatusDto> {
+    Ok(match crate::recording::controller(&app).status(Kind::Screen) {
+        Ok(Some(v)) => v.screen().unwrap_or_else(|| phase_dto("idle", None)),
+        Ok(None) => phase_dto("idle", None),
+        Err(phase) => phase_dto(phase.as_str(), None),
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ScreenRecording")]
 pub struct RecordingDto {
     pub id: String,
     /// `screen` or `camera`.
+    #[ts(type = "\"screen\" | \"camera\"")]
     pub kind: &'static str,
     pub started_at: String,
     pub duration_ms: u64,
@@ -773,10 +596,7 @@ pub async fn transcribe_recording(app: AppHandle, id: String) -> CmdResult<Strin
 
 #[tauri::command]
 pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()> {
-    let meetings = app.state::<Meetings>();
-    if matches!(lock(&meetings.screen).as_ref(), Some(ScreenSlot::Active(a)) if a.recording.to_string() == id)
-        || camera::active_id().is_some_and(|a| a == id)
-    {
+    if crate::recording::is_active_recording(&app, &id) {
         return Err("Stop the recording before deleting it".into());
     }
     let (video, mic) = recording_paths(&app.state::<AppState>(), &id)?;
@@ -822,6 +642,8 @@ static PICK_WINDOW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the matching pixels.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "PickedRegion")]
 pub struct PickedRegionDto {
     pub x: f64,
     pub y: f64,
@@ -1024,6 +846,89 @@ mod tests {
         assert_eq!(max_size("native"), None);
     }
 
+    fn video_row(rid: Id<Recording>) -> VideoFile {
+        VideoFile {
+            id: Id::new(),
+            recording: rid,
+            relative_path: "video/2026/12/x-screen.mp4".into(),
+            container: VideoContainer::Mp4,
+            codec: "h264".into(),
+            encoder: "test".into(),
+            width: 2,
+            height: 2,
+            fps_num: 30,
+            fps_den: 1,
+            duration_ms: 1500,
+            bytes: 0,
+            sha256: None,
+            created_at: dint_core::now(),
+        }
+    }
+
+    fn store_with_recording() -> (Mutex<Store>, Id<Recording>) {
+        let store = Store::open_in_memory().unwrap();
+        let rec = Recording::new(RecordingKind::Screen, "desktop");
+        store.start_recording(&rec).unwrap();
+        (Mutex::new(store), rec.id)
+    }
+
+    #[test]
+    fn video_row_exists_before_the_mux_and_is_updated_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x-screen.mp4");
+        std::fs::write(&path, b"fmp4").unwrap();
+        let (store, rid) = store_with_recording();
+        let r = save_video(
+            &store,
+            video_row(rid),
+            &path,
+            Some(|| {
+                // An interrupted mux (quit) would stop here: the row is already usable.
+                let rows = lock(&store).video_files(rid).unwrap();
+                assert_eq!(rows.len(), 1, "row inserted before the mux");
+                assert_eq!(rows[0].bytes, 4, "row points at the fMP4");
+                std::fs::write(&path, b"muxed mp4").map_err(|e| e.to_string())
+            }),
+        );
+        assert_eq!(r, Some(Ok(())));
+        let rows = lock(&store).video_files(rid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].bytes, rows[0].duration_ms), (9, 1500), "size updated after the mux");
+        assert_eq!(rows[0].sha256, dint_exec::sha256_file(&path).ok());
+    }
+
+    #[test]
+    fn failed_mux_keeps_the_row_on_the_fmp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x-screen.mp4");
+        std::fs::write(&path, b"fmp4").unwrap();
+        let (store, rid) = store_with_recording();
+        let r = save_video(&store, video_row(rid), &path, Some(|| Err("ffmpeg missing".to_owned())));
+        assert_eq!(r, Some(Err("ffmpeg missing".to_owned())));
+        let rows = lock(&store).video_files(rid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bytes, 4);
+        assert!(rows[0].sha256.is_some());
+        // Without a microphone nothing is muxed, the row is still saved.
+        let (store, rid) = store_with_recording();
+        assert_eq!(save_video(&store, video_row(rid), &path, None::<fn() -> Result<(), String>>), None);
+        assert_eq!(lock(&store).video_files(rid).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_mux_temps_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let month = dir.path().join("2026/12");
+        std::fs::create_dir_all(&month).unwrap();
+        let video = month.join("x-screen.mp4");
+        std::fs::write(&video, b"v").unwrap();
+        std::fs::write(mux_temp(&video), b"partial").unwrap();
+        assert!(mux_temp(&video).to_string_lossy().ends_with("x-screen.mux.mp4"));
+        sweep_mux_temps(dir.path(), 2);
+        assert!(video.is_file(), "the video stays");
+        assert!(!mux_temp(&video).exists(), "the temp is gone");
+    }
+
     #[test]
     fn mux_copies_video_and_encodes_aac() {
         let args =
@@ -1060,29 +965,6 @@ mod tests {
         assert_eq!(offset_arg(d).unwrap().0, "-0.120");
         assert!(offset_arg(0.0004).is_none());
         assert!(offset_arg(f64::NAN).is_none());
-    }
-
-    #[test]
-    fn session_end_detects_aborted_arming() {
-        use dint_capture::testing::ScriptedSource;
-        use dint_capture::{SessionConfig, TrackSpec};
-        let dir = tempfile::tempdir().unwrap();
-        let clock = dint_core::FakeClock::new(1_000_000_000);
-        let mic = ScriptedSource::new(dint_core::Track::Microphone, &[("builtin", true)]);
-        let mut cfg = SessionConfig::new("r1", dir.path().join("a"), dir.path().join("lock"));
-        cfg.sample_rate = 1000;
-        let tracks = vec![TrackSpec::new(CoreTrack::Microphone, "mic", Arc::new(mic.clone()))];
-        let mut s = RecordingSession::new(cfg, tracks, Arc::new(clock.clone())).unwrap();
-        assert!(matches!(session_end(&s), SessionEnd::Aborted { code: "E_STATE", .. }), "idle = ended");
-        s.start().unwrap();
-        assert_eq!(session_end(&s), SessionEnd::Running);
-        mic.hang();
-        clock.advance_ms(10_000);
-        assert!(s.tick().is_err());
-        match session_end(&s) {
-            SessionEnd::Aborted { code, .. } => assert_eq!(code, "E_ARM_TIMEOUT"),
-            other => panic!("unexpected {other:?}"),
-        }
     }
 
     #[test]

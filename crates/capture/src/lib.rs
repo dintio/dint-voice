@@ -50,12 +50,13 @@ pub use manifest::{
 };
 pub use mic::CpalMicrophone;
 pub use session::{
-    AfterWake, FinishedRecording, IdlePolicy, PowerEvent, Recorder, RecordingSession, SessionAbort,
-    SessionConfig, SessionNotice, SharedSession, StartOutcome, Ticker, TrackSpec, spawn_ticker,
+    AfterWake, FinishedRecording, IdlePolicy, PowerEvent, RecordingSession, SessionAbort, SessionConfig,
+    SessionNotice, SharedSession, Ticker, TrackSpec, spawn_ticker,
 };
 pub use source::{OpenedSource, PlainSource, SessionSource, SourceEvent, SourceEventSink, choose_device};
 pub use system::{
-    SYSTEM_SOURCE_ID, SystemAudioStatus, request_system_audio_permission, system_audio_source,
+    SYSTEM_SOURCE_ID, SystemAudioStatus, request_screen_recording, request_system_audio_permission,
+    screen_recording_permitted, system_audio_needs_prompt, system_audio_needs_restart, system_audio_source,
     system_audio_status,
 };
 pub use watcher::{DeviceChange, DeviceWatcher};

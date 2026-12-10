@@ -9,7 +9,12 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# TypeScript bindings for the desktop IPC contract (`ts_rs::TS` derives).
+ts = ["dep:ts-rs"]
+
 [dependencies]
+ts-rs = { workspace = true, optional = true }
 serde.workspace = true
 os_info = { version = "3.15", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }

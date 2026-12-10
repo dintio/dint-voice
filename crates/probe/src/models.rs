@@ -11,6 +11,7 @@ use crate::{Arch, OsFamily, SystemProfile};
 /// Hardware tier derived from RAM (and Apple Silicon unified memory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum ModelTier {
     /// < 8 GB RAM: small models only.
     Low,
@@ -22,6 +23,7 @@ pub enum ModelTier {
 
 /// Recommended models for a profile, best first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ModelRecommendation {
     pub tier: ModelTier,
     /// Model for live dictation (streaming).

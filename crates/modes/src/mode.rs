@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Name in the two UI languages.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LocalizedName {
     pub en: String,
     pub nl: String,
@@ -69,6 +70,7 @@ impl<'de> Deserialize<'de> for Language {
 /// How and when the text is inserted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum InsertMode {
     /// Type committed text while speaking.
     Live,
@@ -84,6 +86,7 @@ pub enum InsertMode {
 /// What follows the inserted text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Trailing {
     #[default]
     Space,
@@ -94,6 +97,7 @@ pub enum Trailing {
 /// Tone within a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Style {
     Formal,
     Casual,
@@ -101,12 +105,14 @@ pub enum Style {
 
 /// One `text-processor` step and its parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ProcessorConfig {
     /// Plugin/capability id, e.g. `io.dint.normalize`.
     pub id: String,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
     pub params: toml::Table,
 }
 
@@ -127,6 +133,7 @@ impl ProcessorConfig {
 
 /// LLM step of a mode (C3). `None` provider/model = the global `llm.tasks.cleanup` choice.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LlmStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -139,6 +146,7 @@ pub struct LlmStep {
 /// Insert behaviour.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct InsertConfig {
     pub mode: InsertMode,
     pub trailing: Trailing,
@@ -148,6 +156,7 @@ pub struct InsertConfig {
 
 /// A bundle of settings for one kind of text (06-voice "Spraakmodi").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct VoiceMode {
     /// Stable slug, e.g. `email`.
     pub id: String,
@@ -155,6 +164,7 @@ pub struct VoiceMode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub language: Language,
     /// Optional other STT engine/model for this mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]

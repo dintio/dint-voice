@@ -27,15 +27,16 @@ pub enum OverlayAnchor {
     TopRight,
 }
 
-/// Push-to-talk behaviour of the dictation shortcut.
+/// Push-to-talk behaviour of the dictation shortcut (same variants as
+/// `dint_dictation::ShortcutMode`; unknown stored values read as `Hold`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortcutMode {
+    /// Record while the shortcut is held.
     #[default]
     Hold,
+    /// Press once to start, again to stop.
     Toggle,
-    DoubleTap,
-    HandsFree,
 }
 
 /// What to do after the computer wakes during a recording (07-video-reliability).
@@ -98,12 +99,38 @@ pub struct LlmTaskConfig {
     pub fallback: Vec<String>,
 }
 
-/// LLM tasks with their own model choice (C3).
-pub const LLM_TASKS: [&str; 4] = ["cleanup", "screenfix", "summary", "command"];
+/// `notifications.quiet_hours`: minutes after midnight (local time), both `< 1440`.
+/// Start after end means the window spans midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct QuietHours {
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
 
-/// Notification kinds that can be switched off one by one (04-tauri-ops).
-pub const NOTIFICATION_KINDS: [&str; 8] =
-    ["dictation", "meeting", "recording", "processing", "update", "sync", "call_detected", "storage"];
+/// LLM tasks with their own model choice (C3), as used by apps/desktop.
+pub const LLM_TASKS: [&str; 3] = ["cleanup", "autocorrect", "summary"];
+
+/// Notification kinds that can be switched off one by one
+/// (`notifications.<kind>.enabled`; same list as `dint_notify::NotificationKind::KEYS`).
+pub const NOTIFICATION_KINDS: [&str; 9] = [
+    "recording_started",
+    "recording_stopped",
+    "transcript_ready",
+    "corrected",
+    "consent_reminder",
+    "call_detected",
+    "sync_done",
+    "error",
+    "update_available",
+];
+
+/// Default of [`SHORTCUTS_QUICK`]; avoids Spotlight (cmd+space) and the
+/// input-source switcher (ctrl+space) on every platform.
+pub const QUICK_SHORTCUT_DEFAULT: &str = "ctrl+alt+d";
+/// Default of [`LLM_CLIPROXY_BASE_URL`] (a local CLIProxyAPI).
+pub const CLIPROXY_DEFAULT_BASE: &str = "http://127.0.0.1:8317";
 
 // --- helpers for defaults ------------------------------------------------
 
@@ -123,24 +150,18 @@ fn s(v: &str) -> String {
     v.to_owned()
 }
 
-fn default_dictate_shortcut() -> String {
-    s(if cfg!(target_os = "macos") { "right_option" } else { "right_ctrl" })
-}
+// --- shortcuts (01-tauri-shell) --------------------------------------------
+// The dictation shortcut is `dictation.shortcut` (see below).
 
-// --- shortcuts / hotkey (01-tauri-shell, 02-tauri-data) -------------------
-
-/// 02-tauri-data name for the dictation hotkey; see also [`SHORTCUTS_DICTATE`].
-pub static HOTKEY_DICTATE: SettingKey<String> =
-    SettingKey::device("hotkey.dictate", default_dictate_shortcut);
-pub static SHORTCUTS_DICTATE: SettingKey<String> =
-    SettingKey::device("shortcuts.dictate", default_dictate_shortcut);
-pub static SHORTCUTS_DICTATE_MODE: SettingKey<ShortcutMode> =
-    SettingKey::device("shortcuts.dictate_mode", ShortcutMode::default);
 pub static SHORTCUTS_HOLD_THRESHOLD_MS: SettingKey<u32> =
     SettingKey::device("shortcuts.hold_threshold_ms", || 250);
 pub static SHORTCUTS_COMMAND: SettingKey<Option<String>> = SettingKey::device("shortcuts.command", none);
 pub static SHORTCUTS_FIX: SettingKey<Option<String>> = SettingKey::device("shortcuts.fix", none);
+/// Starts or stops a meeting. Missing or `""` = off (no default, to avoid clashes).
 pub static SHORTCUTS_MEETING: SettingKey<Option<String>> = SettingKey::device("shortcuts.meeting", none);
+/// Opens the quick-action popup; `""` = off.
+pub static SHORTCUTS_QUICK: SettingKey<String> =
+    SettingKey::device("shortcuts.quick", || s(QUICK_SHORTCUT_DEFAULT));
 pub static SHORTCUTS_MODE_CYCLE: SettingKey<Option<String>> =
     SettingKey::device("shortcuts.mode_cycle", none);
 pub static SHORTCUTS_LANGUAGE_CYCLE: SettingKey<Option<String>> =
@@ -153,13 +174,18 @@ pub static SHORTCUTS_BACKEND: SettingKey<String> = SettingKey::device("shortcuts
 pub static AUTOSTART_ENABLED: SettingKey<bool> = SettingKey::device("autostart.enabled", no);
 pub static APP_START_HIDDEN: SettingKey<bool> = SettingKey::device("app.start_hidden", yes);
 pub static APP_KEEP_RUNNING_IN_TRAY: SettingKey<bool> = SettingKey::user("app.keep_running_in_tray", yes);
+/// Total budget for a clean quit: recordings (stop + mux, up to 10 s), then
+/// the dictation engine and plugins (about 2 s each).
 pub static LIFECYCLE_SHUTDOWN_TIMEOUT_MS: SettingKey<u32> =
-    SettingKey::device("lifecycle.shutdown_timeout_ms", || 5000);
+    SettingKey::device("lifecycle.shutdown_timeout_ms", || 15_000);
 pub static LIFECYCLE_CONFIRM_QUIT_DURING_MEETING: SettingKey<bool> =
     SettingKey::user("lifecycle.confirm_quit_during_meeting", yes);
 pub static UPDATES_AUTO_CHECK: SettingKey<bool> = SettingKey::device("updates.auto_check", yes);
 pub static UI_THEME: SettingKey<Theme> = SettingKey::user("ui.theme", Theme::default);
 pub static ONBOARDING_COMPLETED_STEP: SettingKey<u32> = SettingKey::device("onboarding.completed_step", || 0);
+pub static ONBOARDING_COMPLETED: SettingKey<bool> = SettingKey::device("onboarding.completed", no);
+/// UI language (ISO 639 code); `None` = pick from the OS languages.
+pub static UI_LANGUAGE: SettingKey<Option<String>> = SettingKey::user("ui.language", none);
 
 // --- overlay and windows (01-tauri-shell, 05-windows) ---------------------
 
@@ -168,6 +194,8 @@ pub static OVERLAY_ANCHOR: SettingKey<OverlayAnchor> =
 pub static OVERLAY_OFFSET: SettingKey<serde_json::Value> =
     SettingKey::device("overlay.offset", || serde_json::json!({ "x": 0, "y": 8 }));
 pub static OVERLAY_HIDE_FROM_CAPTURE: SettingKey<bool> = SettingKey::device("overlay.hide_from_capture", yes);
+/// Show the recording overlay at all.
+pub static OVERLAY_ENABLED: SettingKey<bool> = SettingKey::user("overlay.enabled", yes);
 
 /// Per-display overlay offset, `overlay.offset.<display-uuid>`.
 pub fn overlay_offset(display: &str) -> SettingKey<Option<serde_json::Value>> {
@@ -210,6 +238,12 @@ pub static CLIPBOARD_PASTE_SHORTCUT: SettingKey<String> =
 pub static NOTIFICATIONS_SHOW_TEXT: SettingKey<bool> = SettingKey::user("notifications.show_text", no);
 pub static NOTIFICATIONS_RESPECT_QUIET: SettingKey<bool> =
     SettingKey::user("notifications.respect_quiet", yes);
+/// Banners for dictation start/stop (off: dictation has the overlay).
+pub static NOTIFICATIONS_DICTATION_BANNERS: SettingKey<bool> =
+    SettingKey::user("notifications.dictation_banners", no);
+/// `None` = no quiet hours.
+pub static NOTIFICATIONS_QUIET_HOURS: SettingKey<Option<QuietHours>> =
+    SettingKey::user("notifications.quiet_hours", none);
 
 /// `notifications.<kind>.enabled` (default on).
 pub fn notification_enabled(kind: &str) -> SettingKey<bool> {
@@ -221,12 +255,13 @@ pub fn notification_enabled(kind: &str) -> SettingKey<bool> {
 pub static DICTATION_MODE: SettingKey<String> = SettingKey::user("dictation.mode", || s("live"));
 pub static DICTATION_AUTO_STOP_MS: SettingKey<u32> = SettingKey::user("dictation.auto_stop_ms", || 2000);
 pub static DICTATION_TRIM_SILENCE: SettingKey<bool> = SettingKey::user("dictation.trim_silence", yes);
-/// Keys already used by apps/desktop (kept so its settings migrate to typed access).
+/// Local speech model id; `None` = the engine's default model (`dint_engine::default_model_id`).
 pub static DICTATION_MODEL: SettingKey<Option<String>> = SettingKey::device("dictation.model", none);
 pub static DICTATION_LIVE: SettingKey<bool> = SettingKey::user("dictation.live", yes);
 pub static DICTATION_LANGUAGES: SettingKey<Vec<String>> = SettingKey::user("dictation.languages", empty);
-pub static DICTATION_SHORTCUT: SettingKey<Option<serde_json::Value>> =
-    SettingKey::device("dictation.shortcut", none);
+/// Push-to-talk binding (`dint_shortcuts` syntax).
+pub static DICTATION_SHORTCUT: SettingKey<String> =
+    SettingKey::device("dictation.shortcut", || s(dint_core::DEFAULT_DICTATION_SHORTCUT));
 pub static DICTATION_SHORTCUT_MODE: SettingKey<ShortcutMode> =
     SettingKey::device("dictation.shortcut_mode", ShortcutMode::default);
 
@@ -237,8 +272,6 @@ pub static LANGUAGE_MIN_CONFIDENCE: SettingKey<f64> = SettingKey::user("language
 pub static LANGUAGE_APP_LOCKS: SettingKey<BTreeMap<String, String>> =
     SettingKey::user("language.app_locks", BTreeMap::new);
 
-pub static AUDIO_DEVICE: SettingKey<Option<String>> = SettingKey::device("audio.device", none);
-pub static AUDIO_DEVICE_NAME: SettingKey<Option<String>> = SettingKey::device("audio.device_name", none);
 pub static AUDIO_NOISE_SUPPRESSION: SettingKey<bool> = SettingKey::user("audio.noise_suppression", no);
 pub static AUDIO_ARCHIVE_CODEC: SettingKey<ArchiveCodec> =
     SettingKey::user("audio.archive_codec", ArchiveCodec::default);
@@ -259,8 +292,16 @@ pub static TTS_RATE: SettingKey<f64> = SettingKey::user("tts.rate", || 1.0);
 
 // --- speech-to-text (06-voice) -------------------------------------------
 
-pub static STT_ENGINE: SettingKey<String> =
-    SettingKey::user("stt.engine", || s("io.dint.transcribe-cpp/local"));
+/// `"local"` (built-in engine) or `"cloud"` (`stt.cloud` provider, needs consent).
+pub static STT_ENGINE: SettingKey<String> = SettingKey::user("stt.engine", || s("local"));
+/// Cloud speech provider (`openai`, `groq`, ...).
+pub static STT_CLOUD: SettingKey<String> = SettingKey::user("stt.cloud", || s("openai"));
+pub static STT_CLOUD_MODEL: SettingKey<String> = SettingKey::user("stt.cloud_model", || s("whisper-1"));
+/// Custom endpoint for the cloud speech provider; `""` = provider default.
+pub static STT_BASE_URL: SettingKey<String> = SettingKey::user("stt.base_url", String::new);
+/// Consent to send audio to the cloud. Device-scoped on purpose: sync never
+/// turns on cloud transcription on another computer.
+pub static STT_CLOUD_CONSENT: SettingKey<bool> = SettingKey::device("stt.cloud_consent", no);
 pub static STT_MODEL: SettingKey<Option<String>> = SettingKey::device("stt.model", none);
 pub static STT_LIVE_MODEL: SettingKey<Option<String>> = SettingKey::device("stt.live_model", none);
 pub static STT_FALLBACK: SettingKey<Vec<String>> = SettingKey::user("stt.fallback", empty);
@@ -274,11 +315,25 @@ pub fn stt_provider_base_url(id: &str) -> SettingKey<Option<String>> {
 
 // --- LLM (06-voice) -------------------------------------------------------
 
+/// Default LLM provider (`none` = no AI cleanup).
+pub static LLM_PROVIDER: SettingKey<String> = SettingKey::user("llm.provider", || s("none"));
+/// Custom endpoint; `""` = provider default.
+pub static LLM_BASE_URL: SettingKey<String> = SettingKey::user("llm.base_url", String::new);
+pub static LLM_MODEL: SettingKey<String> = SettingKey::user("llm.model", String::new);
+/// A CLIProxyAPI runs on this computer (device-scoped).
+pub static LLM_CLIPROXY_ENABLED: SettingKey<bool> = SettingKey::device("llm.cliproxy.enabled", no);
+pub static LLM_CLIPROXY_BASE_URL: SettingKey<String> =
+    SettingKey::device("llm.cliproxy.base_url", || s(CLIPROXY_DEFAULT_BASE));
+/// Never send text or audio to a cloud service. Device-scoped (like
+/// `stt.cloud_consent`): a privacy choice made on one computer must not
+/// switch cloud use on or off on another.
+pub static PRIVACY_LOCAL_ONLY: SettingKey<bool> = SettingKey::device("privacy.local_only", no);
+
 pub static LLM_CLEANUP_BUDGET_MS: SettingKey<u32> = SettingKey::user("llm.cleanup.budget_ms", || 2500);
 pub static LLM_CLEANUP_MAX_LENGTH_CHANGE: SettingKey<f64> =
     SettingKey::user("llm.cleanup.max_length_change", || 0.4);
 
-/// `llm.tasks.<task>` with task one of [`LLM_TASKS`]; `None` = no LLM.
+/// `llm.tasks.<task>` with task one of [`LLM_TASKS`]; `None` = use the default provider.
 pub fn llm_task(task: &str) -> SettingKey<Option<LlmTaskConfig>> {
     SettingKey::dynamic(format!("llm.tasks.{task}"), none, Scope::User)
 }
@@ -293,6 +348,10 @@ pub fn llm_provider(id: &str) -> SettingKey<Option<LlmProviderConfig>> {
 pub static SYNC_ENABLED: SettingKey<bool> = SettingKey::device("sync.enabled", no);
 /// Configured target (e.g. `dir:/Users/me/Nextcloud/Dint`, `https://server/files/`). `None` = no uploads at all.
 pub static SYNC_TARGET: SettingKey<Option<String>> = SettingKey::device("sync.target", none);
+/// Absolute folder for `sync.target = "folder"`.
+pub static SYNC_FOLDER: SettingKey<Option<String>> = SettingKey::device("sync.folder", none);
+/// Server URL for `sync.target = "http"` (https, or http on loopback/LAN).
+pub static SYNC_URL: SettingKey<Option<String>> = SettingKey::device("sync.url", none);
 pub static SYNC_ITEMS_VOCABULARY: SettingKey<bool> = SettingKey::user("sync.items.vocabulary", yes);
 pub static SYNC_ITEMS_MODES: SettingKey<bool> = SettingKey::user("sync.items.modes", yes);
 pub static SYNC_ITEMS_PREFERENCES: SettingKey<bool> = SettingKey::user("sync.items.preferences", yes);
@@ -309,7 +368,12 @@ pub static SYNC_CHUNK_BYTES: SettingKey<u64> = SettingKey::device("sync.chunk_by
 
 pub static VIDEO_MAX_RESOLUTION: SettingKey<String> = SettingKey::user("video.max_resolution", || s("1080p"));
 pub static VIDEO_FPS: SettingKey<u32> = SettingKey::user("video.fps", || 30);
-pub static VIDEO_BITRATE_KBPS: SettingKey<u32> = SettingKey::user("video.bitrate_kbps", || 4000);
+/// `"h264"` or `"hevc"`.
+pub static VIDEO_CODEC: SettingKey<String> = SettingKey::user("video.codec", || s("h264"));
+/// Screen bitrate; `None` (or 0) = quality-based (CRF).
+pub static VIDEO_BITRATE_KBPS: SettingKey<Option<u32>> = SettingKey::user("video.bitrate_kbps", none);
+pub static VIDEO_CAMERA_BITRATE_KBPS: SettingKey<u32> =
+    SettingKey::user("video.camera_bitrate_kbps", || 2500);
 pub static VIDEO_ENCODER: SettingKey<String> = SettingKey::device("video.encoder", || s("auto"));
 pub static VIDEO_SHOW_CURSOR: SettingKey<bool> = SettingKey::user("video.show_cursor", yes);
 pub static VIDEO_WEBCAM_DEVICE: SettingKey<Option<String>> = SettingKey::device("video.webcam.device", none);
@@ -331,6 +395,9 @@ pub static RECORDING_AFTER_WAKE: SettingKey<AfterWake> =
     SettingKey::user("recording.after_wake", AfterWake::default);
 pub static RECORDING_PAUSE_KEEP_SOURCES_S: SettingKey<u32> =
     SettingKey::user("recording.pause_keep_sources_s", || 300);
+/// Microphone id for dictation and meetings; `None` = system default.
+pub static RECORDING_MIC_DEVICE: SettingKey<Option<String>> =
+    SettingKey::device("recording.mic_device", none);
 /// Record the system-audio track ("Others") in meetings when available.
 pub static RECORDING_SYSTEM_AUDIO: SettingKey<bool> = SettingKey::device("recording.system_audio", yes);
 /// Draft transcript while a meeting records.
@@ -370,13 +437,11 @@ pub fn plugin_setting(plugin_id: &str, field: &str) -> SettingKey<Option<serde_j
 
 /// All fixed keys (dynamic keys are not listed).
 pub static ALL: &[&dyn AnySettingKey] = &[
-    &HOTKEY_DICTATE,
-    &SHORTCUTS_DICTATE,
-    &SHORTCUTS_DICTATE_MODE,
     &SHORTCUTS_HOLD_THRESHOLD_MS,
     &SHORTCUTS_COMMAND,
     &SHORTCUTS_FIX,
     &SHORTCUTS_MEETING,
+    &SHORTCUTS_QUICK,
     &SHORTCUTS_MODE_CYCLE,
     &SHORTCUTS_LANGUAGE_CYCLE,
     &SHORTCUTS_BACKEND,
@@ -388,9 +453,12 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &UPDATES_AUTO_CHECK,
     &UI_THEME,
     &ONBOARDING_COMPLETED_STEP,
+    &ONBOARDING_COMPLETED,
+    &UI_LANGUAGE,
     &OVERLAY_ANCHOR,
     &OVERLAY_OFFSET,
     &OVERLAY_HIDE_FROM_CAPTURE,
+    &OVERLAY_ENABLED,
     &WINDOW_MAIN,
     &WINDOW_MEETING,
     &WINDOW_TRANSCRIPT,
@@ -405,6 +473,8 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &CLIPBOARD_PASTE_SHORTCUT,
     &NOTIFICATIONS_SHOW_TEXT,
     &NOTIFICATIONS_RESPECT_QUIET,
+    &NOTIFICATIONS_DICTATION_BANNERS,
+    &NOTIFICATIONS_QUIET_HOURS,
     &DICTATION_MODE,
     &DICTATION_AUTO_STOP_MS,
     &DICTATION_TRIM_SILENCE,
@@ -416,8 +486,6 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &LANGUAGE_ENABLED,
     &LANGUAGE_MIN_CONFIDENCE,
     &LANGUAGE_APP_LOCKS,
-    &AUDIO_DEVICE,
-    &AUDIO_DEVICE_NAME,
     &AUDIO_NOISE_SUPPRESSION,
     &AUDIO_ARCHIVE_CODEC,
     &AUDIO_OPUS_BITRATE_DICTATION,
@@ -430,14 +498,26 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &TTS_VOICE,
     &TTS_RATE,
     &STT_ENGINE,
+    &STT_CLOUD,
+    &STT_CLOUD_MODEL,
+    &STT_BASE_URL,
+    &STT_CLOUD_CONSENT,
     &STT_MODEL,
     &STT_LIVE_MODEL,
     &STT_FALLBACK,
     &STT_FALLBACK_ALLOW_CLOUD,
+    &LLM_PROVIDER,
+    &LLM_BASE_URL,
+    &LLM_MODEL,
+    &LLM_CLIPROXY_ENABLED,
+    &LLM_CLIPROXY_BASE_URL,
+    &PRIVACY_LOCAL_ONLY,
     &LLM_CLEANUP_BUDGET_MS,
     &LLM_CLEANUP_MAX_LENGTH_CHANGE,
     &SYNC_ENABLED,
     &SYNC_TARGET,
+    &SYNC_FOLDER,
+    &SYNC_URL,
     &SYNC_ITEMS_VOCABULARY,
     &SYNC_ITEMS_MODES,
     &SYNC_ITEMS_PREFERENCES,
@@ -449,7 +529,9 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &SYNC_CHUNK_BYTES,
     &VIDEO_MAX_RESOLUTION,
     &VIDEO_FPS,
+    &VIDEO_CODEC,
     &VIDEO_BITRATE_KBPS,
+    &VIDEO_CAMERA_BITRATE_KBPS,
     &VIDEO_ENCODER,
     &VIDEO_SHOW_CURSOR,
     &VIDEO_WEBCAM_DEVICE,
@@ -460,6 +542,7 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &VIDEO_MACOS_SYSTEM_AUDIO_VIA_SCK,
     &RECORDING_AFTER_WAKE,
     &RECORDING_PAUSE_KEEP_SOURCES_S,
+    &RECORDING_MIC_DEVICE,
     &RECORDING_SYSTEM_AUDIO,
     &MEETINGS_LIVE_TRANSCRIPT,
     &MEETINGS_DIARIZE,
@@ -523,10 +606,74 @@ mod tests {
     fn device_keys_never_sync() {
         assert_eq!(scope_of("window.main"), Scope::Device);
         assert_eq!(scope_of("window.unknown"), Scope::Device);
-        assert_eq!(scope_of("audio.device"), Scope::Device);
-        assert_eq!(scope_of("shortcuts.dictate"), Scope::Device);
+        assert_eq!(scope_of("recording.mic_device"), Scope::Device);
+        assert_eq!(scope_of("dictation.shortcut"), Scope::Device);
+        assert_eq!(scope_of("shortcuts.quick"), Scope::Device);
+        assert_eq!(scope_of("sync.folder"), Scope::Device);
+        assert_eq!(scope_of("sync.url"), Scope::Device);
+        assert_eq!(scope_of("stt.cloud_consent"), Scope::Device);
+        assert_eq!(scope_of("privacy.local_only"), Scope::Device);
+        assert_eq!(scope_of("llm.cliproxy.base_url"), Scope::Device);
+        assert_eq!(scope_of("onboarding.completed"), Scope::Device);
         assert_eq!(scope_of("language.enabled"), Scope::User);
         assert_eq!(scope_of("llm.tasks.summary"), Scope::User);
         assert_eq!(scope_of("something.else"), Scope::Device);
+    }
+
+    #[test]
+    fn user_preferences_sync() {
+        for k in [
+            "ui.language",
+            "llm.provider",
+            "llm.model",
+            "llm.base_url",
+            "stt.engine",
+            "stt.cloud",
+            "stt.cloud_model",
+            "overlay.enabled",
+            "notifications.dictation_banners",
+            "notifications.quiet_hours",
+            "notifications.error.enabled",
+            "video.codec",
+        ] {
+            assert_eq!(scope_of(k), Scope::User, "{k}");
+        }
+    }
+
+    #[test]
+    fn app_defaults() {
+        assert_eq!(STT_ENGINE.default_value(), "local");
+        assert_eq!(LLM_PROVIDER.default_value(), "none");
+        assert_eq!(SHORTCUTS_QUICK.default_value(), QUICK_SHORTCUT_DEFAULT);
+        assert_eq!(SHORTCUTS_MEETING.default_value(), None);
+        assert_eq!(DICTATION_SHORTCUT.default_value(), dint_core::DEFAULT_DICTATION_SHORTCUT);
+        assert_eq!(DICTATION_SHORTCUT_MODE.default_json(), serde_json::json!("hold"));
+        assert_eq!(VIDEO_CODEC.default_value(), "h264");
+        assert_eq!(VIDEO_MAX_RESOLUTION.default_value(), "1080p");
+        assert_eq!(VIDEO_FPS.default_value(), 30);
+        assert_eq!(VIDEO_BITRATE_KBPS.default_value(), None);
+        assert_eq!(RECORDING_MIN_FREE_MB_AUDIO.default_value(), 200);
+        assert_eq!(RECORDING_MIN_FREE_MB_VIDEO.default_value(), 500);
+        assert_eq!(LLM_CLIPROXY_BASE_URL.default_value(), CLIPROXY_DEFAULT_BASE);
+        assert_eq!(
+            NOTIFICATIONS_QUIET_HOURS.default_json(),
+            serde_json::Value::Null,
+            "no quiet hours by default"
+        );
+        let q: QuietHours =
+            serde_json::from_value(serde_json::json!({"startMinute": 1320, "endMinute": 420})).unwrap();
+        assert_eq!(q, QuietHours { start_minute: 1320, end_minute: 420 });
+        // Unknown modes (e.g. from a newer version) fall back to hold.
+        assert!(serde_json::from_value::<ShortcutMode>(serde_json::json!("double_tap")).is_err());
+    }
+
+    #[test]
+    fn llm_tasks_have_user_scoped_keys() {
+        for t in LLM_TASKS {
+            assert_eq!(scope_of(llm_task(t).key()), Scope::User);
+        }
+        for k in NOTIFICATION_KINDS {
+            assert_eq!(scope_of(notification_enabled(k).key()), Scope::User);
+        }
     }
 }

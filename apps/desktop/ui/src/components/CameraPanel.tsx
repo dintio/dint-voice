@@ -1,22 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { errorText } from "../api";
-import {
-  CAMERA_FINISHED_EVENT,
-  CAMERA_STATUS_EVENT,
-  formatBytes,
-  mediaApi,
-  stripCode,
-  timecode,
-  type CameraDevice,
-  type CameraStatus,
-} from "../api/media";
+import { useAction, useLiveStatus } from "../hooks";
+import { mediaApi, type CameraDevice, type CameraStatus } from "../api/media";
 import { ErrorNote } from "./ErrorNote";
 import { LevelMeter } from "./LevelMeter";
+import { errorText, formatBytes, stripCode, timecode } from "../utils";
 
 const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
 const SIZES = ["1280x720", "1920x1080", "640x480"];
-const IDLE: CameraStatus = { state: "idle", elapsedMs: 0, level: 0, bytes: 0 };
+const IDLE: CameraStatus = { state: "idle", recordingId: null, elapsedMs: 0, level: 0, bytes: 0, error: null };
 
 /** "Record camera" card: device picker, start/stop and a live timer. */
 export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void }) {
@@ -25,16 +16,16 @@ export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void
   const [device, setDevice] = useState("");
   const [size, setSize] = useState(SIZES[0]);
   const [fps, setFps] = useState(30);
-  const [status, setStatus] = useState<CameraStatus>(IDLE);
+  const status = useLiveStatus(mediaApi.cameraStatus, IDLE, "camera-status", "camera-finished", onFinished);
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState(false);
-  const [busy, setBusy] = useState(false);
 
-  const fail = (e: unknown) => {
+  const fail = useCallback((e: unknown) => {
     const msg = errorText(e);
     if (msg.includes("E_CAMERA_PERMISSION")) setPermission(true);
     setError(stripCode(msg));
-  };
+  }, []);
+  const { busy, run } = useAction({ onError: fail, onSuccess: () => setError(null), after: onFinished });
 
   const load = useCallback(() => {
     mediaApi
@@ -46,35 +37,12 @@ export function CameraPanel(props: { screenBusy: boolean; onFinished: () => void
       })
       .catch((e) => {
         setDevices([]);
-        const msg = errorText(e);
-        if (msg.includes("E_CAMERA_PERMISSION")) setPermission(true);
-        setError(stripCode(msg));
+        fail(e);
       });
-  }, []);
+  }, [fail]);
 
-  useEffect(() => {
-    load();
-    mediaApi.cameraStatus().then(setStatus).catch(() => {});
-    const un1 = listen<CameraStatus>(CAMERA_STATUS_EVENT, (e) => setStatus(e.payload));
-    const un2 = listen(CAMERA_FINISHED_EVENT, onFinished);
-    return () => {
-      un1.then((f) => f());
-      un2.then((f) => f());
-    };
-  }, [load, onFinished]);
+  useEffect(load, [load]);
 
-  const run = async (f: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await f();
-      setError(null);
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-      onFinished();
-    }
-  };
 
   const live = LIVE.includes(status.state);
 

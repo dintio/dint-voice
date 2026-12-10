@@ -11,7 +11,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+dint-ai.workspace = true
 dint-core.workspace = true
+dint-modes.workspace = true
 dint-plugin.workspace = true
 serde.workspace = true
 tracing.workspace = true

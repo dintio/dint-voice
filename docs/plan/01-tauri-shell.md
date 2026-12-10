@@ -287,7 +287,7 @@ Geen nieuwe permissie voor sneltoetsen (bestaand `shortcuts`) of caret (bestaand
 | `overlay.offset` | `{ "x": 0, "y": 8 }` | Afstand tot het anker (logische px) |
 | `overlay.hide_from_capture` | `true` | Overlay niet in schermdeling/screenshots |
 | `window.<label>` | – | Vensterstand per venster (`main`, `meeting`, `transcript`, `settings`) |
-| `lifecycle.shutdown_timeout_ms` | `5000` | Totaal budget voor netjes afsluiten |
+| `lifecycle.shutdown_timeout_ms` | `15000` | Totaal budget voor netjes afsluiten |
 | `lifecycle.confirm_quit_during_meeting` | `true` | Vragen bij afsluiten tijdens een meeting |
 
 **Voor `spike-gpui` (fase 0) extra te controleren**

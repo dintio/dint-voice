@@ -4,23 +4,22 @@
 //! - Closing the last window never quits the app (it lives in the tray);
 //!   only an explicit quit ([`request_quit`]: tray, CLI, `quit_app`) does.
 //! - On exit, a `dint_shell::lifecycle::ShutdownCoordinator` runs the
-//!   participants in order: meeting recording → dictation runtime → plugins.
-//! - While a meeting records, a `dint_shell::power` keep-awake assertion is held.
+//!   participants in order: recordings (meeting/screen/camera, one
+//!   controller, `StopReason::Shutdown`, bounded wait) → dictation runtime → plugins.
+//!   The total budget is `lifecycle.shutdown_timeout_ms`; the recordings
+//!   leave [`crate::recording::SHUTDOWN_RESERVE`] of it to the later participants.
+//! - While any recording runs, a `dint_shell::power` keep-awake assertion is held.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
-
+use dint_recording::ControlSnapshot;
 use dint_shell::autostart::{AUTOSTART_ARG, Autostart, platform_autostart};
 use dint_shell::lifecycle::{FnParticipant, ShutdownCoordinator, ShutdownReason, order};
 use dint_shell::power::{CaffeinateKeepAwake, KeepAwake, KeepAwakeGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager as _};
 
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
-
-/// Settings mirror of the OS login item (the OS is the source of truth).
-pub const AUTOSTART_KEY: &str = "autostart.enabled";
 
 pub struct Lifecycle {
     quitting: AtomicBool,
@@ -33,8 +32,21 @@ pub fn started_by_autostart() -> bool {
     std::env::args().any(|a| a == AUTOSTART_ARG)
 }
 
+/// Bounds for `lifecycle.shutdown_timeout_ms`.
+const MIN_BUDGET_MS: u32 = 2_000;
+const MAX_BUDGET_MS: u32 = 60_000;
+
+/// Total shutdown budget from the setting (clamped; pure, tested).
+pub fn shutdown_budget(setting_ms: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(u64::from(setting_ms.clamp(MIN_BUDGET_MS, MAX_BUDGET_MS)))
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let coordinator = ShutdownCoordinator::default();
+    let budget_ms = app
+        .try_state::<AppState>()
+        .map(|s| s.store().get_or_default(&dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS))
+        .unwrap_or_else(|| dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS.default_value());
+    let coordinator = ShutdownCoordinator::new(shutdown_budget(budget_ms));
     {
         let app = app.clone();
         coordinator.register(FnParticipant::new("control", order::REFUSE_NEW_WORK, move |_| {
@@ -44,15 +56,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app = app.clone();
-        coordinator.register(FnParticipant::new("screen", order::RECORDING, move |_| {
-            crate::meetings::screen::stop_if_recording(&app);
+        coordinator.register(FnParticipant::new("recording", order::RECORDING, move |deadline| {
+            crate::recording::shutdown(&app, deadline);
             Ok(())
-        }));
-    }
-    {
-        let app = app.clone();
-        coordinator.register(FnParticipant::new("meeting", order::RECORDING, move |_| {
-            if crate::meetings::is_recording(&app) { crate::meetings::stop_meeting(&app) } else { Ok(()) }
         }));
     }
     {
@@ -78,44 +84,53 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // Mirror the real login-item state into settings (shown in Settings → General).
     let (enabled, _) = autostart_state();
     if let Some(state) = app.try_state::<AppState>() {
-        let _ = state.store().set_setting(AUTOSTART_KEY, &enabled);
+        let _ = state.store().set(&dint_store::keys::AUTOSTART_ENABLED, &enabled);
     }
 
-    start_meeting_watch(app);
+    start_recording_watch(app);
     Ok(())
 }
 
-/// Keep-awake and the meeting overlay follow `meetings::is_recording`.
-fn start_meeting_watch(app: &AppHandle) {
-    let app = app.clone();
-    let _ = std::thread::Builder::new().name("meeting-watch".into()).spawn(move || {
+/// Keep-awake (any recording), the meeting overlay and the tray follow the
+/// `RecordingControl` snapshot. Subscribers must return quickly, so a
+/// dedicated thread applies the changes in order.
+fn start_recording_watch(app: &AppHandle) {
+    let Some(control) = app.try_state::<crate::recording::Control>() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<ControlSnapshot>();
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new().name("recording-watch".into()).spawn(move || {
         let backend = CaffeinateKeepAwake::new();
-        let mut was = false;
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let Some(lc) = app.try_state::<Lifecycle>() else { continue };
-            if lc.quitting.load(Ordering::SeqCst) {
-                break;
-            }
-            let now = crate::meetings::is_recording(&app);
-            if now == was {
-                continue;
-            }
-            was = now;
-            let mut guard = lc.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
-            if now {
-                match backend.acquire("Recording a meeting") {
-                    Ok(g) => *guard = Some(g),
-                    Err(e) => tracing::info!(%e, "keep-awake unavailable"),
-                }
-            } else {
+        let mut was = ControlSnapshot::default();
+        for now in rx {
+            let Some(lc) = worker.try_state::<Lifecycle>() else { continue };
+            let (active, was_active) = (now.recording.is_some(), was.recording.is_some());
+            if active != was_active {
+                let mut guard = lc.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = None;
+                if active {
+                    match backend.acquire("Recording") {
+                        Ok(g) => *guard = Some(g),
+                        Err(e) => tracing::info!(%e, "keep-awake unavailable"),
+                    }
+                }
             }
-            drop(guard);
-            crate::windows::on_meeting_state(&app, now);
-            crate::tray::refresh(&app);
+            if now.meeting() != was.meeting() {
+                crate::windows::on_meeting_state(&worker, now.meeting());
+            } else if now.meeting() && now.paused != was.paused {
+                crate::windows::on_meeting_paused(&worker, now.paused);
+            }
+            crate::tray::refresh(&worker);
+            was = now;
         }
     });
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "cannot start the recording watch");
+        return;
+    }
+    control.0.subscribe(move |snap| {
+        let _ = tx.send(snap);
+    });
+    control.0.notify();
 }
 
 /// True once an explicit quit started.
@@ -214,7 +229,7 @@ async fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<bool> {
         autostart_backend().ok_or_else(|| CmdError::from("Start at login is not supported here"))?;
     if enabled { backend.enable() } else { backend.disable() }.map_err(CmdError::from)?;
     let now = backend.is_enabled().map_err(CmdError::from)?;
-    app.state::<AppState>().store().set_setting(AUTOSTART_KEY, &now)?;
+    app.state::<AppState>().store().set(&dint_store::keys::AUTOSTART_ENABLED, &now)?;
     Ok(now)
 }
 
@@ -258,6 +273,66 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["meeting", "dictation", "plugins"]);
         // A second exit is refused, so shutdown runs once.
         assert!(c.exit(0, ShutdownReason::UserQuit).is_err());
+    }
+
+    #[test]
+    fn budget_comes_from_the_setting() {
+        assert_eq!(shutdown_budget(15_000), std::time::Duration::from_secs(15));
+        assert_eq!(shutdown_budget(0), std::time::Duration::from_secs(2), "clamped up");
+        assert_eq!(shutdown_budget(u32::MAX), std::time::Duration::from_secs(60), "clamped down");
+        let default = dint_store::keys::LIFECYCLE_SHUTDOWN_TIMEOUT_MS.default_value();
+        assert!(
+            shutdown_budget(default) > crate::recording::SHUTDOWN_RESERVE,
+            "the default leaves the recordings time to finish"
+        );
+    }
+
+    /// A recording participant that waits as long as it may never pushes
+    /// the dictation engine or the plugins out of the budget.
+    #[test]
+    fn slow_recording_leaves_time_for_later_participants() {
+        use crate::recording::shutdown_deadline;
+        use std::time::{Duration, Instant};
+        let log = Arc::new(M::new(Vec::new()));
+        // Small numbers: 2 s budget, 1.5 s reserve (generous for slow CI runners),
+        // recording cap 10 s. Later participants need only ~40 ms of that reserve.
+        let c = ShutdownCoordinator::new(Duration::from_millis(2000));
+        let reserve = Duration::from_millis(1500);
+        {
+            let log = log.clone();
+            c.register(FnParticipant::new("recording", order::RECORDING, move |deadline| {
+                // Post-processing that never finishes: wait until our deadline.
+                let until = shutdown_deadline(Instant::now(), deadline, reserve, Duration::from_secs(10));
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                log.lock().unwrap().push("recording");
+                Ok(())
+            }));
+        }
+        for (name, ord) in [("dictation", order::ENGINE), ("plugins", order::PLUGINS)] {
+            let log = log.clone();
+            c.register(FnParticipant::new(name, ord, move |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                log.lock().unwrap().push(name);
+                Ok(())
+            }));
+        }
+        let report = c.exit(0, ShutdownReason::UserQuit).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(*log.lock().unwrap(), ["recording", "dictation", "plugins"]);
+    }
+
+    #[test]
+    fn recording_deadline_respects_cap_and_reserve() {
+        use crate::recording::shutdown_deadline;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let s = Duration::from_secs;
+        // Plenty of budget: the own cap wins.
+        assert_eq!(shutdown_deadline(now, now + s(60), s(4), s(10)), now + s(10));
+        // Tight budget: the reserve for later participants wins.
+        assert_eq!(shutdown_deadline(now, now + s(9), s(4), s(10)), now + s(5));
+        // Budget smaller than the reserve: no wait at all (still stops).
+        assert_eq!(shutdown_deadline(now, now + s(3), s(4), s(10)), now);
     }
 
     #[test]

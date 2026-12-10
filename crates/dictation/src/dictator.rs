@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dint_ai::{CleanupStep, Pipeline, TextEnv, TextJob};
 use dint_core::{Dictation, InsertMethod};
 use dint_plugin::{
     AudioChunk, AudioSink, AudioStream, CommandAction, Event, Registry, SpeechEngine, TargetApp, TextContext,
     TextMode, TranscribeOptions,
 };
 
-use crate::insert::{Inserter, Preferred};
+use crate::insert::{InsertPreferences, Inserter};
 use crate::live::{LiveWorker, Msg};
 use crate::{DictationConfig, Error, Result, Status, guard, join_words, lock, read};
 
@@ -27,6 +28,11 @@ pub type TargetFn = Box<dyn Fn() -> Option<TargetApp> + Send + Sync>;
 /// Adjusts the config of one session once the focused app is known (voice
 /// modes: language lock, engine, live/insert behaviour). Runs inside `start`.
 pub type SessionHook = Arc<dyn Fn(&mut DictationConfig, Option<&TargetApp>) + Send + Sync>;
+
+/// Asked before every start; `Some(reason)` refuses it with
+/// [`Error::Blocked`] (no status change). Keeps dictation and recordings
+/// mutually exclusive for every caller, including the shortcut.
+pub type StartGuard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Minimum time between two `Recording { level }` updates (~20 per second).
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
@@ -42,9 +48,15 @@ struct Shared {
     on_status: StatusCallback,
     target: TargetFn,
     session_hook: Mutex<Option<SessionHook>>,
-    preferred: Preferred,
+    /// LLM access for the voice mode's cleanup; `None` = no LLM step.
+    text_env: Mutex<Option<Arc<dyn TextEnv>>>,
+    start_guard: Mutex<Option<StartGuard>>,
+    preferred: InsertPreferences,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
+    /// True while `start` runs (guard, slow `open_session`), before the
+    /// session is installed. Lets recordings refuse a start in progress.
+    starting: AtomicBool,
     session: Mutex<Option<Session>>,
     /// Cancel flag of the session that is recording or finishing.
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
@@ -86,8 +98,11 @@ impl Dictator {
                 on_status,
                 target,
                 session_hook: Mutex::new(None),
-                preferred: Preferred::default(),
+                text_env: Mutex::new(None),
+                start_guard: Mutex::new(None),
+                preferred: InsertPreferences::default(),
                 busy: AtomicBool::new(false),
+                starting: AtomicBool::new(false),
                 session: Mutex::new(None),
                 cancel_flag: Mutex::new(None),
             }),
@@ -108,9 +123,32 @@ impl Dictator {
         *lock(&self.shared.session_hook) = hook;
     }
 
+    /// Install (or clear) the LLM access used for the voice mode's cleanup.
+    pub fn set_text_env(&self, env: Option<Arc<dyn TextEnv>>) {
+        *lock(&self.shared.text_env) = env;
+    }
+
+    /// Insert `text` into `target` outside a dictation (paste from history,
+    /// quick actions) with the same fallback, panic guard and per-app
+    /// preference as dictations. Returns the method that worked or a human
+    /// message.
+    pub fn insert_text(&self, target: TargetApp, text: &str) -> Result<InsertMethod, String> {
+        Inserter::new(self.shared.registry.clone(), Some(target), self.shared.preferred.clone()).insert(text)
+    }
+
+    /// Install (or clear) the start guard.
+    pub fn set_start_guard(&self, guard: Option<StartGuard>) {
+        *lock(&self.shared.start_guard) = guard;
+    }
+
     /// True while audio is being recorded.
     pub fn is_recording(&self) -> bool {
         lock(&self.shared.session).is_some()
+    }
+
+    /// True while `start` is opening the session (busy, not recording yet).
+    pub fn is_starting(&self) -> bool {
+        self.shared.starting.load(Ordering::SeqCst)
     }
 
     /// True while recording or while the last dictation is still being
@@ -125,14 +163,30 @@ impl Dictator {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             return Err(Error::Busy);
         }
+        // Visible before the guard runs: a recording that reserves its slot
+        // after this point sees `starting` in its precheck; one that reserved
+        // before is seen by the guard. The fence pairs with the one in the
+        // recording precheck (store → load on both sides).
+        self.shared.starting.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let guard = lock(&self.shared.start_guard).clone();
+        if let Some(reason) = guard.and_then(|g| g()) {
+            self.shared.starting.store(false, Ordering::SeqCst);
+            self.shared.busy.store(false, Ordering::SeqCst);
+            return Err(Error::Blocked(reason));
+        }
         match self.shared.open_session() {
             Ok(session) => {
                 *lock(&self.shared.cancel_flag) = Some(session.cancelled.clone());
                 *lock(&self.shared.session) = Some(session);
+                // Cleared after the session is installed: there is no moment
+                // where the dictation looks neither starting nor recording.
+                self.shared.starting.store(false, Ordering::SeqCst);
                 self.shared.status(Status::Recording { level: 0.0 });
                 Ok(())
             }
             Err(e) => {
+                self.shared.starting.store(false, Ordering::SeqCst);
                 self.shared.busy.store(false, Ordering::SeqCst);
                 self.shared.status(Status::Failed(e.to_string()));
                 Err(e)
@@ -293,7 +347,8 @@ impl Shared {
             };
         let inserter = Inserter::new(self.registry.clone(), target.clone(), self.preferred.clone());
         let ctx = text_context(config, target);
-        LiveWorker::spawn(stream, self.registry.clone(), inserter, ctx, cancelled.clone())
+        let mode = config.voice_mode.clone();
+        LiveWorker::spawn(stream, self.registry.clone(), inserter, ctx, mode, cancelled.clone())
             .inspect_err(|e| tracing::warn!(%e, "could not start live transcription"))
             .ok()
     }
@@ -469,11 +524,7 @@ impl Job<'_> {
                 tracing::info!(command = %id, ?action, "voice command not supported yet");
                 return Outcome::Failed(format!("The voice command \"{raw}\" is not supported yet"));
             }
-            None => {
-                // Read lock only: shared with other readers; writers wait.
-                let out = read(&self.shared.registry).run_pipeline(&raw, &ctx, None);
-                out.text
-            }
+            None => self.process_text(&raw, ctx),
         };
         if final_text.is_empty() || self.is_cancelled() {
             return Outcome::Nothing;
@@ -488,6 +539,38 @@ impl Job<'_> {
         }
     }
 
+    /// Full text job: pipeline, then the voice mode's LLM cleanup. The
+    /// registry is only read-locked around the pipeline passes, never during
+    /// the LLM call.
+    fn process_text(&self, raw: &str, ctx: TextContext) -> String {
+        let env = lock(&self.shared.text_env).clone();
+        let (budget, max_change) =
+            env.as_ref().map_or((dint_ai::DEFAULT_BUDGET, dint_ai::DEFAULT_MAX_CHANGE), |e| e.limits());
+        let vocabulary = env.as_ref().map(|e| e.vocabulary()).unwrap_or_default();
+        let job = TextJob {
+            ctx,
+            mode: self.config.voice_mode.as_ref(),
+            pipeline: Pipeline::All,
+            cleanup: CleanupStep::Auto,
+            budget,
+            max_change,
+            vocabulary: &vocabulary,
+            ..TextJob::new(raw)
+        };
+        let out = guard("text pipeline", || Ok(job.run(Some(&self.shared.registry), env.as_deref())))
+            .unwrap_or_else(|e| {
+                tracing::error!(%e, "text job failed, keeping the raw text");
+                dint_ai::TextOutput {
+                    text: raw.to_owned(),
+                    changed_by: vec![],
+                    errors: vec![],
+                    cleanup: dint_ai::CleanupOutcome::NotRun,
+                }
+            });
+        tracing::debug!(changed_by = ?out.changed_by, cleanup = ?out.cleanup, "text job done");
+        out.text
+    }
+
     fn dictation(&self, raw_text: String, final_text: String, method: InsertMethod) -> Dictation {
         Dictation {
             id: dint_core::Id::new(),
@@ -500,6 +583,8 @@ impl Job<'_> {
             duration_ms: self.duration_ms,
             model: if self.config.model.is_empty() { None } else { Some(self.config.model.clone()) },
             audio: None,
+            voice_mode: self.config.voice_mode.as_ref().map(|m| m.id.clone()),
+            engine: Some(self.engine_id.to_owned()),
         }
     }
 }
@@ -527,6 +612,7 @@ fn text_context(config: &DictationConfig, target: &Option<TargetApp>) -> TextCon
         language: single_language(config),
         target: target.clone(),
         text_before: None,
+        voice_mode: config.voice_mode.as_ref().map(|m| m.id.clone()),
     }
 }
 

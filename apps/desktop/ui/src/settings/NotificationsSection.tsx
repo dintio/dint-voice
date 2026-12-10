@@ -1,16 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { errorText, shortTime } from "../api";
-import {
-  NOTIFICATIONS_EVENT,
-  NOTIFICATION_KINDS,
-  minutesToTime,
-  opsApi,
-  timeToMinutes,
-  type NotificationEntry,
-  type NotificationSettings,
-} from "../api/ops";
+import { useTauriEvent } from "../hooks";
+import { NOTIFICATION_KINDS, opsApi, type NotificationEntry, type NotificationSettings } from "../api/ops";
 import { Switch } from "../pages/Plugins";
+import { errorText, minutesToTime, shortTime, timeToMinutes } from "../utils";
 
 const SUPPRESSED: Record<string, string> = {
   disabled: "turned off",
@@ -34,11 +26,8 @@ export function NotificationsSection() {
   useEffect(() => {
     opsApi.getNotificationSettings().then(setSettings).catch((e) => setError(errorText(e)));
     loadHistory();
-    const un = listen(NOTIFICATIONS_EVENT, loadHistory);
-    return () => {
-      un.then((f) => f());
-    };
   }, [loadHistory]);
+  useTauriEvent("notifications-changed", loadHistory);
 
   const save = async (next: NotificationSettings) => {
     setSettings(next);

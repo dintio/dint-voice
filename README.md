@@ -12,7 +12,7 @@ Working in the desktop app today:
 - **On-device speech recognition** with [`transcribe-cpp`](https://github.com/handy-computer/transcribe.cpp) (GGUF models, downloaded in the app); optional cloud speech-to-text (OpenAI, Groq or any `/v1/audio/transcriptions` server) with your own key
 - **Text pipeline**: filler-word cleanup, personal dictionary and snippets (CSV import/export), simple voice commands ("send it", "press enter")
 - **Voice modes**: per app or website, pick language, speech engine, processors and an optional AI prompt (email, code, chat, meeting notes...); TOML import/export
-- **Any LLM** for cleanup, auto-correction and summaries: OpenAI, OpenRouter, Groq, Anthropic, LiteLLM, any OpenAI-compatible server, local models (Ollama, LM Studio), or [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental, see the warning below)
+- **Any LLM** for cleanup, auto-correction and summaries: OpenAI, OpenRouter, Groq, Anthropic, LiteLLM, any OpenAI-compatible server, local models (Ollama, LM Studio), your **Claude or ChatGPT subscription** signed in directly (experimental), or [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (experimental, see the warning below)
 - **Meetings**: record the microphone and system audio (the other participants, no bot joins) as separate tracks, import audio files (drag and drop), transcribe, summarise, export as Markdown, text, SRT, WebVTT or JSON; crash-safe recording with recovery
 - **Speaker detection** (on-device, opt-out): the other participants are split into Speaker 1, Speaker 2, … (up to 8) with [Nemotron 3 Diarization](https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf); rename them per meeting. Labels are per meeting; voices are not remembered across meetings.
 - **Screen recording** (macOS, ScreenCaptureKit; needs `ffmpeg`) with playback in the app
@@ -76,7 +76,10 @@ Supported links: `dint://open/meeting/<id>`, `dint://open/dictation/<id>`, `dint
 - **Keys stay in the OS keychain** (via `dint-secrets`), never in the database, settings, logs or exports.
 - **Diagnostics are redacted** and only leave your computer when you share a bundle yourself. Notifications never show transcript text.
 
-### CLIProxyAPI warning
+### Subscription login warning
+
+Under Settings → AI → *Sign in with a subscription* you can sign in to a **Claude (Pro/Max)** or **ChatGPT (Plus/Pro)** subscription directly, the same OAuth flow CLIProxyAPI and the official CLIs use: the login page opens in your browser, and after approving you paste back the `http://localhost:…?code=…` address the browser lands on. Tokens are kept in the OS keychain and refreshed automatically. Like the proxy below, this is **experimental**, may **violate the provider's terms of service** and can get your account limited or banned.
+
 
 Dint Voice can use the optional [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) sidecar to sign in with an existing consumer subscription (e.g. ChatGPT or Claude) instead of an API key. This is **experimental** and **off by default**. Using consumer subscriptions through such a proxy **may violate the provider's terms of service** and can get your account limited or banned. Use it at your own risk; API keys or local models are the supported way.
 

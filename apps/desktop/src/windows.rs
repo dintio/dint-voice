@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use dint_recording::{ToggleAction, ToggleTarget, toggle_action};
 use dint_shell::overlay::{OverlayErrorKind, OverlayEvent, OverlayModel, OverlayState, OverlayView};
 use dint_shell::placement::HorizontalAlign;
 use dint_shell::window_state::{WindowLimits, WindowStateStore, default_placement, settings_key};
@@ -36,7 +37,7 @@ use dint_shell::{
     Anchor, AnchorMode, EdgePosition, Monitor, PlacementPrefs, Point, Rect, ShellError, Size, WindowState,
     clamp, place,
 };
-use dint_store::Store;
+use dint_store::{Store, keys};
 use serde::Serialize;
 use tauri::{
     AppHandle, DragDropEvent, Emitter as _, Manager as _, PhysicalPosition, PhysicalSize, WebviewUrl,
@@ -58,20 +59,14 @@ pub const OVERLAY_EVENT: &str = "overlay-view";
 pub const THEME_EVENT: &str = "theme-changed";
 /// Event with the progress of a dropped-file import (main window).
 pub const IMPORT_EVENT: &str = "import-status";
+/// Event asking the main window to show a page (payload: `"settings"`, `"meetings/<id>"`).
+pub const NAVIGATE_EVENT: &str = "navigate";
+/// Event (no payload) telling the quick-action popup it was shown.
+pub const QUICK_SHOWN_EVENT: &str = "quick-shown";
 
-pub const THEME_KEY: &str = "ui.theme";
-pub const OVERLAY_ANCHOR_KEY: &str = "overlay.anchor";
-pub const OVERLAY_ENABLED_KEY: &str = "overlay.enabled";
-pub const OVERLAY_HIDE_FROM_CAPTURE_KEY: &str = "overlay.hide_from_capture";
-pub const KEEP_IN_TRAY_KEY: &str = "app.keep_running_in_tray";
-/// Global shortcut that opens the quick-action popup (empty string = off).
-pub const QUICK_SHORTCUT_KEY: &str = "shortcuts.quick";
-/// Default for [`QUICK_SHORTCUT_KEY`]; avoids Spotlight (cmd+space) and the
-/// input-source switcher (ctrl+space) on every platform.
-pub const QUICK_SHORTCUT_DEFAULT: &str = "ctrl+alt+d";
-/// Global shortcut that starts or stops a meeting (missing or empty = off).
-pub const MEETING_SHORTCUT_KEY: &str = "shortcuts.meeting";
-/// Suggested value for [`MEETING_SHORTCUT_KEY`] (the "Default" button).
+/// Default of `shortcuts.quick` (single source: the settings registry).
+pub use dint_store::keys::QUICK_SHORTCUT_DEFAULT;
+/// Suggested value for `shortcuts.meeting` (the "Default" button).
 pub const MEETING_SHORTCUT_SUGGESTED: &str = "ctrl+alt+m";
 
 /// Pill size in logical pixels.
@@ -158,7 +153,7 @@ impl Windows {
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(Windows::new());
     start_saver(app);
-    apply_native_theme(app, &read_setting::<String>(app, THEME_KEY).unwrap_or_default());
+    apply_native_theme(app, &current_theme(app));
 
     if let Some(main) = app.get_webview_window(MAIN) {
         restore_geometry(app, &main, MAIN, MAIN_LIMITS);
@@ -168,7 +163,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let hide_from_capture = read_setting::<bool>(app, OVERLAY_HIDE_FROM_CAPTURE_KEY).unwrap_or(true);
+    let hide_from_capture = read_setting(app, &keys::OVERLAY_HIDE_FROM_CAPTURE);
     WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("index.html#/overlay".into()))
         .title("Dint Voice overlay")
         .inner_size(OVERLAY_SIZE.width, OVERLAY_SIZE.height)
@@ -446,7 +441,7 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
                 return;
             }
             api.prevent_close();
-            if read_setting::<bool>(app, KEEP_IN_TRAY_KEY).unwrap_or(true) {
+            if read_setting(app, &keys::APP_KEEP_RUNNING_IN_TRAY) {
                 let _ = window.hide();
             } else {
                 crate::lifecycle::request_quit(app);
@@ -499,7 +494,7 @@ pub fn toggle_main(app: &AppHandle) {
 /// Open the main window on a page, e.g. `"settings"` or `"meetings/<id>"`.
 pub fn open_page(app: &AppHandle, page: &str) {
     show_main(app);
-    let _ = app.emit_to(MAIN, "navigate", page);
+    let _ = app.emit_to(MAIN, NAVIGATE_EVENT, page);
 }
 
 /// Open (or focus) the standalone settings window.
@@ -516,7 +511,7 @@ pub fn open_settings(app: &AppHandle) {
         .min_inner_size(SETTINGS_LIMITS.min.width, SETTINGS_LIMITS.min.height)
         .resizable(true)
         .minimizable(!cfg!(target_os = "macos"))
-        .theme(native_theme(&read_setting::<String>(app, THEME_KEY).unwrap_or_default()))
+        .theme(native_theme(&current_theme(app)))
         .visible(false)
         .build();
     match built {
@@ -609,7 +604,8 @@ fn store_err(e: impl std::fmt::Display) -> ShellError {
 impl WindowStateStore for SettingsWindowStore<'_> {
     fn load(&self, label: &str) -> dint_shell::Result<Option<WindowState>> {
         let store = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let value: Option<serde_json::Value> = store.setting(&settings_key(label)).map_err(store_err)?;
+        debug_assert_eq!(keys::window(label).key(), settings_key(label));
+        let value = store.get(&keys::window(label)).map_err(store_err)?;
         value
             .filter(|v| !v.is_null())
             .map(|v| serde_json::from_value(v).map_err(ShellError::from))
@@ -618,7 +614,8 @@ impl WindowStateStore for SettingsWindowStore<'_> {
 
     fn save(&self, label: &str, state: &WindowState) -> dint_shell::Result<()> {
         let store = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        store.set_setting(&settings_key(label), state).map_err(store_err)
+        let value = serde_json::to_value(state)?;
+        store.set(&keys::window(label), &Some(value)).map_err(store_err)
     }
 }
 
@@ -733,9 +730,19 @@ fn schedule_save(app: &AppHandle, label: &str) {
 
 // --- settings and theme -----------------------------------------------------
 
-fn read_setting<T: serde::de::DeserializeOwned>(app: &AppHandle, key: &str) -> Option<T> {
+/// Typed setting; the key's default when unset or before the store exists.
+fn read_setting<T: serde::de::DeserializeOwned>(app: &AppHandle, key: &dint_store::SettingKey<T>) -> T {
+    match app.try_state::<AppState>() {
+        Some(state) => state.store().get_or_default(key),
+        None => key.default_value(),
+    }
+}
+
+/// A shell shortcut setting as JSON (its default when unset), for
+/// [`ShellShortcut::wanted`] and [`shortcut_conflict`].
+fn read_shortcut(app: &AppHandle, which: ShellShortcut) -> Option<serde_json::Value> {
     let state = app.try_state::<AppState>()?;
-    state.store().setting::<T>(key).ok().flatten()
+    state.store().get_json(which.setting()).ok()
 }
 
 fn native_theme(theme: &str) -> Option<tauri::Theme> {
@@ -747,19 +754,47 @@ fn native_theme(theme: &str) -> Option<tauri::Theme> {
 }
 
 fn current_theme(app: &AppHandle) -> String {
-    normalize_theme(&read_setting::<String>(app, THEME_KEY).unwrap_or_default()).to_owned()
-}
-
-fn normalize_theme(theme: &str) -> &'static str {
-    match theme {
-        "light" => "light",
-        "dark" => "dark",
-        _ => "system",
+    match read_setting(app, &keys::UI_THEME) {
+        keys::Theme::System => "system",
+        keys::Theme::Light => "light",
+        keys::Theme::Dark => "dark",
     }
+    .to_owned()
 }
 
 fn apply_native_theme(app: &AppHandle, theme: &str) {
     app.set_theme(native_theme(theme));
+}
+
+/// Re-apply `ui.theme` (native window theme + `THEME_EVENT` for the webviews).
+/// Called by the settings dispatcher, whoever changed the setting.
+pub fn apply_theme(app: &AppHandle) {
+    let theme = current_theme(app);
+    apply_native_theme(app, &theme);
+    let _ = app.emit(THEME_EVENT, theme);
+}
+
+/// Re-apply `overlay.enabled` / `overlay.anchor`: hide or re-place the overlay.
+pub fn apply_overlay_settings(app: &AppHandle) {
+    let Some(windows) = app.try_state::<Windows>() else { return };
+    let Some(w) = app.get_webview_window(OVERLAY) else { return };
+    if !read_setting(app, &keys::OVERLAY_ENABLED) {
+        let _ = w.hide();
+        windows.overlay().visible = false;
+    } else if windows.overlay().visible {
+        place_overlay(app, &w);
+    }
+}
+
+/// The stored spelling of an `overlay.anchor` value.
+fn anchor_name(anchor: keys::OverlayAnchor) -> &'static str {
+    match anchor {
+        keys::OverlayAnchor::Caret => "caret",
+        keys::OverlayAnchor::Cursor => "cursor",
+        keys::OverlayAnchor::TopCenter => "top_center",
+        keys::OverlayAnchor::BottomCenter => "bottom_center",
+        keys::OverlayAnchor::TopRight => "top_right",
+    }
 }
 
 /// Map `overlay.anchor` to placement preferences.
@@ -782,9 +817,12 @@ pub fn anchor_prefs(anchor: &str) -> PlacementPrefs {
 /// Shell preferences shown in Settings → General.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ShellSettings {
+    #[ts(type = "\"system\" | \"light\" | \"dark\"")]
     pub theme: String,
     pub overlay_enabled: bool,
+    #[ts(type = "\"caret\" | \"cursor\" | \"top_center\" | \"bottom_center\" | \"top_right\"")]
     pub overlay_anchor: String,
     pub keep_running_in_tray: bool,
     pub autostart: bool,
@@ -815,47 +853,49 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
     }
     Ok(ShellSettings {
         theme: current_theme(&app),
-        overlay_enabled: read_setting::<bool>(&app, OVERLAY_ENABLED_KEY).unwrap_or(true),
-        overlay_anchor: read_setting::<String>(&app, OVERLAY_ANCHOR_KEY).unwrap_or_else(|| "caret".into()),
-        keep_running_in_tray: read_setting::<bool>(&app, KEEP_IN_TRAY_KEY).unwrap_or(true),
+        overlay_enabled: read_setting(&app, &keys::OVERLAY_ENABLED),
+        overlay_anchor: anchor_name(read_setting(&app, &keys::OVERLAY_ANCHOR)).to_owned(),
+        keep_running_in_tray: read_setting(&app, &keys::APP_KEEP_RUNNING_IN_TRAY),
         autostart,
         autostart_supported,
-        quick_shortcut: quick_shortcut_from_setting(
-            read_setting::<serde_json::Value>(&app, QUICK_SHORTCUT_KEY).as_ref(),
-        ),
+        quick_shortcut: quick_shortcut_from_setting(read_shortcut(&app, ShellShortcut::Quick).as_ref()),
         quick_shortcut_default: QUICK_SHORTCUT_DEFAULT.to_owned(),
         quick_shortcut_error: app.state::<Windows>().quick_shortcut().error.clone(),
-        meeting_shortcut: meeting_shortcut_from_setting(
-            read_setting::<serde_json::Value>(&app, MEETING_SHORTCUT_KEY).as_ref(),
-        ),
+        meeting_shortcut: meeting_shortcut_from_setting(read_shortcut(&app, ShellShortcut::Meeting).as_ref()),
         meeting_shortcut_default: MEETING_SHORTCUT_SUGGESTED.to_owned(),
         meeting_shortcut_error: app.state::<Windows>().shortcut(ShellShortcut::Meeting).error.clone(),
     })
 }
 
+/// Settings written through [`set_shell_setting`] (not the generic `set_setting`).
+pub const SHELL_SETTINGS: [&str; 6] = [
+    "ui.theme",
+    "overlay.anchor",
+    "overlay.enabled",
+    "app.keep_running_in_tray",
+    "shortcuts.quick",
+    "shortcuts.meeting",
+];
+
 /// Validate a shell setting value; returns the normalized JSON to store.
 pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
-    match key {
-        THEME_KEY => match value.as_str() {
-            Some(t @ ("system" | "light" | "dark")) => Ok(Value::from(t)),
-            _ => Err("theme must be system, light or dark".into()),
-        },
-        OVERLAY_ANCHOR_KEY => match value.as_str() {
-            Some(a @ ("caret" | "cursor" | "top_center" | "bottom_center" | "top_right")) => {
-                Ok(Value::from(a))
-            }
-            _ => Err("unknown overlay position".into()),
-        },
-        OVERLAY_ENABLED_KEY | KEEP_IN_TRAY_KEY => {
-            value.as_bool().map(Value::from).ok_or_else(|| format!("{key} must be true or false"))
-        }
-        QUICK_SHORTCUT_KEY | MEETING_SHORTCUT_KEY => match value {
+    let typed =
+        |k: &dyn dint_store::AnySettingKey, msg: &str| k.normalize(value.clone()).map_err(|_| msg.to_owned());
+    if key == keys::UI_THEME.key() {
+        typed(&keys::UI_THEME, "theme must be system, light or dark")
+    } else if key == keys::OVERLAY_ANCHOR.key() {
+        typed(&keys::OVERLAY_ANCHOR, "unknown overlay position")
+    } else if key == keys::OVERLAY_ENABLED.key() || key == keys::APP_KEEP_RUNNING_IN_TRAY.key() {
+        value.as_bool().map(Value::from).ok_or_else(|| format!("{key} must be true or false"))
+    } else if ShellShortcut::for_key(key).is_some() {
+        match value {
             Value::Null => Ok(Value::from("")),
             Value::String(s) => validate_quick_shortcut(s).map(Value::from),
             _ => Err("the shortcut must be text".into()),
-        },
-        _ => Err(format!("{key} is not a shell setting")),
+        }
+    } else {
+        Err(format!("{key} is not a shell setting"))
     }
 }
 
@@ -864,37 +904,25 @@ async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value
     let value = validate_shell_setting(&key, &value).map_err(CmdError::from)?;
     if let Some(which) = ShellShortcut::for_key(&key) {
         let other = which.other();
-        let other_stored = read_setting::<serde_json::Value>(&app, other.key());
+        let other_stored = read_shortcut(&app, other);
         if let Some(e) = shortcut_conflict(value.as_str().unwrap_or(""), other, other_stored.as_ref()) {
             return Err(CmdError::from(e));
         }
     }
-    app.state::<AppState>().store().set_setting(&key, &value)?;
-    match key.as_str() {
-        THEME_KEY => {
-            let theme = value.as_str().unwrap_or("system").to_owned();
-            apply_native_theme(&app, &theme);
-            let _ = app.emit(THEME_EVENT, theme);
+    let setting = keys::find(&key).ok_or_else(|| CmdError::from(format!("{key} is not a shell setting")))?;
+    app.state::<AppState>().store().set_json(setting, value)?;
+    // Theme and overlay are re-applied by the settings dispatcher
+    // (`crate::settings_sync`), also for changes from sync.
+    if let Some(which) = ShellShortcut::for_key(&key) {
+        let handle = app.clone();
+        // Starting a keyboard listener can block briefly; keep it off the
+        // async workers.
+        tauri::async_runtime::spawn_blocking(move || apply_shell_shortcut(&handle, which))
+            .await
+            .map_err(CmdError::from)?;
+        if let Some(e) = app.state::<Windows>().shortcut(which).error.clone() {
+            return Err(CmdError::from(e));
         }
-        OVERLAY_ENABLED_KEY if value == serde_json::Value::Bool(false) => {
-            if let Some(w) = app.get_webview_window(OVERLAY) {
-                let _ = w.hide();
-            }
-            app.state::<Windows>().overlay().visible = false;
-        }
-        QUICK_SHORTCUT_KEY | MEETING_SHORTCUT_KEY => {
-            let which = ShellShortcut::for_key(&key).unwrap_or(ShellShortcut::Quick);
-            let handle = app.clone();
-            // Starting a keyboard listener can block briefly; keep it off the
-            // async workers.
-            tauri::async_runtime::spawn_blocking(move || apply_shell_shortcut(&handle, which))
-                .await
-                .map_err(CmdError::from)?;
-            if let Some(e) = app.state::<Windows>().shortcut(which).error.clone() {
-                return Err(CmdError::from(e));
-            }
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -977,7 +1005,15 @@ pub fn on_dictation_status(app: &AppHandle, status: &DictationStatus) {
     publish_overlay(app, &windows);
 }
 
-/// Called when a meeting recording starts or stops (lifecycle poll).
+/// Called when a meeting is paused or resumed (lifecycle recording watch).
+pub fn on_meeting_paused(app: &AppHandle, paused: bool) {
+    if let Some(windows) = app.try_state::<Windows>() {
+        windows.overlay().meeting_paused = paused;
+    }
+    apply_overlay_event(app, OverlayEvent::MeetingPaused { paused });
+}
+
+/// Called when a meeting recording starts or stops (lifecycle recording watch).
 pub fn on_meeting_state(app: &AppHandle, recording: bool) {
     let Some(windows) = app.try_state::<Windows>() else { return };
     let now_ms = windows.now_ms();
@@ -1003,7 +1039,7 @@ fn apply_overlay_event(app: &AppHandle, event: OverlayEvent) {
 
 /// Send the view to the overlay window and show/hide/place it.
 fn publish_overlay(app: &AppHandle, windows: &Windows) {
-    let enabled = read_setting::<bool>(app, OVERLAY_ENABLED_KEY).unwrap_or(true);
+    let enabled = read_setting(app, &keys::OVERLAY_ENABLED);
     let mut rt = windows.overlay();
     let view = rt.model.view();
     rt.error_since = match (view.state, rt.error_since) {
@@ -1043,9 +1079,9 @@ fn publish_overlay(app: &AppHandle, windows: &Windows) {
 
 fn place_overlay(app: &AppHandle, w: &WebviewWindow) {
     let monitors = shell_monitors(app);
-    let anchor_setting = read_setting::<String>(app, OVERLAY_ANCHOR_KEY).unwrap_or_else(|| "caret".into());
+    let anchor_setting = anchor_name(read_setting(app, &keys::OVERLAY_ANCHOR));
     let anchor = Anchor { cursor: cursor_logical(app, &monitors), ..Default::default() };
-    let placement = place(&anchor, OVERLAY_SIZE, &monitors, &anchor_prefs(&anchor_setting));
+    let placement = place(&anchor, OVERLAY_SIZE, &monitors, &anchor_prefs(anchor_setting));
     if let Some(p) = placement.physical {
         let _ = w.set_size(PhysicalSize::new(p.width, p.height));
         let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
@@ -1091,29 +1127,17 @@ fn overlay_view(windows: tauri::State<'_, Windows>) -> OverlayView {
 /// A click on an overlay button.
 #[tauri::command]
 async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
-    let runtime = || app.try_state::<crate::dictation::Runtime>();
+    let control = crate::recording::control(&app);
+    let meeting = Some(dint_recording::Kind::Meeting);
     match action.as_str() {
-        "stop" => {
-            if let Some(r) = runtime() {
-                r.dictator.stop();
-            }
-        }
-        "cancel" => {
-            if let Some(r) = runtime() {
-                r.dictator.cancel();
-            }
-        }
+        "stop" => control.stop_dictation(),
+        "cancel" => control.cancel_dictation(),
         "lock" => apply_overlay_event(&app, OverlayEvent::LockChanged { locked: true }),
+        // Overlay state follows through the `RecordingControl` subscription.
         "pause_meeting" | "resume_meeting" => {
-            let paused = action == "pause_meeting";
-            crate::meetings::pause_meeting(&app, paused).map_err(CmdError::from)?;
-            app.state::<Windows>().overlay().meeting_paused = paused;
-            apply_overlay_event(&app, OverlayEvent::MeetingPaused { paused });
+            control.pause(meeting, action == "pause_meeting").map_err(|e| CmdError::from(e.message))?
         }
-        "stop_meeting" => {
-            crate::meetings::stop_meeting(&app).map_err(CmdError::from)?;
-            on_meeting_state(&app, false);
-        }
+        "stop_meeting" => control.stop(meeting).map_err(|e| CmdError::from(e.message))?,
         "fix" => {
             apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
             open_settings(&app);
@@ -1145,7 +1169,7 @@ pub fn show_quick_at_cursor(app: &AppHandle) {
         let _ = w.set_size(PhysicalSize::new(p.width, p.height));
         let _ = w.set_position(PhysicalPosition::new(p.x, p.y));
     }
-    let _ = w.emit_to(QUICK, "quick-shown", ());
+    let _ = w.emit_to(QUICK, QUICK_SHOWN_EVENT, ());
     #[cfg(target_os = "macos")]
     if panels::show_quick(app) {
         return;
@@ -1197,18 +1221,19 @@ pub enum ShellShortcut {
 
 impl ShellShortcut {
     pub fn for_key(key: &str) -> Option<Self> {
-        match key {
-            QUICK_SHORTCUT_KEY => Some(Self::Quick),
-            MEETING_SHORTCUT_KEY => Some(Self::Meeting),
-            _ => None,
+        [Self::Quick, Self::Meeting].into_iter().find(|s| s.key() == key)
+    }
+
+    /// `shortcuts.quick` (default [`QUICK_SHORTCUT_DEFAULT`]) or `shortcuts.meeting` (default off).
+    pub fn setting(self) -> &'static dyn dint_store::AnySettingKey {
+        match self {
+            Self::Quick => &keys::SHORTCUTS_QUICK,
+            Self::Meeting => &keys::SHORTCUTS_MEETING,
         }
     }
 
     pub fn key(self) -> &'static str {
-        match self {
-            Self::Quick => QUICK_SHORTCUT_KEY,
-            Self::Meeting => MEETING_SHORTCUT_KEY,
-        }
+        self.setting().key()
     }
 
     pub fn other(self) -> Self {
@@ -1266,17 +1291,29 @@ pub fn shortcut_conflict(
     (mine == theirs).then(|| format!("{mine} is already the {} shortcut", other.label()))
 }
 
+/// Error when the dictation shortcut `binding` is the same shortcut as the
+/// quick-action or meeting shortcut (`stored`: their stored setting values,
+/// as for [`shortcut_conflict`]). Compared as parsed bindings, so the order
+/// of modifiers does not matter.
+pub fn dictation_shortcut_conflict(
+    binding: &str,
+    stored: impl Fn(ShellShortcut) -> Option<serde_json::Value>,
+) -> Option<String> {
+    let mine = dint_shortcuts::parse_binding(binding.trim()).ok()?;
+    [ShellShortcut::Quick, ShellShortcut::Meeting].into_iter().find_map(|other| {
+        let theirs = other.wanted(stored(other).as_ref())?;
+        let theirs = dint_shortcuts::parse_binding(&theirs).ok()?;
+        (theirs == mine).then(|| format!("{mine} is already the {} shortcut", other.label()))
+    })
+}
+
 /// Start a meeting, or stop the one that is recording. Returns the new
 /// meeting id, or `"stopped"`.
 pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
-    if crate::meetings::is_recording(app) {
-        crate::meetings::stop_meeting(app)?;
-        on_meeting_state(app, false);
-        Ok("stopped".into())
-    } else {
-        let id = crate::meetings::start_meeting(app)?;
-        on_meeting_state(app, true);
-        Ok(id)
+    let target = ToggleTarget::Recording(dint_recording::Kind::Meeting);
+    match crate::recording::control(app).toggle(target).map_err(crate::recording::message)? {
+        (_, Some(id)) => Ok(id),
+        _ => Ok("stopped".into()),
     }
 }
 
@@ -1309,7 +1346,7 @@ pub fn apply_quick_shortcut(app: &AppHandle) {
 /// missing Accessibility permission) are kept for Settings → General.
 pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
     let Some(windows) = app.try_state::<Windows>() else { return };
-    let stored = read_setting::<serde_json::Value>(app, which.key());
+    let stored = read_shortcut(app, which);
     let wanted = which.wanted(stored.as_ref());
     let mut qs = windows.shortcut(which);
     if qs.listener.is_some() && qs.binding == wanted {
@@ -1337,7 +1374,7 @@ pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
         ShellShortcut::Meeting => shortcut_conflict(
             &binding,
             ShellShortcut::Quick,
-            read_setting::<serde_json::Value>(app, QUICK_SHORTCUT_KEY).as_ref(),
+            read_shortcut(app, ShellShortcut::Quick).as_ref(),
         ),
         ShellShortcut::Quick => None,
     };
@@ -1368,10 +1405,11 @@ fn watch_quick_shortcut(app: &AppHandle) {
         while let Ok(changed) = rx.recv() {
             // The meeting shortcut depends on the quick one (conflict check):
             // re-apply it whenever either changes.
-            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY) {
+            let quick = ShellShortcut::Quick.key();
+            if changed.keys.iter().any(|k| k == quick) {
                 apply_shell_shortcut(&app, ShellShortcut::Quick);
             }
-            if changed.keys.iter().any(|k| k == QUICK_SHORTCUT_KEY || k == MEETING_SHORTCUT_KEY) {
+            if changed.keys.iter().any(|k| ShellShortcut::for_key(k).is_some()) {
                 apply_shell_shortcut(&app, ShellShortcut::Meeting);
             }
         }
@@ -1407,6 +1445,7 @@ async fn open_settings_window(app: AppHandle) -> CmdResult<()> {
 /// State shown in the quick popup.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct QuickState {
     pub dictating: bool,
     pub meeting: bool,
@@ -1415,13 +1454,14 @@ pub struct QuickState {
 
 #[tauri::command]
 async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
-    let dictating = app
-        .try_state::<crate::dictation::StatusCell>()
-        .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
-        .unwrap_or(false);
+    let snap = crate::recording::control(&app).snapshot();
     let has_last_dictation =
         app.state::<AppState>().store().recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
-    Ok(QuickState { dictating, meeting: crate::meetings::is_recording(&app), has_last_dictation })
+    Ok(QuickState {
+        dictating: snap.dictation.holds_microphone(),
+        meeting: snap.meeting(),
+        has_last_dictation,
+    })
 }
 
 /// Hide our popup so the keyboard focus returns to the app the user was in.
@@ -1445,14 +1485,10 @@ pub fn paste_last_dictation(app: &AppHandle) -> Result<&'static str, String> {
     let Some(text) = last.into_iter().next().map(|d| d.final_text).filter(|t| !t.is_empty()) else {
         return Err("There is no dictation yet".into());
     };
-    if let Some(target) = dint_insertion::focused_target().filter(|t| !t.id.contains("io.dint.voice")) {
-        let inserters = state.registry().inserters_for(&target);
-        for (id, inserter) in inserters {
-            match inserter.insert(&target, &text) {
-                Ok(()) => return Ok("inserted"),
-                Err(e) => tracing::debug!(inserter = %id, %e, "paste last dictation: inserter failed"),
-            }
-        }
+    match dint_insertion::focused_target().map(|t| crate::dictation::insert_text(app, t, &text)) {
+        Some(Ok(_)) => return Ok("inserted"),
+        Some(Err(e)) => tracing::debug!(%e, "paste last dictation: not inserted, copying"),
+        None => {}
     }
     copy_text(&text)?;
     Ok("copied")
@@ -1475,19 +1511,14 @@ async fn quick_action(app: AppHandle, action: String) -> CmdResult<String> {
 fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
     match action {
         "toggle_dictation" => {
-            let runtime = app.try_state::<crate::dictation::Runtime>().ok_or("Dictation is not ready")?;
-            let recording = app
-                .try_state::<crate::dictation::StatusCell>()
-                .map(|c| c.0.lock().unwrap_or_else(|e| e.into_inner()).state == DictationState::Recording)
-                .unwrap_or(false);
-            if recording {
-                runtime.dictator.stop();
-                Ok("stopped".into())
-            } else {
+            let control = crate::recording::control(app);
+            if matches!(toggle_action(ToggleTarget::Dictation, &control.snapshot()), ToggleAction::Start(_)) {
                 // Hide first so the target app has the focus when recording starts.
                 release_focus(app);
-                runtime.dictator.start().map_err(|e| e.to_string())?;
-                Ok("started".into())
+            }
+            match control.toggle(ToggleTarget::Dictation).map_err(crate::recording::message)? {
+                (ToggleAction::StopDictation, _) => Ok("stopped".into()),
+                _ => Ok("started".into()),
             }
         }
         "toggle_meeting" => {
@@ -1536,8 +1567,10 @@ pub fn is_media_file(path: &std::path::Path) -> bool {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportStatus {
+#[derive(ts_rs::TS)]
+pub(crate) struct ImportStatus {
     file: String,
+    #[ts(type = "\"rejected\" | \"started\" | \"done\" | \"failed\"")]
     state: &'static str,
     meeting_id: Option<String>,
     error: Option<String>,
@@ -1693,7 +1726,7 @@ mod tests {
         assert_eq!(ws.load(MAIN).unwrap(), Some(state.clone()));
         assert_eq!(ws.load(SETTINGS).unwrap(), None);
         // Stored as a JSON object under `window.main`.
-        let raw: serde_json::Value = store.lock().unwrap().setting("window.main").unwrap().unwrap();
+        let raw = store.lock().unwrap().get(&keys::window(MAIN)).unwrap().unwrap();
         assert_eq!(raw["w"], 1000.0);
 
         // The monitor on the left is gone: the window is re-centred on the primary one.
@@ -1766,13 +1799,16 @@ mod tests {
     #[test]
     fn shell_settings_are_validated() {
         use serde_json::json;
-        assert_eq!(validate_shell_setting(THEME_KEY, &json!("dark")).unwrap(), json!("dark"));
-        assert!(validate_shell_setting(THEME_KEY, &json!("blue")).is_err());
-        assert!(validate_shell_setting(OVERLAY_ANCHOR_KEY, &json!("top_right")).is_ok());
-        assert!(validate_shell_setting(OVERLAY_ANCHOR_KEY, &json!(3)).is_err());
-        assert_eq!(validate_shell_setting(OVERLAY_ENABLED_KEY, &json!(false)).unwrap(), json!(false));
+        assert_eq!(validate_shell_setting("ui.theme", &json!("dark")).unwrap(), json!("dark"));
+        assert!(validate_shell_setting("ui.theme", &json!("blue")).is_err());
+        assert!(validate_shell_setting("overlay.anchor", &json!("top_right")).is_ok());
+        assert!(validate_shell_setting("overlay.anchor", &json!(3)).is_err());
+        assert_eq!(validate_shell_setting("overlay.enabled", &json!(false)).unwrap(), json!(false));
+        for k in SHELL_SETTINGS {
+            assert!(keys::find(k).is_some(), "{k} is a registry key");
+        }
+        assert_eq!(anchor_name(keys::OVERLAY_ANCHOR.default_value()), "caret");
         assert!(validate_shell_setting("llm.api_key", &json!("x")).is_err());
-        assert_eq!(normalize_theme("nonsense"), "system");
     }
 
     #[test]
@@ -1791,11 +1827,11 @@ mod tests {
         assert!(validate_quick_shortcut("ctrl+nokey").is_err());
 
         assert_eq!(
-            validate_shell_setting(QUICK_SHORTCUT_KEY, &json!("alt+ctrl+d")).unwrap(),
+            validate_shell_setting("shortcuts.quick", &json!("alt+ctrl+d")).unwrap(),
             json!("ctrl+alt+d")
         );
-        assert_eq!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(null)).unwrap(), json!(""));
-        assert!(validate_shell_setting(QUICK_SHORTCUT_KEY, &json!(3)).is_err());
+        assert_eq!(validate_shell_setting("shortcuts.quick", &json!(null)).unwrap(), json!(""));
+        assert!(validate_shell_setting("shortcuts.quick", &json!(3)).is_err());
     }
 
     #[test]
@@ -1810,15 +1846,15 @@ mod tests {
         );
 
         assert_eq!(
-            validate_shell_setting(MEETING_SHORTCUT_KEY, &json!("alt+ctrl+m")).unwrap(),
+            validate_shell_setting("shortcuts.meeting", &json!("alt+ctrl+m")).unwrap(),
             json!("ctrl+alt+m")
         );
-        assert_eq!(validate_shell_setting(MEETING_SHORTCUT_KEY, &json!(null)).unwrap(), json!(""));
-        assert!(validate_shell_setting(MEETING_SHORTCUT_KEY, &json!("m")).is_err());
+        assert_eq!(validate_shell_setting("shortcuts.meeting", &json!(null)).unwrap(), json!(""));
+        assert!(validate_shell_setting("shortcuts.meeting", &json!("m")).is_err());
         assert_eq!(validate_quick_shortcut(MEETING_SHORTCUT_SUGGESTED).unwrap(), MEETING_SHORTCUT_SUGGESTED);
 
-        assert_eq!(ShellShortcut::for_key(MEETING_SHORTCUT_KEY), Some(ShellShortcut::Meeting));
-        assert_eq!(ShellShortcut::for_key(QUICK_SHORTCUT_KEY), Some(ShellShortcut::Quick));
+        assert_eq!(ShellShortcut::for_key("shortcuts.meeting"), Some(ShellShortcut::Meeting));
+        assert_eq!(ShellShortcut::for_key("shortcuts.quick"), Some(ShellShortcut::Quick));
         assert_eq!(ShellShortcut::for_key("ui.theme"), None);
         assert_eq!(ShellShortcut::Meeting.other(), ShellShortcut::Quick);
         assert_eq!(ShellShortcut::Meeting.wanted(None), None);
@@ -1830,6 +1866,17 @@ mod tests {
         use serde_json::json;
         // Quick unset = its default ctrl+alt+d.
         assert!(shortcut_conflict("alt+ctrl+d", ShellShortcut::Quick, None).is_some());
+        // The dictation shortcut against both shell shortcuts.
+        let stored = |meeting: &'static str| {
+            move |w: ShellShortcut| match w {
+                ShellShortcut::Quick => None,
+                ShellShortcut::Meeting => Some(json!(meeting)),
+            }
+        };
+        assert!(dictation_shortcut_conflict("alt+ctrl+d", stored("")).unwrap().contains("quick actions"));
+        assert!(dictation_shortcut_conflict("ctrl+alt+m", stored("alt+ctrl+m")).unwrap().contains("meeting"));
+        assert!(dictation_shortcut_conflict("alt+space", stored("ctrl+alt+m")).is_none());
+        assert!(dictation_shortcut_conflict("ctrl+alt+m", stored("")).is_none(), "meeting off");
         assert!(shortcut_conflict("ctrl+alt+m", ShellShortcut::Quick, None).is_none());
         assert!(shortcut_conflict("ctrl+alt+d", ShellShortcut::Quick, Some(&json!(""))).is_none());
         assert!(shortcut_conflict("", ShellShortcut::Quick, None).is_none());

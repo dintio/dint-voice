@@ -1,36 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { api, errorText, shortTime, type Meeting } from "../api";
+import { useAction, useTauriEvent } from "../hooks";
+import { api, type Meeting } from "../api";
 import {
   ACTIVE_STATES,
+  EMPTY_LIVE,
   EXPORT_FORMATS,
-  MEETING_FINISHED_EVENT,
-  MEETING_STATUS_EVENT,
-  MEETING_TRANSCRIPT_EVENT,
+  IDLE_MEETING,
   meetingsApi,
+  mergeLive,
   type ExportFormat,
-  type LiveSegment,
-  type LiveTranscriptEvent,
   type MeetingDetail,
   type MeetingStatus,
   type Speaker,
 } from "../api/meetings";
-import { timecode } from "../api/media";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player, type PlayerHandle } from "../components/Player";
 import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
+import { errorText, shortTime, timecode } from "../utils";
 
 export function MeetingsPage({ openId = null }: { openId?: string | null }) {
   const [meetings, setMeetings] = useState<Meeting[] | null>(null);
-  const [status, setStatus] = useState<MeetingStatus>({ state: "idle" });
+  const [status, setStatus] = useState<MeetingStatus>(IDLE_MEETING);
   const [selected, setSelected] = useState<string | null>(openId);
   useEffect(() => {
     if (openId) setSelected(openId);
   }, [openId]);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [live, setLive] = useState<{ meetingId: string | null; segments: LiveSegment[] }>({ meetingId: null, segments: [] });
+  const [live, setLive] = useState(EMPTY_LIVE);
 
   const reload = useCallback(() => {
     api
@@ -38,46 +34,21 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
       .then(setMeetings)
       .catch((e) => setError(errorText(e)));
   }, []);
+  const { busy, error, setError, run } = useAction({ after: reload });
 
   useEffect(() => {
     reload();
     meetingsApi.status().then(setStatus).catch(() => {});
-    const un1 = listen<MeetingStatus>(MEETING_STATUS_EVENT, (e) => {
-      setStatus((prev) => {
-        if (prev.state !== e.payload.state) reload();
-        return e.payload;
-      });
-    });
-    const un2 = listen(MEETING_FINISHED_EVENT, reload);
-    const un3 = listen<LiveTranscriptEvent>(MEETING_TRANSCRIPT_EVENT, (e) => {
-      const { meetingId, segments } = e.payload;
-      setLive((prev) => {
-        const base = prev.meetingId === meetingId ? prev.segments : [];
-        const seen = new Set(base.map((s) => s.id));
-        const merged = [...base, ...segments.filter((s) => !seen.has(s.id))];
-        merged.sort((a, b) => a.startMs - b.startMs);
-        return { meetingId, segments: merged };
-      });
-    });
-    return () => {
-      un1.then((f) => f());
-      un2.then((f) => f());
-      un3.then((f) => f());
-    };
   }, [reload]);
-
-  const run = async (f: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await f();
-      setError(null);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-      reload();
-    }
-  };
+  // The list changes when a meeting starts, stops or finishes processing.
+  useTauriEvent("meeting-status", (next) =>
+    setStatus((prev) => {
+      if (prev.state !== next.state) reload();
+      return next;
+    }),
+  );
+  useTauriEvent("meeting-finished", reload);
+  useTauriEvent("meeting-transcript", (e) => setLive((prev) => mergeLive(prev, e)));
 
   const active = ACTIVE_STATES.includes(status.state);
   const levels = status.levels ?? [];
@@ -105,6 +76,16 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
           Import audio…
         </button>
         {!active && (
+          <button
+            className="btn"
+            disabled={busy}
+            title="Record only what your Mac plays (a video, a webinar), without your microphone"
+            onClick={() => run(meetingsApi.startSystemAudio)}
+          >
+            Record system audio
+          </button>
+        )}
+        {!active && (
           <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.start)}>
             Start meeting
           </button>
@@ -115,14 +96,14 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
         <div className="card meeting-live">
           <div className="meeting-live-row">
             <span className={`rec-dot${status.paused ? " paused" : ""}`} />
-            <strong className="meeting-timer">{timecode(status.elapsedMs ?? 0)}</strong>
+            <strong className="meeting-timer">{timecode(status.elapsedMs)}</strong>
             <span className="muted">{status.paused ? "Paused" : status.state === "recording" ? "Recording" : status.state}</span>
             {twoTracks ? (
               levels.map((l) => (
                 <LevelMeter key={l.track} label={l.track === "system" ? "Others" : "Me"} level={status.paused ? 0 : l.level} />
               ))
             ) : (
-              <LevelMeter level={status.paused ? 0 : (status.level ?? 0)} />
+              <LevelMeter level={status.paused ? 0 : (levels[0]?.level ?? status.level)} />
             )}
             <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
               {status.paused ? "Resume" : "Pause"}
@@ -214,13 +195,8 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
       .catch((e) => setError(errorText(e)));
   }, [id]);
 
-  useEffect(() => {
-    load();
-    const un = listen(MEETING_FINISHED_EVENT, load);
-    return () => {
-      un.then((f) => f());
-    };
-  }, [load]);
+  useEffect(load, [load]);
+  useTauriEvent("meeting-finished", load);
 
   const seek = (ms: number) => {
     player.current?.seek(ms);

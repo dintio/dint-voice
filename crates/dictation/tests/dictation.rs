@@ -23,6 +23,8 @@ struct FakeMic {
     open: Arc<AtomicBool>,
     opened: AtomicUsize,
     fail: bool,
+    /// Slow device: `open` waits for a message (or 5 s).
+    gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 struct MicStream {
@@ -53,6 +55,9 @@ impl AudioSource for FakeMic {
         Ok(vec![])
     }
     fn open(&self, _: Option<&str>, rate: u32, mut sink: AudioSink) -> PResult<Box<dyn AudioStream>> {
+        if let Some(g) = &self.gate {
+            let _ = g.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
         if self.fail {
             return Err(PluginError::Failed("device busy".into()));
         }
@@ -482,6 +487,55 @@ fn empty_transcript_goes_idle() {
 }
 
 #[test]
+fn start_guard_blocks_without_side_effects() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("x"), FakeMic::default(), vec![ins], false);
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let b = blocked.clone();
+    h.dictator.set_start_guard(Some(Arc::new(move || {
+        b.load(Ordering::SeqCst).then(|| "A meeting is recording".to_owned())
+    })));
+    assert_eq!(h.dictator.start(), Err(dint_dictation::Error::Blocked("A meeting is recording".into())));
+    assert!(!h.dictator.is_busy());
+    assert!(!h.mic.open.load(Ordering::SeqCst), "audio never opened");
+    assert!(h.statuses().is_empty(), "no failure status for a refused start");
+    blocked.store(false, Ordering::SeqCst);
+    h.dictator.start().unwrap();
+    h.dictator.cancel();
+}
+
+/// While the audio device opens slowly, the dictation reports "starting"
+/// (busy, not recording yet), so a recording can refuse to start meanwhile.
+#[test]
+fn starting_is_visible_while_the_device_opens() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let (release, gate) = std::sync::mpsc::channel();
+    let mic = FakeMic { gate: Some(Mutex::new(gate)), ..Default::default() };
+    let h = harness(engine("x"), mic, vec![ins], false);
+    assert!(!h.dictator.is_starting());
+    let d = h.dictator.clone();
+    let t = thread::spawn(move || d.start());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.dictator.is_starting() {
+        assert!(Instant::now() < deadline, "never starting");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(h.dictator.is_busy());
+    assert!(!h.dictator.is_recording());
+    release.send(()).unwrap();
+    t.join().unwrap().unwrap();
+    assert!(!h.dictator.is_starting());
+    assert!(h.dictator.is_recording());
+    h.dictator.cancel();
+    h.wait_done();
+
+    // A failed open clears it too.
+    let h = harness(engine("x"), FakeMic { fail: true, ..Default::default() }, vec![], false);
+    assert!(h.dictator.start().is_err());
+    assert!(!h.dictator.is_starting() && !h.dictator.is_busy());
+}
+
+#[test]
 fn engine_failure_reports_human_message() {
     let ins = FakeInserter::new(InsertMethod::Accessibility, false);
     let eng = FakeEngine { fail: true, ..engine("x") };
@@ -606,4 +660,100 @@ fn controller_rejects_bad_binding() {
         .err()
         .expect("rejected");
     assert!(err.to_string().contains("unknown key"), "{err}");
+}
+
+// ---------- voice mode + LLM cleanup (text job) ----------
+
+/// Fake LLM: checks that nobody holds the registry lock during the call.
+struct LockProbe {
+    registry: Arc<RwLock<Registry>>,
+    lock_free: Mutex<Vec<bool>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl dint_plugin::LlmProvider for LockProbe {
+    fn name(&self) -> &str {
+        "probe"
+    }
+    fn models(&self) -> dint_plugin::Result<Vec<dint_plugin::ModelInfo>> {
+        Ok(vec![])
+    }
+    fn complete(
+        &self,
+        r: &dint_plugin::CompletionRequest,
+    ) -> dint_plugin::Result<dint_plugin::CompletionResponse> {
+        self.lock_free.lock().unwrap().push(self.registry.try_write().is_ok());
+        if let Some(dint_plugin::ContentPart::Text { text }) =
+            r.messages.last().and_then(|m| m.content.first())
+        {
+            self.prompts.lock().unwrap().push(text.clone());
+        }
+        Ok(dint_plugin::CompletionResponse { text: "Beste Jan, tot morgen.".into(), model: r.model.clone() })
+    }
+}
+
+fn mail_mode() -> dint_modes::VoiceMode {
+    let mut m = dint_modes::VoiceMode::new("email", "E-mail", "Mail");
+    m.llm = Some(dint_modes::LlmStep { prompt: "Mail: {{text}}".into(), ..Default::default() });
+    m
+}
+
+fn with_probe(h: &Harness, mode: dint_modes::VoiceMode) -> Arc<LockProbe> {
+    let probe = Arc::new(LockProbe {
+        registry: h.registry.clone(),
+        lock_free: Mutex::default(),
+        prompts: Mutex::default(),
+    });
+    let p = probe.clone();
+    let env = move |task: &str, m: Option<&dint_modes::VoiceMode>| {
+        assert_eq!((task, m.map(|m| m.id.as_str())), ("cleanup", Some("email")));
+        Ok(dint_ai::Resolved { provider: p.clone(), kind: "fake".into(), model: "x".into() })
+    };
+    h.dictator.set_text_env(Some(Arc::new(env)));
+    h.dictator.set_config(DictationConfig { voice_mode: Some(mode), ..h.dictator.config() });
+    probe
+}
+
+#[test]
+fn voice_mode_cleanup_applies_without_holding_the_registry_lock() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("beste jan tot morgen"), FakeMic::default(), vec![ins.clone()], false);
+    let probe = with_probe(&h, mail_mode());
+    h.record(60);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+
+    assert_eq!(ins.text(), "Beste Jan, tot morgen.", "pipeline, then the LLM cleanup");
+    assert_eq!(dictation.voice_mode.as_deref(), Some("email"), "mode id travels with the dictation");
+    assert_eq!(dictation.engine.as_deref(), Some("t.fake/engine"));
+    assert_eq!(*probe.lock_free.lock().unwrap(), [true], "registry lock free during the LLM call");
+    assert_eq!(
+        *probe.prompts.lock().unwrap(),
+        ["Mail: Beste jan tot morgen!"],
+        "cleanup got the pipeline text"
+    );
+}
+
+#[test]
+fn voice_mode_processors_and_cleanup_toggle() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("beste jan tot morgen"), FakeMic::default(), vec![ins.clone()], false);
+    // Only the capitalizer: the (built-in) exclaim processor is not listed.
+    let mut mode = mail_mode();
+    mode.processors = vec![dint_modes::ProcessorConfig::new("t.fake/cap")];
+    mode.llm = None;
+    with_probe(&h, mode);
+    h.record(60);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(dictation.final_text, "Beste jan tot morgen", "mode processors selected, no prompt = no LLM");
+
+    // The "AI cleanup" plugin switched off: the mode prompt is skipped.
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("beste jan tot morgen"), FakeMic::default(), vec![ins.clone()], false);
+    h.registry.write().unwrap().load(Arc::new(dint_ai::CleanupPlugin::default())).unwrap();
+    h.registry.write().unwrap().set_enabled(dint_ai::CLEANUP_PLUGIN_ID, false);
+    let probe = with_probe(&h, mail_mode());
+    h.record(60);
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(dictation.final_text, "Beste jan tot morgen!");
+    assert!(probe.lock_free.lock().unwrap().is_empty(), "LLM not called");
 }

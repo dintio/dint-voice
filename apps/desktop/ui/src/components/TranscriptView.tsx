@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
-import { timecode } from "../api/media";
 import type { LiveSegment, Segment } from "../api/meetings";
+import { timecode } from "../utils";
 
 /** Transcript with clickable timestamps; the segment under `currentMs` is highlighted. */
 export function TranscriptView(props: { segments: Segment[]; currentMs: number; onSeek: (ms: number) => void }) {

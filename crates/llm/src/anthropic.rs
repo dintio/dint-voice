@@ -91,7 +91,7 @@ impl LlmProvider for AnthropicInner {
     }
 }
 
-fn messages_body(req: &CompletionRequest) -> Value {
+pub(crate) fn messages_body(req: &CompletionRequest) -> Value {
     let mut system = Vec::new();
     let mut messages = Vec::new();
     for m in &req.messages {
@@ -131,7 +131,7 @@ fn messages_body(req: &CompletionRequest) -> Value {
     body
 }
 
-fn parse_messages(v: &Value, fallback_model: &str) -> Option<CompletionResponse> {
+pub(crate) fn parse_messages(v: &Value, fallback_model: &str) -> Option<CompletionResponse> {
     let parts = v.get("content")?.as_array()?;
     let text = parts
         .iter()

@@ -31,6 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             duration_ms: 3000,
             model: None,
             audio: None,
+            voice_mode: None,
+            engine: None,
         })?;
     }
     let m = Meeting {

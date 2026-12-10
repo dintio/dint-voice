@@ -13,7 +13,9 @@ use tauri::State;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::plugins::{DISABLED_BUILTIN_KEY, ENABLED_KEY, NOT_ENABLED, Skipped};
+use dint_store::keys;
+
+use crate::plugins::{NOT_ENABLED, Skipped};
 use crate::state::AppState;
 
 module_commands!(
@@ -42,17 +44,33 @@ module_commands!(
     export_vocabulary_csv,
 );
 
-/// Settings key: check for updates automatically on startup.
-pub const AUTO_CHECK_KEY: &str = "updates.auto_check";
-/// Settings returned by `get_settings` without keys.
-const KNOWN_SETTINGS: &[&str] = &[AUTO_CHECK_KEY];
+/// Settings written through their own validated command, never through the
+/// generic `set_setting` (key or key prefix ending in `.`).
+const DEDICATED_SETTINGS: &[(&str, &str)] = &[
+    ("plugins.", "set_plugin_enabled"),
+    ("llm.", "ai_settings_set"),
+    ("stt.", "ai_settings_set"),
+    ("privacy.local_only", "ai_settings_set"),
+    ("sync.", "set_sync_settings"),
+    ("notifications.", "set_notification_settings"),
+    ("diagnostics.", "set_diagnostics_settings"),
+    ("ipc.", "set_diagnostics_settings"),
+    ("autostart.enabled", "set_autostart"),
+    ("onboarding.", "the onboarding commands"),
+    ("ui.language", "onboarding_set_language"),
+    ("modes.default", "set_default_mode"),
+    ("window.", "the window manager"),
+];
 
-/// Default value of a setting that was never stored.
-fn default_setting(key: &str) -> Value {
-    match key {
-        AUTO_CHECK_KEY => Value::Bool(true),
-        _ => crate::dictation::default_setting(key).unwrap_or(Value::Null),
+/// The command that owns `key`, when it may not be set generically.
+fn dedicated_command(key: &str) -> Option<&'static str> {
+    if crate::windows::SHELL_SETTINGS.contains(&key) {
+        return Some("set_shell_setting");
     }
+    DEDICATED_SETTINGS
+        .iter()
+        .find(|(k, _)| if k.ends_with('.') { key.starts_with(k) } else { key == *k })
+        .map(|(_, cmd)| *cmd)
 }
 
 /// Error sent to the UI as a plain string.
@@ -97,6 +115,8 @@ pub fn iso(t: OffsetDateTime) -> String {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Dictation")]
 pub struct DictationDto {
     pub id: String,
     pub created_at: String,
@@ -127,12 +147,16 @@ impl From<Dictation> for DictationDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Meeting")]
 pub struct MeetingDto {
     pub id: String,
     pub title: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[ts(type = "\"recording\" | \"processing\" | \"ready\" | \"interrupted\" | \"failed\"")]
     pub status: &'static str,
+    #[ts(type = "\"desktop\" | \"phone\" | \"import\"")]
     pub source: &'static str,
 }
 
@@ -152,6 +176,8 @@ impl From<Meeting> for MeetingDto {
 /// One search hit. `snippet` marks matches with `[` and `]`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SearchHit")]
 pub enum SearchHitDto {
     Dictation { id: String, snippet: String, created_at: Option<String>, target_app: Option<String> },
     Segment { meeting_id: String, meeting_title: Option<String>, start_ms: u64, snippet: String },
@@ -159,6 +185,8 @@ pub enum SearchHitDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Plugin")]
 pub struct PluginDto {
     pub id: String,
     pub name: String,
@@ -192,6 +220,8 @@ impl From<&PluginInfo> for PluginDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SkippedPlugin")]
 pub struct SkippedDto {
     pub path: String,
     pub id: Option<String>,
@@ -224,6 +254,8 @@ impl From<&Skipped> for SkippedDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Plugins")]
 pub struct PluginsDto {
     pub loaded: Vec<PluginDto>,
     pub skipped: Vec<SkippedDto>,
@@ -232,6 +264,7 @@ pub struct PluginsDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct AppInfo {
     pub name: &'static str,
     pub version: &'static str,
@@ -403,10 +436,10 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
     match loaded {
         Some(true) => {
             state.registry_mut().set_enabled(id, enabled);
-            update_list(state, DISABLED_BUILTIN_KEY, id, !enabled)?;
+            update_list(state, &keys::PLUGINS_DISABLED_BUILTIN, id, !enabled)?;
         }
         Some(false) => {
-            update_list(state, ENABLED_KEY, id, enabled)?;
+            update_list(state, &keys::PLUGINS_ENABLED, id, enabled)?;
             if !enabled {
                 // Detach under the write lock, stop the process after it is
                 // released (shutdown waits up to ~2 s for the plugin).
@@ -436,7 +469,7 @@ pub fn set_plugin_enabled_impl(state: &AppState, id: &str, enabled: bool) -> Cmd
             let Some((path, manifest)) = entry else {
                 return Err(CmdError(format!("unknown plugin: {id}")));
             };
-            update_list(state, ENABLED_KEY, id, enabled)?;
+            update_list(state, &keys::PLUGINS_ENABLED, id, enabled)?;
             let find = |skipped: &[Skipped]| {
                 skipped.iter().position(|s| s.manifest.as_ref().is_some_and(|m| m.id == id))
             };
@@ -489,18 +522,25 @@ fn push_skipped(list: &mut Vec<Skipped>, entry: Skipped) {
 }
 
 /// Add (`present = true`) or remove `id` in the string list under `key`.
-fn update_list(state: &AppState, key: &str, id: &str, present: bool) -> CmdResult<()> {
+fn update_list(
+    state: &AppState,
+    key: &dint_store::SettingKey<Vec<String>>,
+    id: &str,
+    present: bool,
+) -> CmdResult<()> {
     let store = state.store();
-    let mut list: Vec<String> = store.setting(key)?.unwrap_or_default();
+    let mut list = store.get(key)?;
     list.retain(|x| x != id);
     if present {
         list.push(id.to_owned());
     }
-    store.set_setting(key, &list)?;
+    store.set(key, &list)?;
     Ok(())
 }
 
-/// Read settings. Without `keys`, returns every known setting (with defaults).
+/// Read settings (stored value, else the key's default). Without `keys`,
+/// returns every key of the registry (`dint_store::keys::ALL`). Unknown keys
+/// read as `null`.
 #[tauri::command]
 pub async fn get_settings(
     state: State<'_, AppState>,
@@ -510,32 +550,46 @@ pub async fn get_settings(
 }
 
 pub fn get_settings_impl(state: &AppState, keys: Option<Vec<String>>) -> CmdResult<BTreeMap<String, Value>> {
-    let keys = keys.unwrap_or_else(|| {
-        KNOWN_SETTINGS.iter().chain(crate::dictation::SETTINGS).map(|k| k.to_string()).collect()
-    });
+    let wanted = keys.unwrap_or_else(|| keys::ALL.iter().map(|k| k.key().to_owned()).collect());
     let store = state.store();
     let mut out = BTreeMap::new();
-    for key in keys {
-        let value = match store.setting::<Value>(&key)? {
-            Some(v) => v,
-            None => default_setting(&key),
+    for key in wanted {
+        let value = match keys::find(&key) {
+            Some(k) => store.get_json(k)?,
+            None => Value::Null,
         };
         out.insert(key, value);
     }
     Ok(out)
 }
 
-/// Store a setting as JSON. Plugin approval goes through `set_plugin_enabled`.
+/// Store a registry setting. Refuses unknown keys, values of the wrong type,
+/// secrets, and keys owned by a dedicated, validated command (plugins, AI,
+/// sync, shell settings, ...). The settings dispatcher applies the change.
 #[tauri::command]
 pub async fn set_setting(state: State<'_, AppState>, key: String, value: Value) -> CmdResult<()> {
     set_setting_impl(&state, &key, &value)
 }
 
 pub fn set_setting_impl(state: &AppState, key: &str, value: &Value) -> CmdResult<()> {
-    if key.is_empty() || key.starts_with("plugins.") {
-        return Err(CmdError(format!("setting {key:?} cannot be changed here")));
+    if let Some(cmd) = dedicated_command(key) {
+        return Err(CmdError(format!("setting {key:?} cannot be changed here (use {cmd})")));
     }
-    state.store().set_setting(key, value)?;
+    let Some(setting) = keys::find(key) else {
+        return Err(CmdError(format!("unknown setting {key:?}")));
+    };
+    let value = if key == keys::DICTATION_SHORTCUT.key() {
+        let b = value.as_str().map(str::trim).unwrap_or_default();
+        dint_shortcuts::parse_binding(b).map_err(|e| CmdError(format!("invalid shortcut: {e}")))?;
+        let stored = |w: crate::windows::ShellShortcut| state.store().get_json(w.setting()).ok();
+        if let Some(e) = crate::windows::dictation_shortcut_conflict(b, stored) {
+            return Err(CmdError(e));
+        }
+        Value::from(b)
+    } else {
+        value.clone()
+    };
+    state.store().set_json(setting, value)?;
     Ok(())
 }
 
@@ -544,6 +598,9 @@ pub fn set_setting_impl(state: &AppState, key: &str, value: &Value) -> CmdResult
 /// Filter from the UI. Dates are ISO 8601 (`2026-12-09` or full RFC 3339).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryFilter")]
+#[ts(optional_fields)]
 pub struct HistoryFilterDto {
     pub search: Option<String>,
     pub voice_mode: Option<String>,
@@ -584,6 +641,8 @@ impl HistoryFilterDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryItem")]
 pub struct HistoryItemDto {
     #[serde(flatten)]
     pub dictation: DictationDto,
@@ -608,6 +667,8 @@ impl From<dint_store::HistoryItem> for HistoryItemDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "HistoryPage")]
 pub struct HistoryPageDto {
     pub items: Vec<HistoryItemDto>,
     pub total: u64,
@@ -618,9 +679,12 @@ pub struct HistoryPageDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "TextVersion")]
 pub struct TextVersionDto {
     pub seq: i64,
     pub text: String,
+    #[ts(type = "\"original\" | \"edit\" | \"llm\" | \"retranscribe\" | \"sync\"")]
     pub source: &'static str,
     pub created_at: String,
 }
@@ -701,11 +765,11 @@ pub async fn paste_dictation(
     if let Some(w) = tauri::Manager::get_webview_window(&app, crate::windows::MAIN) {
         let _ = w.minimize();
     }
-    let registry = state.registry.clone();
+    let handle = app.clone();
     let r = tauri::async_runtime::spawn_blocking(move || -> Result<&'static str, String> {
         std::thread::sleep(std::time::Duration::from_millis(350));
         let target = dint_insertion::focused_target().unwrap_or_default();
-        insert_text(&registry, &target, &d.final_text)
+        crate::dictation::insert_text(&handle, target, &d.final_text)
     })
     .await
     .map_err(CmdError::from)?;
@@ -715,32 +779,6 @@ pub async fn paste_dictation(
     r.map_err(CmdError::from)
 }
 
-/// Try the inserters for `target` in priority order.
-pub fn insert_text(
-    registry: &std::sync::RwLock<dint_plugin::Registry>,
-    target: &dint_plugin::TargetApp,
-    text: &str,
-) -> Result<&'static str, String> {
-    if target.id.contains("io.dint.voice") {
-        return Err("Switch to the app you want to paste into first".into());
-    }
-    let inserters = registry.read().unwrap_or_else(|e| e.into_inner()).inserters_for(target);
-    let mut last = "No way to insert text is available".to_owned();
-    for (id, ins) in inserters {
-        if !ins.available(target) {
-            continue;
-        }
-        match ins.insert(target, text) {
-            Ok(()) => return Ok(ins.method().as_str()),
-            Err(e) => {
-                tracing::debug!(inserter = %id, %e, "insert failed, trying next");
-                last = e.to_string();
-            }
-        }
-    }
-    Err(last)
-}
-
 /// Rewrite with AI (the dictation's voice mode prompt if it has one, else
 /// the generic cleanup) and store it as a new `llm` version.
 #[tauri::command]
@@ -748,13 +786,8 @@ pub async fn improve_dictation(state: State<'_, AppState>, id: String) -> CmdRes
     let d = dictation_or_err(&state, &id)?;
     let mode = {
         let store = state.store();
-        let item_mode = store
-            .history_page(&dint_store::HistoryFilter { limit: 500, ..Default::default() })?
-            .items
-            .into_iter()
-            .find(|i| i.dictation.id == d.id)
-            .and_then(|i| i.voice_mode);
-        item_mode.and_then(|m| dint_modes::mode_or_default(&store, &m).ok()).filter(|m| m.llm.is_some())
+        let id = store.dictation_voice_mode(d.id)?;
+        id.and_then(|m| dint_modes::mode_or_default(&store, &m).ok()).filter(|m| m.llm.is_some())
     };
     let shared = state.ai.clone();
     let text = d.final_text.clone();
@@ -837,20 +870,27 @@ pub async fn export_dictations(
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "DictionaryEntry")]
 pub struct DictionaryEntryDto {
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub id: Option<String>,
     pub term: String,
     #[serde(default)]
     pub variants: Vec<String>,
     #[serde(default)]
+    #[ts(as = "Option<_>", optional)]
     pub learned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Snippet")]
 pub struct SnippetDto {
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub id: Option<String>,
     pub trigger: String,
     pub expansion: String,
@@ -858,6 +898,8 @@ pub struct SnippetDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Vocabulary")]
 pub struct VocabularyDto {
     pub dictionary: Vec<DictionaryEntryDto>,
     pub snippets: Vec<SnippetDto>,
@@ -1032,6 +1074,7 @@ pub fn vocabulary_to_csv(v: &VocabularyDto) -> String {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct CsvImport {
     pub terms: usize,
     pub snippets: usize,
@@ -1169,7 +1212,7 @@ mod tests {
         let (_tmp, s) = state();
         set_plugin_enabled_impl(&s, dint_capture::PLUGIN_ID, false).unwrap();
         assert!(!s.registry().plugins().find(|p| p.manifest.id == dint_capture::PLUGIN_ID).unwrap().enabled);
-        let saved: Vec<String> = s.store().setting(DISABLED_BUILTIN_KEY).unwrap().unwrap();
+        let saved = s.store().get(&keys::PLUGINS_DISABLED_BUILTIN).unwrap();
         assert_eq!(saved, [dint_capture::PLUGIN_ID]);
 
         // A fresh registry built from the same store keeps it disabled.
@@ -1179,7 +1222,7 @@ mod tests {
         );
 
         set_plugin_enabled_impl(&s, dint_capture::PLUGIN_ID, true).unwrap();
-        let saved: Vec<String> = s.store().setting(DISABLED_BUILTIN_KEY).unwrap().unwrap();
+        let saved = s.store().get(&keys::PLUGINS_DISABLED_BUILTIN).unwrap();
         assert!(saved.is_empty());
     }
 
@@ -1207,12 +1250,12 @@ mod tests {
         let dto = plugins_dto(&s);
         assert_eq!(dto.skipped.len(), 1, "failed load stays in skipped");
         assert_ne!(dto.skipped[0].reason, NOT_ENABLED);
-        let saved: Vec<String> = s.store().setting(ENABLED_KEY).unwrap().unwrap();
+        let saved = s.store().get(&keys::PLUGINS_ENABLED).unwrap();
         assert_eq!(saved, ["com.example.broken"]);
 
         set_plugin_enabled_impl(&s, "com.example.broken", false).unwrap();
         assert_eq!(plugins_dto(&s).skipped[0].reason, NOT_ENABLED);
-        let saved: Vec<String> = s.store().setting(ENABLED_KEY).unwrap().unwrap();
+        let saved = s.store().get(&keys::PLUGINS_ENABLED).unwrap();
         assert!(saved.is_empty());
 
         assert!(set_plugin_enabled_impl(&s, "com.example.unknown", true).is_err());
@@ -1238,14 +1281,155 @@ mod tests {
 
     #[test]
     fn settings_have_defaults_and_protect_plugin_keys() {
+        use serde_json::json;
         let (_tmp, s) = state();
+        let auto = keys::UPDATES_AUTO_CHECK.key();
         let all = get_settings_impl(&s, None).unwrap();
-        assert_eq!(all[AUTO_CHECK_KEY], Value::Bool(true));
-        set_setting_impl(&s, AUTO_CHECK_KEY, &Value::Bool(false)).unwrap();
-        let all = get_settings_impl(&s, Some(vec![AUTO_CHECK_KEY.into(), "nope".into()])).unwrap();
-        assert_eq!(all[AUTO_CHECK_KEY], Value::Bool(false));
+        assert_eq!(all.len(), keys::ALL.len(), "every registry key with its default");
+        for k in keys::ALL {
+            assert_eq!(all[k.key()], k.default_json(), "{}", k.key());
+        }
+        assert_eq!(all[auto], Value::Bool(true));
+        assert_eq!(all["dictation.model"], Value::Null, "None = engine default");
+        assert_eq!(all["dictation.shortcut"], json!(dint_shortcuts::default_binding()));
+        set_setting_impl(&s, auto, &Value::Bool(false)).unwrap();
+        let all = get_settings_impl(&s, Some(vec![auto.into(), "nope".into()])).unwrap();
+        assert_eq!(all[auto], Value::Bool(false));
         assert_eq!(all["nope"], Value::Null);
-        assert!(set_setting_impl(&s, ENABLED_KEY, &serde_json::json!(["x"])).is_err());
+        assert!(set_setting_impl(&s, "plugins.enabled", &json!(["x"])).is_err());
+        assert!(set_setting_impl(&s, "plugins.disabled_builtin", &json!([])).is_err());
+    }
+
+    #[test]
+    fn set_setting_validates() {
+        use serde_json::json;
+        let (_tmp, s) = state();
+        // Unknown keys.
+        let e = set_setting_impl(&s, "nope.nothing", &json!(1)).unwrap_err();
+        assert!(e.0.contains("unknown setting"), "{}", e.0);
+        assert!(set_setting_impl(&s, "", &json!(1)).is_err());
+        // Wrong types.
+        assert!(set_setting_impl(&s, "video.fps", &json!("fast")).is_err());
+        assert!(set_setting_impl(&s, "dictation.live", &json!("yes")).is_err());
+        assert!(set_setting_impl(&s, "dictation.shortcut_mode", &json!("double_tap")).is_err());
+        // The dictation shortcut may not shadow the quick-action / meeting shortcut.
+        let quick = s.store().get_or_default(&keys::SHORTCUTS_QUICK);
+        let e = set_setting_impl(&s, "dictation.shortcut", &json!(quick)).unwrap_err();
+        assert!(e.0.contains("quick actions"), "{}", e.0);
+        s.store().set(&keys::SHORTCUTS_MEETING, &Some("ctrl+alt+m".to_owned())).unwrap();
+        assert!(set_setting_impl(&s, "dictation.shortcut", &json!("alt+ctrl+m")).is_err());
+        assert_ne!(s.store().get_or_default(&keys::DICTATION_SHORTCUT), "alt+ctrl+m");
+        assert!(set_setting_impl(&s, "dictation.shortcut", &json!("not a key")).is_err());
+        assert!(set_setting_impl(&s, "retention.audio_days", &json!(-3)).is_err());
+        // Secrets.
+        let e =
+            set_setting_impl(&s, "dictation.model", &json!("sk-abcdefghijklmnopqrstuvwxyz0123")).unwrap_err();
+        assert!(e.0.contains("secret"), "{}", e.0);
+        // Keys with their own validated command.
+        for k in [
+            "llm.model",
+            "stt.engine",
+            "sync.url",
+            "ui.theme",
+            "overlay.anchor",
+            "shortcuts.quick",
+            "ui.language",
+            "window.main",
+        ] {
+            let e = set_setting_impl(&s, k, &json!("x")).unwrap_err();
+            assert!(e.0.contains("cannot be changed here"), "{k}: {}", e.0);
+        }
+        // Valid values are stored typed (and normalized).
+        set_setting_impl(&s, "dictation.shortcut_mode", &json!("toggle")).unwrap();
+        set_setting_impl(&s, "dictation.shortcut", &json!(" ctrl+alt+space ")).unwrap();
+        set_setting_impl(&s, "retention.audio_days", &json!(null)).unwrap();
+        set_setting_impl(&s, "recording.mic_device", &json!("usb-mic")).unwrap();
+        let store = s.store();
+        assert_eq!(store.get(&keys::DICTATION_SHORTCUT_MODE).unwrap(), keys::ShortcutMode::Toggle);
+        assert_eq!(store.get(&keys::DICTATION_SHORTCUT).unwrap(), "ctrl+alt+space");
+        assert_eq!(store.get(&keys::RETENTION_AUDIO_DAYS).unwrap(), None);
+        assert_eq!(store.get(&keys::RECORDING_MIC_DEVICE).unwrap().as_deref(), Some("usb-mic"));
+    }
+
+    /// Every settings key the app (Rust or UI) reads or writes is in the registry.
+    #[test]
+    fn every_app_key_is_registered() {
+        const APP_KEYS: &[&str] = &[
+            "app.keep_running_in_tray",
+            "autostart.enabled",
+            "diagnostics.log_level",
+            "dictation.languages",
+            "dictation.live",
+            "dictation.model",
+            "dictation.shortcut",
+            "dictation.shortcut_mode",
+            "ipc.content_access.enabled",
+            "ipc.control.enabled",
+            "llm.base_url",
+            "llm.cleanup.budget_ms",
+            "llm.cleanup.max_length_change",
+            "llm.cliproxy.base_url",
+            "llm.cliproxy.enabled",
+            "llm.model",
+            "llm.provider",
+            "meetings.diarize",
+            "meetings.live_transcript",
+            "modes.auto_select",
+            "modes.default",
+            "notifications.dictation_banners",
+            "notifications.quiet_hours",
+            "notifications.respect_quiet",
+            "notifications.show_text",
+            "onboarding.completed",
+            "onboarding.completed_step",
+            "overlay.anchor",
+            "overlay.enabled",
+            "overlay.hide_from_capture",
+            "plugins.disabled_builtin",
+            "plugins.enabled",
+            "privacy.local_only",
+            "recording.all_sources_lost_s",
+            "recording.mic_device",
+            "recording.min_free_mb_audio",
+            "recording.min_free_mb_video",
+            "recording.pause_keep_sources_s",
+            "recording.system_audio",
+            "retention.audio_days",
+            "retention.video_days",
+            "shortcuts.meeting",
+            "shortcuts.quick",
+            "stt.base_url",
+            "stt.cloud",
+            "stt.cloud_consent",
+            "stt.cloud_model",
+            "stt.engine",
+            "stt.model",
+            "sync.enabled",
+            "sync.folder",
+            "sync.target",
+            "sync.url",
+            "ui.language",
+            "ui.theme",
+            "updates.auto_check",
+            "video.bitrate_kbps",
+            "video.camera_bitrate_kbps",
+            "video.codec",
+            "video.encoder",
+            "video.fps",
+            "video.max_resolution",
+            "video.show_cursor",
+        ];
+        for k in APP_KEYS {
+            assert!(keys::find(k).is_some(), "{k} is missing from dint_store::keys::ALL");
+        }
+        for t in crate::ai::config::TASKS {
+            assert!(keys::LLM_TASKS.contains(t));
+        }
+        for item in dint_sync::SyncItem::ALL {
+            if let Some(k) = item.key() {
+                assert!(keys::find(k.key()).is_some());
+            }
+        }
     }
 
     #[test]
@@ -1261,6 +1445,8 @@ mod tests {
             duration_ms: 5,
             model: None,
             audio: None,
+            voice_mode: None,
+            engine: None,
         };
         let v = serde_json::to_value(DictationDto::from(d)).unwrap();
         assert_eq!(v["finalText"], "b");
@@ -1290,6 +1476,8 @@ mod tests {
             duration_ms: 1200,
             model: Some("m".into()),
             audio: None,
+            voice_mode: None,
+            engine: None,
         }
     }
 
@@ -1395,6 +1583,6 @@ mod tests {
     fn llm_cleanup_plugin_is_builtin() {
         let (_tmp, s) = state();
         let ids: Vec<_> = plugins_dto(&s).loaded.into_iter().map(|p| p.id).collect();
-        assert!(ids.contains(&crate::ai::processor::PLUGIN_ID.to_owned()), "{ids:?}");
+        assert!(ids.contains(&dint_ai::CLEANUP_PLUGIN_ID.to_owned()), "{ids:?}");
     }
 }

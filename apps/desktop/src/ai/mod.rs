@@ -1,5 +1,9 @@
-//! AI: providers + keys (keychain), voice modes, the cleanup processor,
+//! AI: providers + keys (keychain), voice modes, the text job host side,
 //! cloud speech-to-text and the experimental CLIProxyAPI login.
+//!
+//! Provider resolution and the text job are framework-neutral and live in
+//! [`dint_ai`]; this module persists settings, holds [`AiShared`] and
+//! exposes the Tauri commands.
 //!
 //! Secrets only live in the [`dint_secrets`] store; settings hold
 //! provider/model/URL choices. The webview never talks to a provider: every
@@ -7,16 +11,16 @@
 
 pub mod config;
 pub mod modes;
-pub mod processor;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dint_ai::{CleanupOutcome, CleanupStep, Overrides, Pipeline, TextJob};
 use dint_dictation::Dictator;
-use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, prompts};
+use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, Subscription};
 use dint_modes::{AppRule, VoiceMode};
-use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role, TextContext};
+use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
@@ -37,6 +41,11 @@ module_commands!(
     cliproxy_login_status,
     cliproxy_accounts,
     cliproxy_remove,
+    subscription_login_start,
+    subscription_login_finish,
+    subscription_login_open,
+    subscription_accounts,
+    subscription_logout,
     list_modes,
     save_mode,
     delete_mode,
@@ -52,8 +61,6 @@ module_commands!(
 
 /// Emitted after AI settings, keys or modes change.
 pub const AI_CHANGED_EVENT: &str = "ai-changed";
-/// Plugin id prefix of the cloud STT engines.
-const STT_PLUGIN_PREFIX: &str = "io.dint.stt.";
 
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let state = app.state::<AppState>();
@@ -80,12 +87,12 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 pub fn refresh(state: &AppState) -> AiConfig {
     let mut cfg = state.ai.refresh(&state.store());
     let secrets = state.ai.secrets();
-    let stt = config::build_stt(&cfg.settings, secrets.as_deref());
+    let stt = dint_ai::resolve_stt(&cfg.settings, secrets.as_deref());
     {
         let mut reg = state.registry_mut();
         let old: Vec<String> = reg
             .plugins()
-            .filter(|p| p.manifest.id.starts_with(STT_PLUGIN_PREFIX))
+            .filter(|p| dint_llm::is_cloud_engine(&p.manifest.id))
             .map(|p| p.manifest.id.clone())
             .collect();
         for id in old {
@@ -120,20 +127,18 @@ fn complete_with(
     task: &str,
     mut req: CompletionRequest,
 ) -> Result<CompletionResponse, String> {
-    let cfg = shared.config();
-    let task = if config::TASKS.contains(&task) { task } else { "cleanup" };
-    let r = cfg.task(task)?;
+    let r = shared.resolve(task, &Overrides::default())?;
     if req.model.is_empty() {
         req.model = r.model.clone();
-    }
-    if req.model.is_empty() {
-        return Err("No model chosen in Settings → AI".into());
     }
     r.provider.complete(&req).map_err(|e| e.to_string())
 }
 
-/// Per-session hook: pick the voice mode for the focused app and shape the config.
+/// Per-session hook: pick the voice mode for the focused app and shape the
+/// config (the mode travels in `DictationConfig::voice_mode`). Also gives the
+/// dictator LLM access for the mode's cleanup.
 pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
+    dictator.set_text_env(Some(app.state::<AppState>().ai.clone()));
     let handle = app.clone();
     dictator.set_session_hook(Some(Arc::new(move |cfg, target| {
         let state = handle.state::<AppState>();
@@ -148,17 +153,16 @@ pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
             modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
         }
         tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
-        *shared.active_engine.lock().unwrap_or_else(|e| e.into_inner()) = cfg.engine.clone();
-        shared.set_active_mode(Some(mode));
+        cfg.voice_mode = Some(mode);
     })));
 }
 
-/// Record mode + engine of a stored dictation (history filters).
+/// Record mode + engine of a stored dictation (history filters). Both come
+/// with the dictation itself (no shared "active mode").
 pub fn on_dictation_saved(app: &AppHandle, dictation: &dint_core::Dictation) {
     let state = app.state::<AppState>();
-    let mode = state.ai.active_mode().map(|m| m.id);
-    let engine = state.ai.active_engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Err(e) = state.store().set_dictation_meta(dictation.id, mode.as_deref(), engine.as_deref()) {
+    let (mode, engine) = (dictation.voice_mode.as_deref(), dictation.engine.as_deref());
+    if let Err(e) = state.store().set_dictation_meta(dictation.id, mode, engine) {
         tracing::warn!(%e, "saving dictation mode failed");
     }
 }
@@ -182,6 +186,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Provider")]
 pub struct ProviderDto {
     pub id: &'static str,
     pub name: &'static str,
@@ -212,6 +218,14 @@ fn provider_dtos() -> Vec<ProviderDto> {
                     local: false,
                     experimental: false,
                 },
+                "claude-subscription" | "codex-subscription" => ProviderDto {
+                    id,
+                    name: Subscription::from_provider_id(id).map(Subscription::display_name).unwrap_or(id),
+                    default_base_url: "",
+                    needs_key: false,
+                    local: false,
+                    experimental: true,
+                },
                 "cliproxy" => ProviderDto {
                     id,
                     name: "CLIProxyAPI (subscription)",
@@ -235,6 +249,8 @@ fn provider_dtos() -> Vec<ProviderDto> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "AiState")]
 pub struct AiSettingsDto {
     pub settings: AiSettings,
     pub providers: Vec<ProviderDto>,
@@ -247,7 +263,23 @@ pub struct AiSettingsDto {
 }
 
 fn settings_dto(state: &AppState) -> AiSettingsDto {
-    let cfg = state.ai.config();
+    settings_dto_for(state, state.ai.config())
+}
+
+/// What the stored settings resolve to, without installing it (providers,
+/// cloud STT and `ai-changed` are the settings dispatcher's job).
+fn preview(state: &AppState) -> AiConfig {
+    let secrets = state.ai.secrets();
+    // A throwaway resolver: no stale cached provider, the shared cache untouched.
+    let resolver = dint_ai::Resolver::new();
+    let mut cfg = AiConfig::build(&resolver, AiSettings::load(&state.store()), secrets.as_ref());
+    if let Err(e) = dint_ai::resolve_stt(&cfg.settings, secrets.as_deref()) {
+        cfg.errors.insert("stt".into(), e);
+    }
+    cfg
+}
+
+fn settings_dto_for(state: &AppState, cfg: AiConfig) -> AiSettingsDto {
     let secrets = state.ai.secrets();
     let mut keys = BTreeMap::new();
     let accounts = LLM_PROVIDERS
@@ -279,15 +311,11 @@ pub async fn ai_settings_get(state: State<'_, AppState>) -> CmdResult<AiSettings
 }
 
 #[tauri::command]
-pub async fn ai_settings_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: AiSettings,
-) -> CmdResult<AiSettingsDto> {
+pub async fn ai_settings_set(state: State<'_, AppState>, settings: AiSettings) -> CmdResult<AiSettingsDto> {
+    // The writes reach the settings dispatcher (`settings_sync`), which
+    // refreshes the providers and emits `ai-changed` once for the save.
     settings.save(&state.store()).map_err(CmdError::from)?;
-    refresh(&state);
-    changed(&app);
-    Ok(settings_dto(&state))
+    Ok(settings_dto_for(&state, preview(&state)))
 }
 
 fn secrets(state: &AppState) -> CmdResult<Arc<dyn dint_secrets::SecretStore>> {
@@ -303,6 +331,9 @@ pub async fn set_api_key(
     provider: String,
     key: String,
 ) -> CmdResult<()> {
+    if Subscription::from_provider_id(&provider).is_some() {
+        return Err(CmdError::from("Sign in to a subscription with “Sign in”, not with a key"));
+    }
     config::write_key(secrets(&state)?.as_ref(), &scope, &provider, &key).map_err(CmdError::from)?;
     tracing::info!(account = %format!("{scope}.{provider}"), "API key stored");
     refresh(&state);
@@ -332,6 +363,8 @@ pub async fn delete_api_key(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ModelInfo")]
 pub struct ModelDto {
     pub id: String,
     pub name: String,
@@ -344,15 +377,10 @@ fn provider_for(
     kind: Option<String>,
     base_url: Option<String>,
 ) -> Result<(Arc<dyn dint_plugin::LlmProvider>, String), String> {
-    let cfg = shared.config();
-    let kind = kind.filter(|k| !k.is_empty()).unwrap_or(cfg.settings.provider.clone());
-    let base = base_url
-        .filter(|u| !u.trim().is_empty())
-        .map(|u| u.trim().to_owned())
-        .or_else(|| cfg.settings.base_url_for(&kind));
+    let settings = shared.config().settings;
+    let kind = kind.filter(|k| !k.trim().is_empty()).unwrap_or(settings.provider.clone());
     let secrets = shared.secrets();
-    let key = config::read_key(secrets.as_deref(), "llm", &kind);
-    let p = config::build_provider(&kind, base.as_deref(), key, &cfg.settings.net())?;
+    let p = shared.resolver.provider(&settings, secrets.as_ref(), &kind, base_url.as_deref())?;
     Ok((p, kind))
 }
 
@@ -373,6 +401,7 @@ pub async fn list_models(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct TestResult {
     pub ok: bool,
     pub message: String,
@@ -425,7 +454,13 @@ pub async fn ai_complete(state: State<'_, AppState>, task: String, text: String)
     blocking(move || improve_text(&shared, &task, &text, None)).await
 }
 
-/// Clean up `text` with `mode`'s prompt (or the generic cleanup prompt).
+/// Time budget of user-requested AI rewrites ("Improve with AI", mode tests).
+const EXPLICIT_BUDGET: Duration = Duration::from_secs(30);
+/// User-requested rewrites may change the length a lot.
+const EXPLICIT_MAX_CHANGE: f64 = 10.0;
+
+/// Clean up `text` with `mode`'s prompt (or the generic cleanup prompt), as a
+/// [`TextJob`] without registry pipeline.
 pub fn improve_text(
     shared: &AiShared,
     task: &str,
@@ -436,50 +471,38 @@ pub fn improve_text(
         return Err("Nothing to improve".into());
     }
     let vocab = shared.vocabulary_terms();
-    let ctx = TextContext::default();
-    if let Some(mode) = mode.filter(|m| m.llm.is_some()) {
-        let r = processor::resolve_for_mode(shared, mode)?;
-        let req =
-            processor::build_request(text, &ctx, mode, &r.model, &vocab).ok_or("This mode has no AI step")?;
-        return r.provider.complete(&req).map(|r| r.text.trim().to_owned()).map_err(|e| e.to_string());
-    }
-    let vars = [
-        ("language", "the language of the text".to_owned()),
-        ("style", "neutral".to_owned()),
-        ("vocabulary", if vocab.is_empty() { "none".to_owned() } else { vocab.join(", ") }),
-    ]
-    .into_iter()
-    .collect();
-    let req = CompletionRequest {
-        model: String::new(),
-        messages: vec![
-            Message::text(Role::System, prompts::render(prompts::CLEANUP, &vars)),
-            Message::text(Role::User, prompts::transcript_block(text)),
-        ],
-        max_tokens: Some(((text.len() / 2) as u32).clamp(256, 4096)),
-        temperature: Some(0.2),
-        json_schema: None,
+    let job = TextJob {
+        mode: mode.filter(|m| m.llm.is_some()),
+        task,
+        pipeline: Pipeline::Skip,
+        cleanup: CleanupStep::Explicit,
+        budget: EXPLICIT_BUDGET,
+        max_change: EXPLICIT_MAX_CHANGE,
+        vocabulary: &vocab,
+        ..TextJob::new(text)
     };
-    let out = complete_with(shared, task, req)?.text;
-    processor::accept(text, &out, 10.0)
+    explicit_result(job.run(None, Some(shared)))
+}
+
+fn explicit_result(out: dint_ai::TextOutput) -> Result<String, String> {
+    match out.cleanup {
+        CleanupOutcome::Applied { .. } => Ok(out.text),
+        CleanupOutcome::Unavailable(e) | CleanupOutcome::Failed(e) => Err(e),
+        CleanupOutcome::NotRun => Err("Nothing to improve".into()),
+    }
 }
 
 // ---------- CLIProxyAPI (experimental) ----------
 
 fn management(shared: &AiShared) -> Result<CliProxyManagement, String> {
-    let cfg = shared.config();
-    if !cfg.settings.cliproxy_enabled {
-        return Err("CLIProxyAPI is off in Settings → AI".into());
-    }
     let secrets = shared.secrets();
-    let key = config::read_key(secrets.as_deref(), "llm", CLIPROXY_MANAGEMENT)
-        .ok_or("CLIProxyAPI management key missing")?;
-    CliProxyManagement::new(&cfg.settings.cliproxy_base_url, key, &cfg.settings.net())
-        .map_err(|e| e.to_string())
+    dint_ai::cliproxy_management(&shared.config().settings, secrets.as_deref())
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "LoginStart")]
 pub struct LoginStartDto {
     pub state: String,
     pub url: String,
@@ -521,10 +544,165 @@ pub async fn cliproxy_remove(state: State<'_, AppState>, name: String) -> CmdRes
     blocking(move || management(&shared)?.delete_auth_file(&name).map_err(|e| e.to_string())).await
 }
 
+// ---------- subscription login (direct OAuth, experimental) ----------
+
+/// Pending logins expire after this long.
+const LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SubscriptionLogin")]
+pub struct SubscriptionLoginDto {
+    pub state: String,
+    pub url: String,
+    /// What the browser address bar starts with after login.
+    pub redirect_prefix: String,
+}
+
+/// Build the login URL and open it in the browser. The user signs in, copies
+/// the URL the browser lands on (a localhost page that does not load) and
+/// pastes it into [`subscription_login_finish`].
+#[tauri::command]
+pub async fn subscription_login_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    subscription: Subscription,
+) -> CmdResult<SubscriptionLoginDto> {
+    if state.ai.config().settings.local_only {
+        return Err(CmdError::from("Local-only mode is on: turn it off to sign in to a cloud subscription"));
+    }
+    let pending = dint_llm::start_login(subscription).map_err(|e| CmdError::from(e.to_string()))?;
+    let dto = SubscriptionLoginDto {
+        state: pending.state.clone(),
+        url: pending.url.clone(),
+        redirect_prefix: subscription.redirect_uri().to_owned(),
+    };
+    {
+        let mut logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins.retain(|_, (_, at)| at.elapsed() < LOGIN_TTL);
+        logins.insert(pending.state.clone(), (pending, std::time::Instant::now()));
+    }
+    use tauri_plugin_opener::OpenerExt;
+    if let Err(e) = app.opener().open_url(&dto.url, None::<&str>) {
+        tracing::warn!(%e, "opening the login page failed; the user can copy the link");
+    }
+    Ok(dto)
+}
+
+/// Open the login page of a pending login again (system browser).
+#[tauri::command]
+pub async fn subscription_login_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    login: String,
+) -> CmdResult<()> {
+    let url = {
+        let logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins
+            .get(&login)
+            .map(|(p, _)| p.url.clone())
+            .ok_or_else(|| CmdError::from("This login expired. Click “Sign in” again."))?
+    };
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(&url, None::<&str>).map_err(CmdError::from)
+}
+
+/// Exchange the pasted redirect URL (or code) for tokens and store them.
+#[tauri::command]
+pub async fn subscription_login_finish(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    login: String,
+    pasted: String,
+) -> CmdResult<SubscriptionAccountDto> {
+    // Taken out before the exchange: an authorization code can be used once,
+    // so a double submit must not send it twice.
+    let pending = {
+        let mut logins = state.ai.pending_logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins.remove(&login).filter(|(_, at)| at.elapsed() < LOGIN_TTL).ok_or_else(|| {
+            CmdError::from("This login expired or is already being finished. Click “Sign in” again.")
+        })?
+    };
+    let (pending, started) = pending;
+    let secrets = secrets(&state)?;
+    let net = state.ai.config().settings.net();
+    let sub = pending.subscription;
+    let result = run_blocking({
+        let pending = pending.clone();
+        move || dint_llm::finish_login(&pending, &pasted, &net).map_err(|e| e.to_string())
+    })
+    .await;
+    let tokens = match result {
+        Ok(t) => t,
+        Err(e) => {
+            // Only a code that never reached the vendor (bad paste) may be retried.
+            if !e.contains("rejected") {
+                state
+                    .ai
+                    .pending_logins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(login, (pending, started));
+            }
+            return Err(CmdError::from(e));
+        }
+    };
+    let email = tokens.email.clone();
+    // Off the async thread: the lock may be held by a refresh doing network I/O.
+    blocking(move || sub.with_login_lock(|| config::save_subscription(secrets.as_ref(), sub, &tokens)))
+        .await?;
+    tracing::info!(subscription = ?sub, "subscription signed in");
+    refresh(&state);
+    changed(&app);
+    Ok(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SubscriptionAccount")]
+pub struct SubscriptionAccountDto {
+    pub subscription: Subscription,
+    pub name: &'static str,
+    pub email: Option<String>,
+}
+
+/// Signed-in subscriptions (never the tokens).
+#[tauri::command]
+pub async fn subscription_accounts(state: State<'_, AppState>) -> CmdResult<Vec<SubscriptionAccountDto>> {
+    let secrets = state.ai.secrets();
+    Ok(Subscription::ALL
+        .into_iter()
+        .filter_map(|sub| {
+            let t = config::subscription_tokens(secrets.as_deref(), sub)?;
+            Some(SubscriptionAccountDto { subscription: sub, name: sub.display_name(), email: t.email })
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn subscription_logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    subscription: Subscription,
+) -> CmdResult<bool> {
+    let r = config::secret_ref("llm", subscription.provider_id()).map_err(CmdError::from)?;
+    let store = secrets(&state)?;
+    let removed =
+        blocking(move || subscription.with_login_lock(|| store.delete(&r)).map_err(|e| e.to_string()))
+            .await?;
+    refresh(&state);
+    changed(&app);
+    Ok(removed)
+}
+
 // ---------- voice modes ----------
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "ModesState")]
 pub struct ModesDto {
     pub modes: Vec<VoiceMode>,
     pub builtin_ids: Vec<&'static str>,
@@ -599,6 +777,7 @@ pub async fn save_rules(state: State<'_, AppState>, rules: Vec<AppRule>) -> CmdR
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ImportResult {
     pub modes: usize,
     pub rules: usize,
@@ -651,6 +830,7 @@ pub async fn import_modes(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 /// Returns the TOML; `path` is the written file, if any.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ExportResult {
     pub toml: String,
     pub path: Option<String>,
@@ -719,6 +899,7 @@ pub async fn set_mode_override(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct ModeTestResult {
     pub prompt: Option<String>,
     pub output: Option<String>,
@@ -745,9 +926,17 @@ pub async fn test_mode(
         return Ok(ModeTestResult { prompt, output: None, error: None });
     }
     let r = run_blocking(move || {
-        let resolved = processor::resolve_for_mode(&shared, &mode)?;
-        let budget = Duration::from_secs(30);
-        processor::cleanup(&text, &TextContext::default(), &mode, &resolved, &vocab, budget, 10.0)
+        // Larger budget than dictation: the user waits for this on purpose.
+        let job = TextJob {
+            mode: Some(&mode),
+            pipeline: Pipeline::Skip,
+            cleanup: CleanupStep::Explicit,
+            budget: EXPLICIT_BUDGET,
+            max_change: EXPLICIT_MAX_CHANGE,
+            vocabulary: &vocab,
+            ..TextJob::new(&text)
+        };
+        explicit_result(job.run(None, Some(&*shared)))
     })
     .await;
     Ok(match r {
@@ -770,7 +959,7 @@ mod tests {
             AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
         s.tasks.insert(
             "summary".into(),
-            config::TaskOverride { provider: "anthropic".into(), model: "claude".into() },
+            dint_ai::TaskOverride { provider: "anthropic".into(), model: "claude".into() },
         );
         s.save(&store).unwrap();
         config::write_key(&secrets, "llm", "openai", "sk-test-1234567890abcdefghij").unwrap();
@@ -790,55 +979,80 @@ mod tests {
 
     #[test]
     fn providers_are_built_from_settings_and_keys() {
-        let secrets = MemoryStore::new();
+        let secrets = Arc::new(MemoryStore::new());
+        let store_arc: Arc<dyn SecretStore> = secrets.clone();
         let mut s =
             AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&store_arc));
         assert!(cfg.task("cleanup").unwrap_err().contains("key missing"));
 
-        config::write_key(&secrets, "llm", "openai", "sk-xyz").unwrap();
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        config::write_key(secrets.as_ref(), "llm", "openai", "sk-xyz").unwrap();
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&store_arc));
         let r = cfg.task("cleanup").unwrap();
         assert_eq!((r.kind.as_str(), r.model.as_str()), ("openai", "gpt-4o-mini"));
         assert_eq!(r.provider.name(), "OpenAI");
 
         s.tasks.insert(
             "summary".into(),
-            config::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
+            dint_ai::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
         );
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&store_arc));
         assert_eq!(cfg.task("summary").unwrap().model, "llama3");
         assert_eq!(cfg.task("summary").unwrap().kind, "ollama");
 
         s.local_only = true;
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&store_arc));
         assert!(cfg.task("cleanup").unwrap_err().contains("Local-only"));
         assert!(cfg.task("summary").is_ok(), "ollama is local");
 
-        let none = AiConfig::build(AiSettings::default(), Some(&secrets));
+        let none = AiConfig::build(&dint_ai::Resolver::new(), AiSettings::default(), Some(&store_arc));
+        let sub = AiSettings {
+            provider: "claude-subscription".into(),
+            model: "claude-x".into(),
+            ..Default::default()
+        };
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), sub.clone(), Some(&store_arc));
+        assert!(cfg.task("cleanup").unwrap_err().contains("not signed in"));
+        let tokens = dint_llm::OAuthTokens {
+            access: "a".into(),
+            refresh: "r".into(),
+            expires_at: u64::MAX / 2,
+            account_id: None,
+            email: Some("me@x.y".into()),
+            refresh_at: 0,
+        };
+        config::save_subscription(secrets.as_ref(), Subscription::Claude, &tokens).unwrap();
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), sub.clone(), Some(&store_arc));
+        assert_eq!(cfg.task("cleanup").unwrap().provider.name(), "Claude subscription (Pro/Max)");
+        let local = AiConfig::build(
+            &dint_ai::Resolver::new(),
+            AiSettings { local_only: true, ..sub },
+            Some(&store_arc),
+        );
+        assert!(local.task("cleanup").unwrap_err().contains("Local-only"));
         assert!(none.task("cleanup").is_err());
         assert!(
-            config::is_loopback("http://127.0.0.1:11434/v1") && config::is_loopback("http://localhost/x")
+            dint_ai::is_loopback("http://127.0.0.1:11434/v1") && dint_ai::is_loopback("http://localhost/x")
         );
-        assert!(!config::is_loopback("https://api.openai.com/v1"));
+        assert!(!dint_ai::is_loopback("https://api.openai.com/v1"));
     }
 
     #[test]
     fn cloud_stt_needs_opt_in_and_consent() {
         let secrets = MemoryStore::new();
         let mut s = AiSettings::default();
-        assert!(config::build_stt(&s, Some(&secrets)).unwrap().is_none(), "local by default");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).unwrap().is_none(), "local by default");
         s.stt_engine = "cloud".into();
-        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no consent");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err(), "no consent");
         s.stt_consent = true;
-        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no key");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err(), "no key");
         config::write_key(&secrets, "stt", "openai", "sk-1").unwrap();
-        let stt = config::build_stt(&s, Some(&secrets)).unwrap().unwrap();
+        let stt = dint_ai::resolve_stt(&s, Some(&secrets)).unwrap().unwrap();
         use dint_plugin::Plugin;
         assert_eq!(stt.manifest().id, "io.dint.stt.openai");
-        assert_eq!(modes::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
+        assert_eq!(dint_llm::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
         s.local_only = true;
-        assert!(config::build_stt(&s, Some(&secrets)).is_err());
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err());
     }
 
     #[test]

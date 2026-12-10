@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { api, errorText, type DownloadProgress, type Settings } from "../api";
+import { api, type Settings } from "../api";
+import { useModelDownload } from "../hooks";
 import {
   DIARIZE_KEY,
   LIVE_TRANSCRIPT_KEY,
@@ -10,9 +10,10 @@ import {
   type RecordingInfo,
   type SystemAudioStatus,
 } from "../api/meetings";
-import { formatBytes, mediaApi, type StorageInfo } from "../api/media";
+import { mediaApi, type StorageInfo } from "../api/media";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "../components/UpdateBanner";
+import { errorText, formatBytes } from "../utils";
 
 const KEYS = [
   MIC_DEVICE_KEY,
@@ -41,38 +42,20 @@ export function RecordingSection() {
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-
   // Progress of the speaker-detection model download (shared `model-download` event).
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    listen<DownloadProgress>("model-download", (e) => {
-      if (e.payload.model !== info?.diarize.model) return;
-      if (e.payload.done) {
-        setProgress(null);
-        if (e.payload.error) setError(`Download failed: ${e.payload.error}`);
-        meetingsApi.info().then(setInfo).catch(() => {});
-      } else {
-        setProgress(e.payload);
-      }
-    }).then((u) => (disposed ? u() : (unlisten = u)));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [info?.diarize.model]);
+  const { progress, start } = useModelDownload({
+    accept: (model) => model === info?.diarize.model,
+    onDone: (p) => {
+      if (p.error) setError(`Download failed: ${p.error}`);
+      meetingsApi.info().then(setInfo).catch(() => {});
+    },
+  });
 
   const downloadDiarize = async () => {
     if (!info) return;
-    try {
-      setError(null);
-      setProgress({ model: info.diarize.model, downloaded: 0, total: null, done: false, error: null });
-      await api.downloadModel(info.diarize.model);
-    } catch (e) {
-      setProgress(null);
-      setError(errorText(e));
-    }
+    setError(null);
+    const failed = await start(info.diarize.model);
+    if (failed) setError(failed);
   };
 
   useEffect(() => {
@@ -90,6 +73,13 @@ export function RecordingSection() {
     } catch (e) {
       setError(errorText(e));
     }
+  };
+
+  /** Number inputs for non-optional settings: ignore empty/invalid input (the
+   *  backend refuses null for these keys; the default comes from get_settings). */
+  const setNumber = (key: string, raw: string) => {
+    const n = numOrNull(raw);
+    if (n !== null) void set(key, n);
   };
 
   const cleanNow = async () => {
@@ -134,7 +124,7 @@ export function RecordingSection() {
           <span>Record system audio (other participants)</span>
           <Switch
             label="Record system audio"
-            checked={s[SYSTEM_AUDIO_KEY] !== false}
+            checked={s[SYSTEM_AUDIO_KEY] === true}
             disabled={sys !== null && sys.state === "unsupported"}
             onChange={(v: boolean) => set(SYSTEM_AUDIO_KEY, v)}
           />
@@ -148,14 +138,14 @@ export function RecordingSection() {
         </div>
         <div className="setting-row">
           <span>Live transcript while recording</span>
-          <Switch label="Live transcript" checked={s[LIVE_TRANSCRIPT_KEY] !== false} onChange={(v: boolean) => set(LIVE_TRANSCRIPT_KEY, v)} />
+          <Switch label="Live transcript" checked={s[LIVE_TRANSCRIPT_KEY] === true} onChange={(v: boolean) => set(LIVE_TRANSCRIPT_KEY, v)} />
         </div>
         <div className="muted small">Draft text during the meeting; the accurate transcript replaces it when the meeting ends.</div>
         <div className="setting-row">
           <span>Detect speakers</span>
-          <Switch label="Detect speakers" checked={s[DIARIZE_KEY] !== false} onChange={(v: boolean) => set(DIARIZE_KEY, v)} />
+          <Switch label="Detect speakers" checked={s[DIARIZE_KEY] === true} onChange={(v: boolean) => set(DIARIZE_KEY, v)} />
         </div>
-        {info && s[DIARIZE_KEY] !== false && (
+        {info && s[DIARIZE_KEY] === true && (
           <div className="setting-row">
             <span className="muted small">
               {info.diarize.installed
@@ -209,8 +199,8 @@ export function RecordingSection() {
           <input
             type="number"
             min={50}
-            value={Number(s["recording.min_free_mb_audio"] ?? 200)}
-            onChange={(e) => set("recording.min_free_mb_audio", numOrNull(e.target.value) ?? 200)}
+            value={Number(s["recording.min_free_mb_audio"])}
+            onChange={(e) => setNumber("recording.min_free_mb_audio", e.target.value)}
           />
         </label>
         <label className="setting-row">
@@ -218,8 +208,8 @@ export function RecordingSection() {
           <input
             type="number"
             min={100}
-            value={Number(s["recording.min_free_mb_video"] ?? 500)}
-            onChange={(e) => set("recording.min_free_mb_video", numOrNull(e.target.value) ?? 500)}
+            value={Number(s["recording.min_free_mb_video"])}
+            onChange={(e) => setNumber("recording.min_free_mb_video", e.target.value)}
           />
         </label>
         <div className="setting-row">
@@ -246,7 +236,7 @@ export function RecordingSection() {
         {info && !info.screenSupported && <div className="muted small">Screen recording is only available on macOS.</div>}
         <label className="setting-row">
           <span>Frame rate</span>
-          <select value={String(s["video.fps"] ?? 30)} onChange={(e) => set("video.fps", Number(e.target.value))}>
+          <select value={String(s["video.fps"])} onChange={(e) => set("video.fps", Number(e.target.value))}>
             {[15, 24, 30, 60].map((f) => (
               <option key={f} value={f}>
                 {f} fps
@@ -256,14 +246,14 @@ export function RecordingSection() {
         </label>
         <label className="setting-row">
           <span>Codec</span>
-          <select value={(s["video.codec"] as string) ?? "h264"} onChange={(e) => set("video.codec", e.target.value)}>
+          <select value={s["video.codec"] as string} onChange={(e) => set("video.codec", e.target.value)}>
             <option value="h264">H.264 (most compatible)</option>
             <option value="hevc">HEVC (smaller files)</option>
           </select>
         </label>
         <label className="setting-row">
           <span>Maximum resolution</span>
-          <select value={(s["video.max_resolution"] as string) ?? "1080p"} onChange={(e) => set("video.max_resolution", e.target.value)}>
+          <select value={s["video.max_resolution"] as string} onChange={(e) => set("video.max_resolution", e.target.value)}>
             <option value="720p">720p</option>
             <option value="1080p">1080p</option>
             <option value="1440p">1440p</option>
@@ -273,7 +263,7 @@ export function RecordingSection() {
         </label>
         <div className="setting-row">
           <span>Show mouse cursor</span>
-          <Switch label="Show mouse cursor" checked={s["video.show_cursor"] !== false} onChange={(v: boolean) => set("video.show_cursor", v)} />
+          <Switch label="Show mouse cursor" checked={s["video.show_cursor"] === true} onChange={(v: boolean) => set("video.show_cursor", v)} />
         </div>
       </div>
     </>

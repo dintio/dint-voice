@@ -10,8 +10,14 @@
 //!   streaming engine, committed text is inserted while the user speaks
 //!   (A2); otherwise the full recording is transcribed and inserted after
 //!   release (A3).
+//! * Text goes through one [`dint_ai::TextJob`] (pipeline, then the voice
+//!   mode's LLM cleanup via the host's [`dint_ai::TextEnv`]); the LLM call
+//!   never runs while the registry lock is held.
 //! * [`ShortcutController`] maps a global shortcut (hold or toggle, A1) to
 //!   [`Dictator::start`] / [`Dictator::stop`].
+//! * [`Inserter`] is insert-with-fallback over the registered text
+//!   inserters (panic guard, per-app preference); [`Dictator::insert_text`]
+//!   uses it for insertions outside a dictation.
 
 mod dictator;
 mod insert;
@@ -21,7 +27,8 @@ mod shortcut;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-pub use dictator::{Dictator, SessionHook, StatusCallback, TargetFn};
+pub use dictator::{Dictator, SessionHook, StartGuard, StatusCallback, TargetFn};
+pub use insert::{InsertPreferences, Inserter};
 pub use shortcut::{MIN_HOLD, ShortcutController, ShortcutMode};
 
 /// Settings for a dictation. Changes apply to the next session.
@@ -42,6 +49,9 @@ pub struct DictationConfig {
     /// Insert the result into the focused app. `false` keeps it in the
     /// history only (voice mode `insert = none` / `clipboard`).
     pub insert: bool,
+    /// Voice mode of the session (set by the session hook). Selects the text
+    /// processors and the LLM cleanup prompt; its id is stored with the dictation.
+    pub voice_mode: Option<dint_modes::VoiceMode>,
 }
 
 impl Default for DictationConfig {
@@ -54,6 +64,7 @@ impl Default for DictationConfig {
             sample_rate: 16_000,
             audio_device: None,
             insert: true,
+            voice_mode: None,
         }
     }
 }
@@ -116,6 +127,8 @@ pub enum Error {
     Audio(String),
     /// The global shortcut could not be registered (human readable).
     Shortcut(String),
+    /// The start guard refused (e.g. a meeting records); human readable.
+    Blocked(String),
 }
 
 impl fmt::Display for Error {
@@ -126,7 +139,7 @@ impl fmt::Display for Error {
             Self::NoSpeechEngine(None) => f.write_str("No speech engine is installed"),
             Self::NoAudioSource => f.write_str("No microphone is available"),
             Self::Audio(e) => write!(f, "Could not open the microphone: {e}"),
-            Self::Shortcut(e) => f.write_str(e),
+            Self::Shortcut(e) | Self::Blocked(e) => f.write_str(e),
         }
     }
 }

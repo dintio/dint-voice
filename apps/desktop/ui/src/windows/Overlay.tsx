@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { DictationStatus } from "../api";
-import { followTheme, shellApi, subscribe, type OverlayAction, type OverlayButton, type OverlayView } from "../api/shell";
+import { followTheme, shellApi, type OverlayAction, type OverlayButton, type OverlayView } from "../api/shell";
+import { useTauriEvent } from "../hooks";
 
 const BARS = 40;
 
@@ -29,25 +29,21 @@ export function OverlayWindow() {
       .overlayView()
       .then(setView)
       .catch(() => {});
-    return subscribe<OverlayView>("overlay-view", (v) => {
-      setView(v);
-      if (v.state === "idle") setLevels(Array(BARS).fill(0));
-    });
   }, []);
+  useTauriEvent("overlay-view", (v) => {
+    setView(v);
+    if (v.state === "idle") setLevels(Array(BARS).fill(0));
+  });
 
   // Level meter: ~30 fps max, last 40 values.
-  useEffect(
-    () =>
-      subscribe<DictationStatus>("dictation-status", (s) => {
-        if (s.state !== "recording" || s.level == null) return;
-        const now = performance.now();
-        if (now - lastLevel.current < 33) return;
-        lastLevel.current = now;
-        const level = Math.max(0, Math.min(1, s.level));
-        setLevels((prev) => [...prev.slice(1 - BARS), level]);
-      }),
-    [],
-  );
+  useTauriEvent("dictation-status", (s) => {
+    if (s.state !== "recording" || s.level == null) return;
+    const now = performance.now();
+    if (now - lastLevel.current < 33) return;
+    lastLevel.current = now;
+    const level = Math.max(0, Math.min(1, s.level));
+    setLevels((prev) => [...prev.slice(1 - BARS), level]);
+  });
 
   const act = (action: OverlayAction) => {
     shellApi.overlayAction(action).catch((e) => console.warn("overlay action failed", e));

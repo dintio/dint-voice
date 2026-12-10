@@ -288,6 +288,7 @@ pub fn retention_due(last: Option<OffsetDateTime>, now: OffsetDateTime) -> bool 
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
 pub struct RetentionResult {
     pub deleted_files: usize,
     pub freed_bytes: u64,
@@ -303,7 +304,7 @@ pub fn run_retention(app: &AppHandle) -> RetentionResult {
         (
             s.get(&dint_store::keys::RETENTION_AUDIO_DAYS).ok().flatten(),
             s.get(&dint_store::keys::RETENTION_VIDEO_DAYS).ok().flatten(),
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO).unwrap_or(200),
+            s.get_or_default(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO),
         )
     };
     let protected = protected_ids(app);
@@ -358,6 +359,8 @@ fn protected_ids(app: &AppHandle) -> std::collections::HashSet<uuid::Uuid> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "Waveform")]
 pub struct WaveformDto {
     pub duration_ms: u64,
     /// `[min, max]` pairs in `-1..1`, `width` buckets.
@@ -447,6 +450,8 @@ use crate::meetings::screen::camera;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "CameraDevice")]
 pub struct CameraDeviceDto {
     pub id: String,
     pub name: String,
@@ -485,8 +490,8 @@ async fn camera_stop(app: AppHandle) -> CmdResult<()> {
 
 /// Async (never on the main thread); `camera::status` does not wait on a start.
 #[tauri::command]
-async fn camera_status() -> camera::CameraStatusDto {
-    camera::status()
+async fn camera_status(app: AppHandle) -> camera::CameraStatusDto {
+    camera::status(&app)
 }
 
 /// Open System Settings → Privacy & Security → Camera.
@@ -515,6 +520,8 @@ fn region_done(app: AppHandle, rect: Option<crate::meetings::screen::RegionArg>)
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "StorageInfo")]
 pub struct StorageDto {
     pub free_bytes: Option<u64>,
     pub audio_dir: String,

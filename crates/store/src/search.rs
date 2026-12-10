@@ -76,6 +76,8 @@ mod tests {
             duration_ms: 0,
             model: None,
             audio: None,
+            voice_mode: None,
+            engine: None,
         }
     }
 

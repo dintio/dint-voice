@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import { useAction } from "../hooks";
 import {
   aiApi,
   TASKS,
   type AiSettings,
   type AiState,
   type KeyScope,
-  type LoginProvider,
   type ModelInfo,
+  type Subscription,
+  type SubscriptionAccount,
+  type SubscriptionLogin,
 } from "../api/ai";
+import { KeyField, keyStored, ProviderPicker } from "../components/AiConfig";
+import { EVENTS, subscribe } from "../ipc";
+import { CliProxyBlock } from "./CliProxyBlock";
 import { Switch } from "../pages/Plugins";
+import { errorText } from "../utils";
 
-const LOGIN_PROVIDERS: { id: LoginProvider; label: string }[] = [
-  { id: "claude", label: "Claude" },
-  { id: "codex", label: "ChatGPT / Codex" },
-  { id: "gemini", label: "Gemini" },
-  { id: "copilot", label: "GitHub Copilot" },
-  { id: "xai", label: "xAI" },
-  { id: "kimi", label: "Kimi" },
+const SUBSCRIPTIONS: { id: Subscription; provider: string; label: string }[] = [
+  { id: "claude", provider: "claude-subscription", label: "Claude (Pro/Max)" },
+  { id: "codex", provider: "codex-subscription", label: "ChatGPT / Codex (Plus/Pro)" },
 ];
+const isSubscription = (provider: string) => SUBSCRIPTIONS.some((s) => s.provider === provider);
 
 const TASK_LABELS: Record<string, string> = {
   cleanup: "Cleanup (voice modes)",
@@ -32,9 +35,18 @@ export function AISection() {
   const [draft, setDraft] = useState<AiSettings | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
-  const [busy, setBusy] = useState(false);
 
-  const fail = (e: unknown) => setMessage({ text: errorText(e), error: true });
+  const fail = useCallback((e: unknown) => setMessage({ text: errorText(e), error: true }), []);
+  const action = useAction({ onError: fail, onSuccess: () => {} });
+  const busy = action.busy;
+  const [signedIn, setSignedIn] = useState<SubscriptionAccount[]>([]);
+  const loadSignedIn = useCallback(() => {
+    aiApi.subscriptionAccounts().then(setSignedIn).catch(fail);
+  }, [fail]);
+  useEffect(() => {
+    loadSignedIn();
+    return subscribe(EVENTS.aiChanged, loadSignedIn);
+  }, [loadSignedIn]);
 
   const load = useCallback(() => {
     aiApi
@@ -59,17 +71,11 @@ export function AISection() {
     }
   };
 
-  const run = async (f: () => Promise<string | void>) => {
-    setBusy(true);
-    try {
+  const run = (f: () => Promise<string | void>) =>
+    action.run(async () => {
       const text = await f();
       if (text) setMessage({ text, error: false });
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   if (!state || !draft) {
     return (
@@ -81,7 +87,7 @@ export function AISection() {
   }
 
   const provider = state.providers.find((p) => p.id === draft.provider);
-  const hasKey = (scope: KeyScope, id: string) => state.keys[`${scope}.${id}`] ?? false;
+  const hasKey = (scope: KeyScope, id: string) => keyStored(state, scope, id);
   const refreshKeys = async () => setState(await aiApi.get());
 
   const fetchModels = () =>
@@ -119,27 +125,22 @@ export function AISection() {
               anywhere.
             </div>
           </div>
-          <select
+          <ProviderPicker
+            markLocal
+            providers={state.providers.filter(
+              (p) => providerVisible(p.id, p.experimental, draft, signedIn) || p.id === draft.provider,
+            )}
             value={draft.provider}
-            onChange={(e) => {
+            onChange={(provider) => {
               setModels([]);
-              save({ ...draft, provider: e.target.value, baseUrl: "", model: "" });
+              save({ ...draft, provider, baseUrl: "", model: "" });
             }}
-          >
-            {state.providers
-              .filter((p) => !p.experimental || draft.cliproxyEnabled || p.id === draft.provider)
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                  {p.local ? " · local" : ""}
-                </option>
-              ))}
-          </select>
+          />
         </div>
 
         {draft.provider !== "none" && provider && (
           <>
-            {draft.provider !== "cliproxy" && (
+            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
               <div className="setting-row">
                 <div className="ai-field">
                   <div>Base URL</div>
@@ -155,7 +156,7 @@ export function AISection() {
               </div>
             )}
 
-            {draft.provider !== "cliproxy" && (
+            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
               <KeyField
                 label="API key"
                 scope="llm"
@@ -206,7 +207,7 @@ export function AISection() {
                       >
                         <option value="">Same as above</option>
                         {state.providers
-                          .filter((p) => !p.experimental || draft.cliproxyEnabled)
+                          .filter((p) => providerVisible(p.id, p.experimental, draft, signedIn) || p.id === o.provider)
                           .map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -333,6 +334,15 @@ export function AISection() {
         )}
       </div>
 
+      <SubscriptionBlock
+        draft={draft}
+        accounts={signedIn}
+        reload={loadSignedIn}
+        save={save}
+        fail={fail}
+        done={(text) => setMessage({ text, error: false })}
+      />
+
       <CliProxyBlock draft={draft} state={state} save={save} refreshKeys={refreshKeys} fail={fail} />
 
       {message && <div className={message.error ? "small error-text" : "small muted"}>{message.text}</div>}
@@ -369,104 +379,66 @@ function ModelInput(props: {
   );
 }
 
-/** Write-only key field: the stored key is never shown or returned. */
-function KeyField(props: {
-  label: string;
-  scope: KeyScope;
-  provider: string;
-  stored: boolean;
-  optional?: boolean;
-  onChange: () => void;
-  onError: (e: unknown) => void;
-}) {
-  const [value, setValue] = useState("");
-  const save = async () => {
-    try {
-      await aiApi.setKey(props.scope, props.provider, value);
-      setValue("");
-      props.onChange();
-    } catch (e) {
-      props.onError(e);
-    }
-  };
-  const remove = async () => {
-    try {
-      await aiApi.deleteKey(props.scope, props.provider);
-      props.onChange();
-    } catch (e) {
-      props.onError(e);
-    }
-  };
-  return (
-    <div className="setting-row">
-      <div className="ai-field">
-        <div>
-          {props.label}
-          {props.optional ? <span className="small muted"> (optional)</span> : null}
-          {props.stored && <span className="tag">saved</span>}
-        </div>
-        <input
-          className="ai-input"
-          type="password"
-          autoComplete="off"
-          placeholder={props.stored ? "•••••••• (enter a new key to replace)" : "Paste key"}
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          spellCheck={false}
-        />
-      </div>
-      <div className="btn-row">
-        <button className="btn small primary" onClick={save} disabled={!value.trim()}>
-          Save
-        </button>
-        {props.stored && (
-          <button className="btn small ghost" onClick={remove}>
-            Remove
-          </button>
-        )}
-      </div>
-    </div>
-  );
+/** Experimental providers are listed once they are set up. */
+function providerVisible(id: string, experimental: boolean, draft: AiSettings, signedIn: SubscriptionAccount[]) {
+  if (!experimental) return true;
+  const sub = SUBSCRIPTIONS.find((s) => s.provider === id);
+  if (sub) return signedIn.some((a) => a.subscription === sub.id);
+  return draft.cliproxyEnabled;
 }
 
-function CliProxyBlock(props: {
+/**
+ * Sign in with a Claude or ChatGPT subscription, the way CLIProxyAPI and the
+ * official CLIs do: open the login page, then paste back the URL the browser
+ * lands on (a localhost page that does not load).
+ */
+function SubscriptionBlock(props: {
   draft: AiSettings;
-  state: AiState;
+  accounts: SubscriptionAccount[];
+  reload: () => void;
   save: (s: AiSettings) => Promise<void>;
-  refreshKeys: () => Promise<void>;
   fail: (e: unknown) => void;
+  done: (text: string) => void;
 }) {
-  const { draft, save, fail } = props;
-  const [accounts, setAccounts] = useState<
-    { name: string; provider: string | null; email: string | null; disabled: boolean }[] | null
-  >(null);
-  const [login, setLogin] = useState<string | null>(null);
-  const timer = useRef<number | undefined>(undefined);
+  const { draft, accounts, fail } = props;
+  const [login, setLogin] = useState<(SubscriptionLogin & { sub: (typeof SUBSCRIPTIONS)[number] }) | null>(null);
+  const [pasted, setPasted] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  const loadAccounts = useCallback(() => {
-    aiApi.cliproxyAccounts().then(setAccounts).catch(fail);
-  }, [fail]);
-
-  useEffect(() => () => window.clearInterval(timer.current), []);
-
-  const start = async (p: LoginProvider) => {
+  const start = async (sub: (typeof SUBSCRIPTIONS)[number]) => {
     try {
-      const s = await aiApi.cliproxyLoginStart(p);
-      setLogin(`Waiting for the ${p} login in your browser…`);
-      window.clearInterval(timer.current);
-      const started = Date.now();
-      timer.current = window.setInterval(async () => {
-        try {
-          const st = await aiApi.cliproxyLoginStatus(s.state);
-          if (st === "pending" && Date.now() - started < 5 * 60_000) return;
-          window.clearInterval(timer.current);
-          setLogin(st === "ok" ? "Signed in." : st === "pending" ? "Login timed out." : `Login failed: ${st.error}`);
-          loadAccounts();
-        } catch (e) {
-          window.clearInterval(timer.current);
-          fail(e);
-        }
-      }, 2000);
+      const l = await aiApi.subscriptionLoginStart(sub.id);
+      setPasted("");
+      setLogin({ ...l, sub });
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const finish = async () => {
+    if (!login || busy || !pasted.trim()) return;
+    setBusy(true);
+    try {
+      const acc = await aiApi.subscriptionLoginFinish(login.state, pasted);
+      setLogin(null);
+      setPasted("");
+      props.reload();
+      if (draft.provider === "none") await props.save({ ...draft, provider: login.sub.provider, baseUrl: "", model: "" });
+      props.done(`Signed in to ${acc.name}${acc.email ? ` as ${acc.email}` : ""}.`);
+    } catch (e) {
+      fail(e);
+      if (String(e).includes("expired") || String(e).includes("rejected")) setLogin(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = async (sub: Subscription) => {
+    try {
+      await aiApi.subscriptionLogout(sub);
+      props.reload();
+      const s = SUBSCRIPTIONS.find((x) => x.id === sub);
+      if (s && draft.provider === s.provider) props.done(`Signed out. Pick another provider above: ${s.label} no longer works.`);
     } catch (e) {
       fail(e);
     }
@@ -475,97 +447,91 @@ function CliProxyBlock(props: {
   return (
     <>
       <h2 className="section-title">
-        CLIProxyAPI <span className="tag">experimental</span>
+        Sign in with a subscription <span className="tag">experimental</span>
       </h2>
       <div className="card ai-card">
-        <div className="setting-row">
-          <div>
-            <div>Use a subscription via CLIProxyAPI</div>
-            <div className="small muted">
-              Routes AI requests through a CLIProxyAPI server running on this computer, signed in with your Claude,
-              ChatGPT or Gemini subscription.
-            </div>
-            <div className="small error-text ai-warning">
-              Using a consumer subscription this way may violate the provider’s terms of service and can get your
-              account limited or banned. Use at your own risk; an API key is the supported way.
-            </div>
-          </div>
-          <Switch
-            checked={draft.cliproxyEnabled}
-            label="Enable CLIProxyAPI"
-            onChange={(on) => save({ ...draft, cliproxyEnabled: on })}
-          />
+        <div className="small muted">
+          Use your Claude or ChatGPT subscription instead of an API key. No proxy needed: Dint Voice signs in directly.
         </div>
-        {draft.cliproxyEnabled && (
-          <>
+        <div className="small error-text ai-warning">
+          Using a consumer subscription outside the vendor’s own apps may violate their terms of service and can get
+          your account limited or banned. Use at your own risk; an API key is the supported way.
+        </div>
+        {SUBSCRIPTIONS.map((sub) => {
+          const acc = accounts.find((a) => a.subscription === sub.id);
+          return (
+            <div className="setting-row" key={sub.id}>
+              <div>
+                <div>{sub.label}</div>
+                <div className="small muted">
+                  {acc ? `Signed in${acc.email ? ` as ${acc.email}` : ""}` : "Not signed in"}
+                </div>
+              </div>
+              <div className="btn-row">
+                {acc && (
+                  <button
+                    className="btn small"
+                    onClick={() => props.save({ ...draft, provider: sub.provider, baseUrl: "", model: "" })}
+                    disabled={draft.provider === sub.provider}
+                  >
+                    {draft.provider === sub.provider ? "In use" : "Use"}
+                  </button>
+                )}
+                <button className={acc ? "btn small ghost" : "btn small primary"} onClick={() => start(sub)}>
+                  {acc ? "Sign in again" : "Sign in"}
+                </button>
+                {acc && (
+                  <button className="btn small ghost" onClick={() => logout(sub.id)}>
+                    Sign out
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {login && (
+          <div className="ai-login">
+            <ol className="small">
+              <li>
+                A browser window opened for {login.sub.label}. If not,{" "}
+                <button className="btn small ghost" onClick={() => aiApi.subscriptionLoginOpen(login.state).catch(fail)}>
+                  open the login page
+                </button>{" "}
+                or{" "}
+                <button className="btn small ghost" onClick={() => navigator.clipboard.writeText(login.url).catch(fail)}>
+                  copy the link
+                </button>
+                .
+              </li>
+              <li>Sign in and approve.</li>
+              <li>
+                The browser then shows a page that does not load, at <code>{login.redirectPrefix}?code=…</code>.
+                Copy that whole address from the address bar and paste it here.
+              </li>
+            </ol>
             <div className="setting-row">
               <div className="ai-field">
-                <div>Proxy address</div>
                 <input
                   className="ai-input"
-                  type="url"
-                  value={draft.cliproxyBaseUrl}
-                  onChange={(e) => save({ ...draft, cliproxyBaseUrl: e.target.value })}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={`${login.redirectPrefix}?code=…&state=…`}
+                  value={pasted}
+                  onChange={(e) => setPasted(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && finish()}
                 />
               </div>
-            </div>
-            <KeyField
-              label="Proxy API key"
-              scope="llm"
-              provider="cliproxy"
-              optional
-              stored={props.state.keys["llm.cliproxy"] ?? false}
-              onChange={props.refreshKeys}
-              onError={fail}
-            />
-            <KeyField
-              label="Management key"
-              scope="llm"
-              provider="cliproxy-management"
-              stored={props.state.keys["llm.cliproxy-management"] ?? false}
-              onChange={props.refreshKeys}
-              onError={fail}
-            />
-            <div className="setting-row">
-              <div>Sign in</div>
               <div className="btn-row">
-                {LOGIN_PROVIDERS.map((p) => (
-                  <button key={p.id} className="btn small" onClick={() => start(p.id)}>
-                    {p.label}
-                  </button>
-                ))}
+                <button className="btn small primary" onClick={finish} disabled={busy || !pasted.trim()}>
+                  {busy ? "Signing in…" : "Finish sign-in"}
+                </button>
+                <button className="btn small ghost" onClick={() => setLogin(null)}>
+                  Cancel
+                </button>
               </div>
             </div>
-            {login && <div className="small muted">{login}</div>}
-            <div className="setting-row">
-              <div>Accounts</div>
-              <button className="btn small ghost" onClick={loadAccounts}>
-                Refresh
-              </button>
-            </div>
-            {accounts && (
-              <div className="list">
-                {accounts.length === 0 && <div className="small muted">No accounts linked.</div>}
-                {accounts.map((a) => (
-                  <div className="row" key={a.name}>
-                    <div className="row-main">
-                      <div className="row-text">{a.email ?? a.name}</div>
-                      <div className="row-meta">
-                        {a.provider ?? "unknown"}
-                        {a.disabled ? " · disabled" : ""}
-                      </div>
-                    </div>
-                    <button
-                      className="btn small ghost"
-                      onClick={() => aiApi.cliproxyRemove(a.name).then(loadAccounts).catch(fail)}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
+          </div>
         )}
       </div>
     </>

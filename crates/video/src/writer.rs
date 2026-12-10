@@ -59,6 +59,25 @@ pub struct VideoTrackStats {
     pub error: Option<String>,
 }
 
+fn stats_of(i: &Inner) -> VideoTrackStats {
+    VideoTrackStats {
+        pacer: i.pacer.stats(),
+        dropped_frames: i.dropped,
+        bytes: i.encoder.as_ref().map_or(0, |e| e.bytes_written()),
+        error: i.error.as_ref().map(ToString::to_string),
+    }
+}
+
+/// See [`VideoTrackWriter::stats_handle`].
+#[derive(Clone)]
+pub struct VideoStatsHandle(Arc<Mutex<Inner>>);
+
+impl VideoStatsHandle {
+    pub fn stats(&self) -> VideoTrackStats {
+        stats_of(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 pub struct VideoTrackWriter {
     kind: TrackKind,
     final_path: PathBuf,
@@ -160,13 +179,13 @@ impl VideoTrackWriter {
     }
 
     pub fn stats(&self) -> VideoTrackStats {
-        let i = self.inner.lock().unwrap();
-        VideoTrackStats {
-            pacer: i.pacer.stats(),
-            dropped_frames: i.dropped,
-            bytes: i.encoder.as_ref().map_or(0, |e| e.bytes_written()),
-            error: i.error.as_ref().map(ToString::to_string),
-        }
+        stats_of(&self.inner.lock().unwrap())
+    }
+
+    /// Cloneable view on [`Self::stats`] that stays valid after the writer
+    /// moved into a session (status polling).
+    pub fn stats_handle(&self) -> VideoStatsHandle {
+        VideoStatsHandle(self.inner.clone())
     }
 
     pub fn final_path(&self) -> &Path {
@@ -228,6 +247,14 @@ impl TrackWriter for VideoTrackWriter {
 
     fn finalize(self: Box<Self>) -> io::Result<FinishedTrack> {
         (*self).finish().map(|(t, _)| t).map_err(io::Error::from)
+    }
+
+    /// Session t0: start the timeline and the pump thread.
+    fn begin(&mut self, t0_ns: u64) {
+        self.start(t0_ns);
+        if let Err(e) = self.spawn_pump() {
+            tracing::warn!("video pump: {e}");
+        }
     }
 
     fn pause(&mut self) {

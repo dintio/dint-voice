@@ -759,6 +759,8 @@ mod tests {
             assert!(matches!(s.resolve("link/x.wav"), Err(MediaError::PathOutsideRoot(_))));
             assert!(!s.contains(&outside.join("x.wav")));
         }
+        #[cfg(not(unix))]
+        let _ = &d;
         assert!(s.contains(&s.root().canonicalize().unwrap().join("2026/x.wav")));
     }
 

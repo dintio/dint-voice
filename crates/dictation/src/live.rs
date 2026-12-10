@@ -6,11 +6,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
+use dint_ai::{Pipeline, TextJob};
 use dint_core::InsertMethod;
+use dint_modes::VoiceMode;
 use dint_plugin::{Registry, SpeechStream, Stage, TextContext};
 
 use crate::insert::Inserter;
-use crate::{guard, join_words, read};
+use crate::{guard, join_words};
 
 pub(crate) enum Msg {
     Samples(Vec<f32>),
@@ -45,6 +47,7 @@ impl LiveWorker {
         registry: Arc<RwLock<Registry>>,
         inserter: Inserter,
         ctx: TextContext,
+        mode: Option<VoiceMode>,
         cancelled: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -53,6 +56,7 @@ impl LiveWorker {
                 registry,
                 inserter,
                 ctx,
+                mode,
                 cancelled,
                 unsent: String::new(),
                 out: LiveOutcome {
@@ -102,6 +106,7 @@ struct Worker {
     registry: Arc<RwLock<Registry>>,
     inserter: Inserter,
     ctx: TextContext,
+    mode: Option<VoiceMode>,
     cancelled: Arc<AtomicBool>,
     /// Normalized text whose insertion failed; retried with the next piece.
     unsent: String,
@@ -168,7 +173,14 @@ impl Worker {
         let before = format!("{}{}", self.out.inserted, self.unsent);
         let mut ctx = self.ctx.clone();
         ctx.text_before = Some(before.clone());
-        let text = read(&self.registry).run_pipeline(piece, &ctx, Some(&[Stage::Normalize])).text;
+        // Live text only gets the Normalize stage (no LLM): it is typed right away.
+        let job = TextJob {
+            ctx,
+            mode: self.mode.as_ref(),
+            pipeline: Pipeline::Stages(&[Stage::Normalize]),
+            ..TextJob::new(piece)
+        };
+        let text = job.run(Some(&self.registry), None).text;
         let add = join_words(&before, &text);
         self.unsent.push_str(&add);
         if self.unsent.is_empty() {
