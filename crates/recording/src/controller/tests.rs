@@ -158,7 +158,8 @@ impl ActiveKind for FakeActive {
     fn before_stop(&mut self) {
         self.journal.push("before_stop");
     }
-    fn finish(self: Box<Self>, f: &FinishedRecording) -> Result<PostWork, String> {
+    fn finish(self: Box<Self>, f: &FinishedRecording, t0_ns: Option<u64>) -> Result<PostWork, String> {
+        assert!(t0_ns.is_some(), "recorded sessions have a t0");
         self.journal.push(format!("finish:{}", f.stop_reason.as_str()));
         let (journal, gate) = (self.journal.clone(), self.post_gate);
         Ok(Box::new(move || {

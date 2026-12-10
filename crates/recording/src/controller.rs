@@ -198,7 +198,8 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<(), String>;
 }
 
-fn store_start_error(e: dint_store::Error) -> RecordingError {
+/// Map a `Store::start_recording` error (`AlreadyRecording` = Busy).
+pub fn store_start_error(e: dint_store::Error) -> RecordingError {
     match e {
         dint_store::Error::AlreadyRecording { .. } => {
             RecordingError::busy("Another recording is still active; stop it first")
@@ -355,7 +356,8 @@ pub trait ActiveKind: Send {
     fn before_stop(&mut self) {}
     /// Synchronous part after a successful stop (rows that must exist before
     /// the command returns); the returned work runs on a background thread.
-    fn finish(self: Box<Self>, f: &FinishedRecording) -> Result<PostWork, String>;
+    /// `t0_ns` is the session t0 on the recording clock (A/V offsets).
+    fn finish(self: Box<Self>, f: &FinishedRecording, t0_ns: Option<u64>) -> Result<PostWork, String>;
     /// The recording failed at `stage` (row already marked failed): clean up
     /// what the kind owns, mark extra rows, tell the user.
     fn fail(self: Box<Self>, stage: FailStage, code: &str, message: &str);
@@ -872,12 +874,13 @@ impl RecordingController {
             return Err(not_running(Some(kind)));
         };
         active.before_stop();
-        let finished = {
+        let (finished, t0_ns) = {
             let mut s = lock(&live.session);
-            match s.finished().cloned() {
+            let f = match s.finished().cloned() {
                 Some(f) => Ok(f),
                 None => s.stop(reason),
-            }
+            };
+            (f, s.manifest().t0_clock_ns)
         };
         drop(live.ticker.take());
         inner.changed.notify_all();
@@ -888,9 +891,11 @@ impl RecordingController {
             Err(e) => {
                 let msg = e.to_string();
                 inner.fail_row(live.recording, e.code());
-                let idle = active.phase_status(Phase::Idle, Some(&msg));
+                inner.emit(SessionEvent::Status {
+                    kind,
+                    payload: active.phase_status(Phase::Idle, Some(&msg)),
+                });
                 active.fail(FailStage::Stop, e.code(), &msg);
-                inner.emit(SessionEvent::Status { kind, payload: idle });
                 inner.emit(SessionEvent::Changed { kind, phase: Phase::Idle });
                 return Err(RecordingError::failed(msg));
             }
@@ -909,7 +914,7 @@ impl RecordingController {
         }
         tracing::info!(kind = kind.as_str(), recording = %live.recording, reason = finished.stop_reason.as_str(), "recording stopped");
         let idle = active.phase_status(Phase::Idle, None);
-        let post = match active.finish(&finished) {
+        let post = match active.finish(&finished, t0_ns) {
             Ok(p) => p,
             Err(msg) => {
                 inner.emit(SessionEvent::Status { kind, payload: idle });
@@ -964,9 +969,11 @@ impl RecordingController {
         inner.fail_row(live.recording, code);
         inner.changed.notify_all();
         if let Some(active) = lock(&live.active).take() {
-            let idle = active.phase_status(Phase::Idle, Some(message));
+            inner.emit(SessionEvent::Status {
+                kind,
+                payload: active.phase_status(Phase::Idle, Some(message)),
+            });
             active.fail(FailStage::Arming, code, message);
-            inner.emit(SessionEvent::Status { kind, payload: idle });
         }
         inner.emit(SessionEvent::Changed { kind, phase: Phase::Idle });
     }

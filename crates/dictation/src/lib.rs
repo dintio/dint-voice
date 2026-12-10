@@ -21,7 +21,7 @@ mod shortcut;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-pub use dictator::{Dictator, SessionHook, StatusCallback, TargetFn};
+pub use dictator::{Dictator, SessionHook, StartGuard, StatusCallback, TargetFn};
 pub use shortcut::{MIN_HOLD, ShortcutController, ShortcutMode};
 
 /// Settings for a dictation. Changes apply to the next session.
@@ -116,6 +116,8 @@ pub enum Error {
     Audio(String),
     /// The global shortcut could not be registered (human readable).
     Shortcut(String),
+    /// The start guard refused (e.g. a meeting records); human readable.
+    Blocked(String),
 }
 
 impl fmt::Display for Error {
@@ -126,7 +128,7 @@ impl fmt::Display for Error {
             Self::NoSpeechEngine(None) => f.write_str("No speech engine is installed"),
             Self::NoAudioSource => f.write_str("No microphone is available"),
             Self::Audio(e) => write!(f, "Could not open the microphone: {e}"),
-            Self::Shortcut(e) => f.write_str(e),
+            Self::Shortcut(e) | Self::Blocked(e) => f.write_str(e),
         }
     }
 }
