@@ -9,7 +9,7 @@
 //! | `ui.theme` | native theme + `theme-changed` event |
 //! | `overlay.enabled`, `overlay.anchor` | overlay visibility / placement |
 //! | `notifications.*` | the running notifier |
-//! | `llm.*`, `stt.*`, `privacy.local_only` | AI providers + `ai-changed` event |
+//! | `llm.*`, `stt.*`, `privacy.local_only` | AI providers + `ai-changed` event (the only path: `ai_settings_set` just writes) |
 //!
 //! `shortcuts.quick` / `shortcuts.meeting` have their own watcher in `windows`.
 
@@ -117,5 +117,20 @@ mod tests {
         assert!(Actions::for_keys(["llm.provider"]).ai);
         assert!(Actions::for_keys(["privacy.local_only"]).ai);
         assert_eq!(Actions::for_keys(["video.fps", "window.main"]), Actions::default());
+    }
+
+    /// `ai_settings_set` only writes: every key it writes must make the
+    /// dispatcher refresh the providers and emit `ai-changed`.
+    #[test]
+    fn every_ai_settings_write_reaches_the_ai_action() {
+        let store = dint_store::Store::open_in_memory().unwrap();
+        let rx = store.subscribe_settings();
+        let settings = crate::ai::config::AiSettings { local_only: true, ..Default::default() };
+        settings.save(&store).unwrap();
+        let written: Vec<String> = rx.try_iter().flat_map(|c| c.keys).collect();
+        assert!(!written.is_empty());
+        for key in &written {
+            assert!(Actions::for_keys([key.as_str()]).ai, "{key} does not refresh AI");
+        }
     }
 }
