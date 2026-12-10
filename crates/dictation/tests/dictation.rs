@@ -482,6 +482,29 @@ fn all_inserters_fail_reports_and_keeps_history() {
 }
 
 #[test]
+fn no_inserter_available_keeps_the_text() {
+    // E.g. no text field focused: every inserter reports unavailable.
+    let h = harness(engine("tekst"), FakeMic::default(), vec![], false);
+    h.record(50);
+    let Status::NotInserted { dictation, message } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert!(message.contains("No way to insert"), "{message}");
+    assert_eq!(dictation.raw_text, "tekst");
+    assert!(!dictation.final_text.is_empty());
+    assert_eq!(h.finished_events(), 1);
+}
+
+#[test]
+fn live_insert_failure_keeps_the_text() {
+    let broken = FakeInserter::new(InsertMethod::Accessibility, true);
+    let h = harness(engine("hallo wereld"), FakeMic::default(), vec![broken], true);
+    h.record(80);
+    let Status::NotInserted { dictation, .. } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert!(dictation.raw_text.contains("hallo"), "{dictation:?}");
+    assert!(!dictation.final_text.is_empty());
+    assert_eq!(h.finished_events(), 1);
+}
+
+#[test]
 fn empty_transcript_goes_idle() {
     let ins = FakeInserter::new(InsertMethod::Accessibility, false);
     let h = harness(engine("   "), FakeMic::default(), vec![ins.clone()], false);

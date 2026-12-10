@@ -141,11 +141,11 @@ pub fn dictation_notification(prev: DictationState, status: &DictationStatus) ->
     }
     let lang = Lang::En;
     match status.state {
-        // Recognized but not inserted: the text is in the history.
+        // Recognized but not inserted: the text is in the history (never in the banner).
         DictationState::Failed if status.dictation.is_some() => Some(Notification::new(
             NotificationKind::Error { code: "E_NOT_INSERTED".into() },
             "Dictation not inserted",
-            "No text field was focused. The text is saved in Dictations.",
+            "The text could not be inserted. It is saved in Dictations.",
         )),
         DictationState::Failed => {
             let detail = status.message.as_deref().map(dint_diag::redact_text).unwrap_or_default();
@@ -537,6 +537,31 @@ mod tests {
         assert_eq!(dto.enabled.len(), NotificationKind::KEYS.len());
         assert!(!dto.enabled["error"]);
         assert!(dto.enabled["transcript_ready"]);
+    }
+
+    #[test]
+    fn not_inserted_notifies_without_transcript() {
+        let kept = DictationStatus {
+            state: DictationState::Failed,
+            message: Some("No way to insert text into this app is available".into()),
+            dictation: Some(crate::commands::DictationDto {
+                id: "1".into(),
+                created_at: String::new(),
+                raw_text: "canary".into(),
+                final_text: "canary text".into(),
+                language: None,
+                target_app: None,
+                insert_method: Some("none"),
+                duration_ms: 0,
+                model: None,
+            }),
+            ..Default::default()
+        };
+        let n = dictation_notification(DictationState::Transcribing, &kept).unwrap();
+        assert_eq!(n.kind, NotificationKind::Error { code: "E_NOT_INSERTED".into() });
+        assert!(n.text.is_none());
+        assert_eq!(n.privacy, dint_notify::Privacy::Metadata);
+        assert!(!n.title.contains("canary") && !n.body.contains("canary"));
     }
 
     #[test]

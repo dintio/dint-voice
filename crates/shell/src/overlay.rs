@@ -150,8 +150,10 @@ pub enum OverlayEvent {
         /// Optional detail (for [`OverlayErrorKind::Other`]).
         message: Option<String>,
     },
-    /// The dictation was recognized but could not be inserted (no text
+    /// The dictation was recognized but could not be inserted (e.g. no text
     /// field focused). Shown like an error, with the text and Copy / Open.
+    /// When the dictation started in a password field the text is never shown
+    /// and cannot be copied from the overlay (only Open).
     NotInserted {
         /// The recognized (final) text.
         text: String,
@@ -293,6 +295,8 @@ pub struct OverlayModel {
     error: Option<(OverlayErrorKind, Option<String>)>,
     /// Text of a dictation that could not be inserted (shown in `error`).
     kept_text: Option<String>,
+    /// The current/last dictation started in a password field.
+    secure_field: bool,
 }
 
 impl Default for OverlayModel {
@@ -325,6 +329,7 @@ impl OverlayModel {
             dictating: false,
             error: None,
             kept_text: None,
+            secure_field: false,
         }
     }
 
@@ -334,8 +339,9 @@ impl OverlayModel {
     }
 
     /// Text of the dictation that could not be inserted, while shown.
+    /// Never returned for a dictation into a password field.
     pub fn kept_text(&self) -> Option<&str> {
-        if self.state == OverlayState::Error { self.kept_text.as_deref() } else { None }
+        if self.state == OverlayState::Error && !self.secure_field { self.kept_text.as_deref() } else { None }
     }
 
     /// Changes the label language.
@@ -374,6 +380,7 @@ impl OverlayModel {
             OverlayEvent::DictationStarted { target_app, secure_field, locked } => {
                 self.error = None;
                 self.kept_text = None;
+                self.secure_field = secure_field;
                 self.suggestion = None;
                 self.expires_ms = None;
                 self.dictating = true;
@@ -474,7 +481,8 @@ impl OverlayModel {
                 self.suggestion = None;
                 self.expires_ms = None;
                 self.error = None;
-                self.kept_text = Some(text);
+                // Password field: remember only that something was kept.
+                self.kept_text = Some(if self.secure_field { String::new() } else { text });
                 self.state = S::Error;
             }
             OverlayEvent::ErrorDismissed => {
@@ -602,14 +610,20 @@ impl OverlayModel {
             }
             S::Error if self.kept_text.is_some() => {
                 v.icon = Some(PillIcon::Error);
-                v.text = if nl { "Geen tekstveld · bewaard" } else { "No text field · saved" }.into();
-                v.buttons = vec![OverlayButton::Copy, OverlayButton::OpenHistory];
-                v.balloon = Some(BalloonView {
-                    text: self.kept_text.clone().unwrap_or_default(),
-                    original: None,
-                    style: BalloonStyle::Notice,
-                    buttons: Vec::new(),
-                });
+                v.text = if nl { "Niet ingevoegd · bewaard" } else { "Not inserted · saved" }.into();
+                match self.kept_text() {
+                    Some(text) => {
+                        v.buttons = vec![OverlayButton::Copy, OverlayButton::OpenHistory];
+                        v.balloon = Some(BalloonView {
+                            text: text.to_owned(),
+                            original: None,
+                            style: BalloonStyle::Notice,
+                            buttons: Vec::new(),
+                        });
+                    }
+                    // Password field: never show the text.
+                    None => v.buttons = vec![OverlayButton::OpenHistory],
+                }
             }
             S::Error => {
                 v.icon = Some(PillIcon::Error);
@@ -856,7 +870,7 @@ mod tests {
         m.apply(E::ProcessingStarted);
         let v = m.apply(E::NotInserted { text: "hallo wereld".into() });
         assert_eq!(v.state, OverlayState::Error);
-        assert_eq!(v.text, "No text field · saved");
+        assert_eq!(v.text, "Not inserted · saved");
         assert_eq!(v.buttons, [OverlayButton::Copy, OverlayButton::OpenHistory]);
         assert_eq!(v.balloon.as_ref().map(|b| b.text.as_str()), Some("hallo wereld"));
         assert!(v.clickable);
@@ -874,6 +888,22 @@ mod tests {
         m.apply(E::NotInserted { text: "y".into() });
         start(&mut m);
         assert_eq!(m.kept_text(), None);
+    }
+
+    #[test]
+    fn not_inserted_never_shows_password_field_text() {
+        let mut m = OverlayModel::default();
+        m.apply(E::DictationStarted { target_app: None, secure_field: true, locked: false });
+        let v = m.apply(E::NotInserted { text: "geheim".into() });
+        assert_eq!(v.state, OverlayState::Error);
+        assert_eq!(v.buttons, [OverlayButton::OpenHistory]);
+        assert!(v.balloon.is_none());
+        assert!(!serde_json::to_string(&v).unwrap().contains("geheim"));
+        assert_eq!(m.kept_text(), None, "Copy has nothing to copy");
+        // The next, normal dictation shows its text again.
+        start(&mut m);
+        let v = m.apply(E::NotInserted { text: "hallo".into() });
+        assert_eq!(v.balloon.map(|b| b.text), Some("hallo".into()));
     }
 
     #[test]

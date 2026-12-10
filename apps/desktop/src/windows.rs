@@ -974,8 +974,13 @@ pub fn overlay_events(
         D::Idle if prev == D::Recording => out.push(OverlayEvent::DictationCancelled),
         D::Idle if prev == D::Transcribing => out.push(OverlayEvent::DictationFinished),
         D::Failed if prev != D::Failed => match &status.dictation {
-            // Recognized but not inserted: show the text with Copy / Open.
-            Some(d) if !d.final_text.trim().is_empty() => {
+            // Recognized but not inserted: show the text with Copy / Open, unless
+            // a missing permission caused it (then "Fix"; the text is in the history).
+            Some(d)
+                if !d.final_text.trim().is_empty()
+                    && error_kind(status.message.as_deref().unwrap_or_default())
+                        != OverlayErrorKind::AccessibilityPermission =>
+            {
                 out.push(OverlayEvent::NotInserted { text: d.final_text.clone() });
             }
             _ => {

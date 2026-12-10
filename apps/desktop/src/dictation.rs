@@ -75,7 +75,8 @@ pub struct DictationStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub level: Option<f32>,
-    /// The stored dictation, once inserted.
+    /// The stored dictation, once inserted (or, with `failed`, recognized
+    /// and saved but not inserted).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub dictation: Option<DictationDto>,
