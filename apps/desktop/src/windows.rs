@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use dint_recording::{DictationPhase, ToggleAction, ToggleTarget, toggle_action};
+use dint_recording::{ToggleAction, ToggleTarget, toggle_action};
 use dint_shell::overlay::{OverlayErrorKind, OverlayEvent, OverlayModel, OverlayState, OverlayView};
 use dint_shell::placement::HorizontalAlign;
 use dint_shell::window_state::{WindowLimits, WindowStateStore, default_placement, settings_key};
@@ -1442,7 +1442,7 @@ async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
     let has_last_dictation =
         app.state::<AppState>().store().recent_dictations(1).map(|v| !v.is_empty()).unwrap_or(false);
     Ok(QuickState {
-        dictating: snap.dictation == DictationPhase::Recording,
+        dictating: snap.dictation.holds_microphone(),
         meeting: snap.meeting(),
         has_last_dictation,
     })

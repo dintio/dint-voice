@@ -13,7 +13,7 @@ Domain terms used in the code and in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 | Post work | The kind's work after the recording stopped (mux, `video_files` row, meeting transcription), run on a background thread. |
 | Recording control | `dint_recording::RecordingControl`: one decision point for dictation + recordings behind every entry point (UI, tray, overlay, shortcuts, control socket, deep links). |
 | Control snapshot | `ControlSnapshot`: dictation phase plus the active recording kind/phase; subscribers (tray, overlay, keep-awake) get it on change. |
-| Start guard | `Dictator::set_start_guard`: refuses a dictation start (`Error::Blocked`) while a recording runs. |
+| Start guard | `Dictator::set_start_guard`: refuses a dictation start (`Error::Blocked`) while a recording runs. The other way round, a recording's precheck refuses while the dictation is `Starting` (device opening) or `Recording`. |
 
 ## AI (`dint-ai`)
 

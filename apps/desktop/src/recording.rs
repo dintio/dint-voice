@@ -42,6 +42,7 @@ impl DictationPort for AppDictation {
     fn phase(&self) -> DictationPhase {
         match self.runtime() {
             Ok(r) if r.dictator.is_recording() => DictationPhase::Recording,
+            Ok(r) if r.dictator.is_starting() => DictationPhase::Starting,
             Ok(r) if r.dictator.is_busy() => DictationPhase::Processing,
             _ => DictationPhase::Idle,
         }

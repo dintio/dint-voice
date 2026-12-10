@@ -23,6 +23,8 @@ struct FakeMic {
     open: Arc<AtomicBool>,
     opened: AtomicUsize,
     fail: bool,
+    /// Slow device: `open` waits for a message (or 5 s).
+    gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 struct MicStream {
@@ -53,6 +55,9 @@ impl AudioSource for FakeMic {
         Ok(vec![])
     }
     fn open(&self, _: Option<&str>, rate: u32, mut sink: AudioSink) -> PResult<Box<dyn AudioStream>> {
+        if let Some(g) = &self.gate {
+            let _ = g.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
         if self.fail {
             return Err(PluginError::Failed("device busy".into()));
         }
@@ -497,6 +502,37 @@ fn start_guard_blocks_without_side_effects() {
     blocked.store(false, Ordering::SeqCst);
     h.dictator.start().unwrap();
     h.dictator.cancel();
+}
+
+/// While the audio device opens slowly, the dictation reports "starting"
+/// (busy, not recording yet), so a recording can refuse to start meanwhile.
+#[test]
+fn starting_is_visible_while_the_device_opens() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let (release, gate) = std::sync::mpsc::channel();
+    let mic = FakeMic { gate: Some(Mutex::new(gate)), ..Default::default() };
+    let h = harness(engine("x"), mic, vec![ins], false);
+    assert!(!h.dictator.is_starting());
+    let d = h.dictator.clone();
+    let t = thread::spawn(move || d.start());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.dictator.is_starting() {
+        assert!(Instant::now() < deadline, "never starting");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(h.dictator.is_busy());
+    assert!(!h.dictator.is_recording());
+    release.send(()).unwrap();
+    t.join().unwrap().unwrap();
+    assert!(!h.dictator.is_starting());
+    assert!(h.dictator.is_recording());
+    h.dictator.cancel();
+    h.wait_done();
+
+    // A failed open clears it too.
+    let h = harness(engine("x"), FakeMic { fail: true, ..Default::default() }, vec![], false);
+    assert!(h.dictator.start().is_err());
+    assert!(!h.dictator.is_starting() && !h.dictator.is_busy());
 }
 
 #[test]

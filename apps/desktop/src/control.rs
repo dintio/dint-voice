@@ -148,7 +148,7 @@ pub fn status_info(snap: &ControlSnapshot) -> StatusInfo {
         return StatusInfo { state, mode, ..StatusInfo::idle() };
     }
     let state = match snap.dictation {
-        DictationPhase::Recording => SessionState::Recording,
+        DictationPhase::Starting | DictationPhase::Recording => SessionState::Recording,
         DictationPhase::Processing => SessionState::Processing,
         DictationPhase::Idle => return StatusInfo::idle(),
     };
