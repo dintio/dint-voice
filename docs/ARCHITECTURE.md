@@ -45,6 +45,7 @@ Workspace members: `apps/desktop` and `crates/*` (root `Cargo.toml`).
 | `modes` | Voice modes (language, STT choice, processors, LLM prompt, insert behaviour) and app/site rules; TOML import/export | host service |
 | `sync` | Persistent, content-addressed, resumable upload queue; targets: HTTP (tus-like) and folder | host service |
 | `video` | Screen recording: `VideoSource` (synthetic; macOS ScreenCaptureKit behind feature `sck`), frame pacer, ffmpeg encoder sidecar, fMP4 repair | host service |
+| `recording` | One recording session controller for meeting / screen / camera (`RecordingController`) and the `RecordingControl` behind every start/stop entry point; see [Recordings](#recordings) | orchestration |
 
 Dependency rules:
 
@@ -53,6 +54,7 @@ apps/desktop (Tauri) ──► all dint-* crates
 dictation ──► plugin, core            capture / engine / insertion ──► plugin, core
 shortcuts ──► plugin                  llm ──► plugin, net
 video ──► capture, core               sync ──► store, core      modes ──► store
+recording ──► capture, store, core
 store / media ──► core                diag ──► probe            plugin ──► core
 core ──► (nothing of ours)
 ```
@@ -84,10 +86,11 @@ The Tauri layer is a thin adapter. Each module owns one area and declares its co
 | `tray` | Tray icon and menu | – | – |
 | `control` | Single instance, CLI control socket, deep links | `cli_path` | `pair-request`, `oauth-callback` |
 | `lifecycle` | Autostart, ordered shutdown, keep-awake | `get_autostart`, `set_autostart`, `quit_app` | – |
+| `recording` | Host side of `dint-recording`: managed `Recordings` (controller) and `Control` (`RecordingControl`), store adapter, event sink, dictation/session ports, error mapping | – | (forwards `meeting-status`, `screen-status`, `camera-status`) |
 | `ai/` (`config`, `modes`, `processor`) | LLM/STT providers, secrets, voice modes, AI cleanup plugin | `ai_settings_get`, `ai_settings_set`, `set_api_key`, `has_api_key`, `delete_api_key`, `list_models`, `test_provider`, `ai_complete`, `cliproxy_login_start`, `cliproxy_login_status`, `cliproxy_accounts`, `cliproxy_remove`, `list_modes`, `save_mode`, `delete_mode`, `list_rules`, `save_rules`, `import_modes`, `import_modes_text`, `export_modes`, `set_default_mode`, `set_mode_override`, `test_mode` | `ai-changed` |
 | `ops` | Notifications, diagnostics, system probe, logging setup | `get_notification_settings`, `set_notification_settings`, `notification_history`, `clear_notification_history`, `diagnostics_preview`, `diagnostics_bundle`, `open_logs_folder`, `system_info`, `get_diagnostics_settings`, `set_diagnostics_settings`, `notify_update_available` | `notifications-changed` |
-| `media` | `dint-media://` playback, waveform, storage, retention | `waveform`, `storage_info`, `run_retention_now` | – |
-| `meetings` (+ `meetings/export`, `screen`, `transcribe`) | Meeting + screen recording, import, transcription, summaries, export (md/txt/srt/vtt/json) | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
+| `media` | `dint-media://` playback, waveform, storage, retention, camera commands | `waveform`, `storage_info`, `run_retention_now`, `camera_devices`, `camera_start`, `camera_stop`, … | `camera-status`, `camera-finished` |
+| `meetings` (+ `meetings/export`, `live`, `screen`, `camera`, `transcribe`) | Meeting, screen and camera recording kinds (adapters for `dint-recording`), import, transcription, summaries, export (md/txt/srt/vtt/json) | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
 | `sync` | Upload queue / folder sync | `get_sync_settings`, `set_sync_settings`, `pick_sync_folder`, `set_sync_token`, `sync_status`, `sync_now`, `test_connection` | `sync-status` |
 | `plugins` | Builds the registry at startup (no commands) | – | – |
 | `state` | `AppState`: data dirs, store, registry, shared AI config | – | – |
@@ -124,19 +127,27 @@ Startup (`main.rs`):
 4. Open the store (migrations) and crash recovery (`recover_interrupted`).
 5. Load plugins (`plugins::load`), emit `app.started`.
 6. Build Tauri: plugins (updater, process, notification, dialog, opener, deep-link), state, `invoke` router, `dint-media` protocol.
-7. `setup`, in order: `ops` → `ai` → dictation `Runtime` → `windows` → `tray` → `media` (retention thread) → `meetings` → `sync` → `lifecycle` → `control` (serves the control socket).
+7. `setup`, in order: `ops` → `ai` → dictation `Runtime` → `windows` → `tray` → `recording` (controller, `RecordingControl`, dictation start guard) → `media` (retention thread) → `meetings` → `sync` → `lifecycle` (recording watch) → `control` (serves the control socket).
 
 Shutdown (`lifecycle.rs`):
 
 - Closing the last window never quits; only an explicit quit (tray, `dint quit`, `quit_app`) does. `on_exit_requested` prevents other exits.
-- On `RunEvent::Exit`: save all window geometry, drop the keep-awake assertion, then the `dint_shell::lifecycle::ShutdownCoordinator` runs its participants in order: **meeting recording** (`order::RECORDING`) → **dictation runtime** (`order::ENGINE`) → **plugins** (`order::PLUGINS`, stops plugin processes). If setup did not run, a minimal fallback stops the runtime and the plugins.
-- While a meeting records, a keep-awake assertion (`dint_shell::power`) is held.
+- On `RunEvent::Exit`: save all window geometry, drop the keep-awake assertion, then the `dint_shell::lifecycle::ShutdownCoordinator` runs its participants in order: **recordings** (`order::RECORDING`: the controller stops whatever records with `StopReason::Shutdown` and waits up to 10 s for mux / video rows; meeting transcription is not waited for, an unfinished meeting is recovered) → **dictation runtime** (`order::ENGINE`) → **plugins** (`order::PLUGINS`, stops plugin processes). If setup did not run, a minimal fallback stops the runtime and the plugins.
+- While any recording (meeting, screen, camera) runs, a keep-awake assertion (`dint_shell::power`) is held. Keep-awake, the meeting overlay and the tray follow `RecordingControl::subscribe` (no polling).
+
+## Recordings
+
+`crates/recording` (framework neutral, no Tauri) owns the recording lifecycle once:
+
+- **`RecordingController`**: one active slot for meeting / screen / camera. `start` reserves the slot (`Starting`) under a short lock, then runs the slow work (devices, ffmpeg, files) without holding it; a second start gets `Busy`. It writes the `recordings` row (`start_recording`, `set_recording_state` on Recording/Paused, `finish_recording` with Done/Failed and the `StopReason`), runs the ticker and the status loop (aborts, notices, kind polls), stops with a reason, pauses/resumes, and runs the kind's post-processing on a background thread. `shutdown(timeout)` refuses new starts, stops with `StopReason::Shutdown` and waits for post-processing. Events go to a callback (`SessionEvent::Status` / `Changed` / `PostDone`), which the app forwards to the existing Tauri events.
+- **Kinds are adapters** (`KindAdapter` + `ActiveKind`) in `apps/desktop/src/meetings*`: they supply tracks and writers (`prepare`), extra rows (`persist_before/after`), status payloads (as JSON, so the DTO shapes stay in the app) and post-finish work (meeting: transcription; screen/camera: mux + `video_files` row). Video writers start at the session t0 through `TrackWriter::begin`.
+- **`RecordingControl`**: the one place that decides what start / stop / toggle / pause / cancel do, for every entry point (UI commands, tray, overlay, quick panel, global shortcuts, control socket, deep links). It sits over a `DictationPort` and a `SessionPort`, keeps dictation and recordings mutually exclusive (also for shortcut dictation through the `Dictator` start guard; the recording-side check runs after the slot reservation), and notifies subscribers when the combined `ControlSnapshot` changes. Errors are one `RecordingError` whose `ErrorKind` maps to the control socket's kinds (Busy → `busy`, NotActive/Unsupported → `unsupported`, Unavailable/Failed → `internal`).
 
 ## Single instance, `dint` CLI and deep links
 
 - **Single instance** (`dint-ipc`): the first process for a data directory takes `run/instance.lock` and serves the control API on `run/instance.sock` (Unix socket, 0600) or a named pipe `\\.\pipe\io.dint.voice-<key>` (Windows, owner-only ACL). The protocol is newline-delimited JSON-RPC 2.0.
 - **`dint` CLI** (binary `dint` in `crates/ipc`, `cargo build -p dint-ipc --bin dint`) talks to the running app: `toggle`, `start [--meeting]`, `stop`, `cancel`, `status [--json]`, `show`, `quit`, `open <url>`, `transcribe <file> [--language] [--headless]`, `export <id> [--format md|txt|srt|vtt|json] [--out]`, `search <query> [--limit] [--json]`. Global `--data-dir` (or `DINT_VOICE_DATA_DIR`). Exit codes: 0 ok, 1 error, 2 usage, 3 not running, 4 permission, 5 busy, 6 disabled. The app looks for `dint` next to its own executable (`cli_path`).
-- **Deep links** (`dint://`, registered via `tauri-plugin-deep-link`, also accepted as forwarded argv) are parsed strictly by `dint_ipc::links`: `dint://pair?…`, `dint://open/meeting/<uuid>`, `dint://open/dictation/<uuid>`, `dint://record/start?mode=dictation|meeting` (asks for confirmation), `dint://record/stop`, `dint://oauth/callback?state=…&code=…`. Anything else is rejected; secrets in links are redacted in logs.
+- **Deep links** (`dint://`, registered via `tauri-plugin-deep-link`, also accepted as forwarded argv) are parsed strictly by `dint_ipc::links`: `dint://pair?…`, `dint://open/meeting/<uuid>`, `dint://open/dictation/<uuid>`, `dint://record/start?mode=dictation|meeting` (needs "control from scripts" enabled, like the CLI, and asks for confirmation), `dint://record/stop`, `dint://oauth/callback?state=…&code=…`. Anything else is rejected; secrets in links are redacted in logs.
 
 ## Secrets
 
@@ -216,3 +227,16 @@ DINT_VOICE_DATA_DIR=/tmp/dv pnpm tauri dev                           # app on sa
 Logging: `DINT_LOG` (or `RUST_LOG`), default `info,dint=debug`.
 
 CI (`.github/workflows/ci.yml`) runs the UI build and typecheck, `cargo fmt` (macOS), `clippy -D warnings` and tests on macOS, Windows and Linux. Releases and auto-update: [RELEASING.md](RELEASING.md).
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| Recording kind | Meeting (mic + system audio), screen (video + mic) or camera (ffmpeg webcam + mic); one at a time. |
+| Session controller | `dint_recording::RecordingController`: the single active recording slot and its lifecycle. |
+| Starting reservation | The slot is taken (`Phase::Starting`) before devices open, so concurrent starts fail fast without holding a lock across slow work. |
+| Kind adapter | `KindAdapter` / `ActiveKind`: per-kind code plugged into the controller (tracks, rows, status payload, post-processing). |
+| Post work | The kind's work after the recording stopped (mux, `video_files` row, meeting transcription), run on a background thread. |
+| Recording control | `dint_recording::RecordingControl`: one decision point for dictation + recordings behind every entry point. |
+| Control snapshot | `ControlSnapshot`: dictation phase plus the active recording kind/phase; subscribers get it on change. |
+| Start guard | `Dictator::set_start_guard`: refuses a dictation start (`Error::Blocked`) while a recording runs. |
