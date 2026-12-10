@@ -50,7 +50,12 @@ impl SessionPort for FakeSessions {
     fn view(&self) -> Option<SessionView> {
         *lock(&self.view)
     }
-    fn start(&self, kind: Kind) -> Result<String, RecordingError> {
+    fn start(
+        &self,
+        kind: Kind,
+        precheck: &dyn Fn() -> Result<(), RecordingError>,
+    ) -> Result<String, RecordingError> {
+        precheck()?;
         self.set(kind, Phase::Arming);
         lock(&self.log).push(format!("start:{}", kind.as_str()));
         Ok("rec-1".into())
@@ -128,7 +133,7 @@ fn dictation_and_recordings_exclude_each_other() {
     c.start(Mode::Dictation).unwrap();
     let e = c.start(Mode::Recording(Kind::Meeting)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Busy);
-    let e = c.start_recording(Kind::Screen, || Ok("x".into())).unwrap_err();
+    let e = c.start_recording(Kind::Screen, |pre| pre().map(|_| "x".into())).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Busy);
     c.stop(None).unwrap();
     assert_eq!(*lock(&d.log), ["start", "stop"]);

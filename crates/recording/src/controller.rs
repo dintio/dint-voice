@@ -208,32 +208,40 @@ pub fn store_start_error(e: dint_store::Error) -> RecordingError {
     }
 }
 
-macro_rules! impl_store_ops {
-    ($store:expr, $self:ident) => {
-        fn settings(&$self, video: bool) -> SessionSettings {
-            SessionSettings::read(&$store, video)
-        }
-        fn start_recording(&$self, rec: &Recording) -> Result<(), RecordingError> {
-            $store.start_recording(rec).map(|_| ()).map_err(store_start_error)
-        }
-        fn set_recording_state(&$self, id: Id<Recording>, state: RecordingState) -> Result<(), String> {
-            $store.set_recording_state(id, state).map_err(|e| e.to_string())
-        }
-        fn finish_recording(
-            &$self,
-            id: Id<Recording>,
-            state: RecordingState,
-            reason: Option<StopReason>,
-            duration_ms: u64,
-            error_code: Option<&str>,
-        ) -> Result<(), String> {
-            $store.finish_recording(id, state, reason, duration_ms, error_code).map_err(|e| e.to_string())
-        }
-    };
+/// Access to a real [`Store`]; everything implementing it is a
+/// [`SessionStore`] (the app wraps its `AppState`).
+pub trait WithStore: Send + Sync {
+    fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R;
 }
 
-impl SessionStore for Mutex<Store> {
-    impl_store_ops!(self.lock().unwrap_or_else(|e| e.into_inner()), self);
+impl WithStore for Mutex<Store> {
+    fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
+        f(&lock(self))
+    }
+}
+
+impl<T: WithStore> SessionStore for T {
+    fn settings(&self, video: bool) -> SessionSettings {
+        self.with_store(|s| SessionSettings::read(s, video))
+    }
+    fn start_recording(&self, rec: &Recording) -> Result<(), RecordingError> {
+        self.with_store(|s| s.start_recording(rec).map(|_| ()).map_err(store_start_error))
+    }
+    fn set_recording_state(&self, id: Id<Recording>, state: RecordingState) -> Result<(), String> {
+        self.with_store(|s| s.set_recording_state(id, state).map_err(|e| e.to_string()))
+    }
+    fn finish_recording(
+        &self,
+        id: Id<Recording>,
+        state: RecordingState,
+        reason: Option<StopReason>,
+        duration_ms: u64,
+        error_code: Option<&str>,
+    ) -> Result<(), String> {
+        self.with_store(|s| {
+            s.finish_recording(id, state, reason, duration_ms, error_code).map_err(|e| e.to_string())
+        })
+    }
 }
 
 /// Static controller settings.
@@ -588,6 +596,17 @@ impl RecordingController {
 
     /// Start a recording. Refuses (Busy) while any recording runs or starts.
     pub fn start(&self, adapter: Box<dyn KindAdapter>) -> Result<StartInfo, RecordingError> {
+        self.start_with(adapter, &|| Ok(()))
+    }
+
+    /// [`Self::start`] with a check that runs after the slot is reserved and
+    /// before any slow work (e.g. "no dictation is recording"), so the
+    /// check and the reservation cannot race with the other side.
+    pub fn start_with(
+        &self,
+        adapter: Box<dyn KindAdapter>,
+        precheck: &dyn Fn() -> Result<(), RecordingError>,
+    ) -> Result<StartInfo, RecordingError> {
         let inner = &*self.inner;
         let kind = adapter.kind();
         let mut reservation = {
@@ -601,6 +620,7 @@ impl RecordingController {
             st.entry = Some(Entry { kind, slot: Slot::Starting });
             Reservation { inner, kind, armed: true }
         };
+        precheck()?;
         inner.emit(SessionEvent::Changed { kind, phase: Phase::Starting });
 
         let mut rec = Recording::new(kind.store_kind(), inner.cfg.device_id.clone());

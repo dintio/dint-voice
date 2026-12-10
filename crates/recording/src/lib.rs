@@ -16,7 +16,7 @@ pub use control::{
 pub use controller::{
     ActiveKind, ControllerConfig, EventCallback, FailStage, Kind, KindAdapter, Phase, PostWork, PrepareCtx,
     Prepared, RecordingController, SessionEnd, SessionEvent, SessionSettings, SessionStore, SessionView,
-    ShutdownReport, StartInfo, session_config, session_end,
+    ShutdownReport, StartInfo, WithStore, session_config, session_end, store_start_error,
 };
 pub use error::{ErrorKind, RecordingError};
 

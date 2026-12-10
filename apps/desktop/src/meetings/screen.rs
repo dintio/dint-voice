@@ -267,7 +267,7 @@ fn start(app: &AppHandle, target_id: &str, region: Option<Region>) -> Result<Str
     if lock(&meetings.active).is_some() {
         return Err("A meeting is recording; stop it first".into());
     }
-    if camera::is_recording() {
+    if crate::recording::is_active(app) {
         return Err("A camera recording is running; stop it first".into());
     }
     let reservation = {
@@ -775,7 +775,7 @@ pub async fn transcribe_recording(app: AppHandle, id: String) -> CmdResult<Strin
 pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()> {
     let meetings = app.state::<Meetings>();
     if matches!(lock(&meetings.screen).as_ref(), Some(ScreenSlot::Active(a)) if a.recording.to_string() == id)
-        || camera::active_id().is_some_and(|a| a == id)
+        || crate::recording::is_active_recording(&app, &id)
     {
         return Err("Stop the recording before deleting it".into());
     }

@@ -254,7 +254,7 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     if active.is_some() {
         return Err("A meeting is already recording".into());
     }
-    if lock(&meetings.screen).is_some() || screen::camera::is_recording() {
+    if lock(&meetings.screen).is_some() || crate::recording::is_active(app) {
         return Err(OTHER_RECORDING.into());
     }
     let state = app.state::<AppState>();

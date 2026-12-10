@@ -364,6 +364,23 @@ fn starting_reservation_blocks_other_starts_without_holding_the_lock() {
 }
 
 #[test]
+fn precheck_runs_after_the_reservation() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    let c2 = c.clone();
+    let j = Journal::default();
+    let e = c
+        .start_with(rig.kind(Kind::Meeting, &j), &|| {
+            assert_eq!(c2.active_kind(), Some(Kind::Meeting), "slot reserved before the check");
+            Err(RecordingError::busy("dictating"))
+        })
+        .unwrap_err();
+    assert_eq!(e.message, "dictating");
+    assert!(!c.is_active());
+    assert!(j.all().is_empty(), "nothing prepared");
+}
+
+#[test]
 fn slot_is_released_when_prepare_fails() {
     let rig = Rig::new();
     let c = rig.controller();

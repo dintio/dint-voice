@@ -38,8 +38,14 @@ pub trait DictationPort: Send + Sync {
 /// The recording sessions as seen by [`RecordingControl`].
 pub trait SessionPort: Send + Sync {
     fn view(&self) -> Option<SessionView>;
-    /// Start a recording that needs no parameters (the meeting); returns its id.
-    fn start(&self, kind: Kind) -> Result<String, RecordingError>;
+    /// Start a recording that needs no parameters (the meeting); returns its
+    /// id. `precheck` must run once the slot is reserved
+    /// ([`crate::RecordingController::start_with`]).
+    fn start(
+        &self,
+        kind: Kind,
+        precheck: &dyn Fn() -> Result<(), RecordingError>,
+    ) -> Result<String, RecordingError>;
     fn stop(&self, kind: Option<Kind>) -> Result<Kind, RecordingError>;
     fn pause(&self, kind: Option<Kind>, paused: bool) -> Result<(), RecordingError>;
 }
@@ -235,26 +241,33 @@ impl RecordingControl {
                 self.inner.dictation.start()?;
                 Ok("started".into())
             }
-            Mode::Recording(kind) => self.start_recording(kind, || self.inner.sessions.start(kind)),
+            Mode::Recording(kind) => {
+                self.start_recording(kind, |precheck| self.inner.sessions.start(kind, precheck))
+            }
         }
     }
 
     /// Start a recording through `start` (screen and camera bring their own
-    /// parameters) after the exclusivity check.
+    /// parameters). `start` gets the dictation check to pass on to
+    /// [`crate::RecordingController::start_with`].
     pub fn start_recording(
         &self,
         kind: Kind,
-        start: impl FnOnce() -> Result<String, RecordingError>,
+        start: impl FnOnce(&dyn Fn() -> Result<(), RecordingError>) -> Result<String, RecordingError>,
     ) -> Result<String, RecordingError> {
         let _g = lock(&self.inner.start_lock);
-        let snap = self.snapshot();
-        if let Some(k) = snap.recording {
+        if let Some(k) = self.inner.sessions.view().map(|v| v.kind) {
             return Err(RecordingError::busy(k.busy_message(kind)));
         }
-        if snap.dictation == DictationPhase::Recording {
-            return Err(RecordingError::busy(DICTATION_RUNNING));
-        }
-        start()
+        let dictation = self.inner.dictation.clone();
+        let precheck = move || {
+            if dictation.phase() == DictationPhase::Recording {
+                Err(RecordingError::busy(DICTATION_RUNNING))
+            } else {
+                Ok(())
+            }
+        };
+        start(&precheck)
     }
 
     /// Run a toggle; returns the action taken and the start id (if any).
