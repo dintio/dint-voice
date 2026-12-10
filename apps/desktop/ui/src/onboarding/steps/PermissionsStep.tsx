@@ -2,15 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { onboardingApi, type PermissionId, type PermissionStatus } from "../api";
 import { useI18n, type StringKey } from "../i18n";
-import { useError, ErrorLine } from "./common";
-
-const PERM_ICONS: Record<PermissionId, string> = {
-  microphone: "🎙️",
-  accessibility: "⌨️",
-  screen: "🖥️",
-  camera: "📷",
-  notifications: "🔔",
-};
+import { useError, ErrorLine, Icon } from "./common";
 
 export function PermissionsStep() {
   const { t } = useI18n();
@@ -58,7 +50,7 @@ export function PermissionsStep() {
   const card = (p: PermissionStatus) => (
     <div key={p.id} className={`card onb-perm ${p.state}`}>
       <div className="onb-perm-icon" aria-hidden>
-        {PERM_ICONS[p.id]}
+        {p.state === "granted" ? <Icon name="check" /> : <Icon name={p.id} />}
       </div>
       <div className="onb-perm-text">
         <div className="card-title">
@@ -90,7 +82,9 @@ export function PermissionsStep() {
       <h1>{t("perm.title")}</h1>
       <p className="onb-lead">{t("perm.lead")}</p>
       {perms === null ? (
-        <div className="muted">…</div>
+        <div className="onb-pending muted" aria-busy="true">
+          …
+        </div>
       ) : (
         <div className="onb-perms">
           {visible.filter((p) => p.required).map(card)}

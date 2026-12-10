@@ -24,5 +24,28 @@ export function useError() {
 }
 
 export function ErrorLine({ error }: { error: string | null }) {
-  return error ? <div className="error-text small">{error}</div> : null;
+  return error ? (
+    <div className="onb-error error-text small" role="alert">
+      {error}
+    </div>
+  ) : null;
+}
+
+/** Small line icons (24px grid, stroke = currentColor). */
+const ICON_PATHS = {
+  check: "M5 12.5l4.5 4.5L19 7.5",
+  lock: "M7 11V8a5 5 0 0 1 10 0v3M5.5 11h13v9.5h-13z",
+  microphone: "M9 3h6v11H9zM5 11a7 7 0 0 0 14 0M12 18v3",
+  accessibility: "M3 6.5h18v11H3zM7 10h.01M11 10h.01M15 10h.01M7.5 14h9",
+  screen: "M3 4.5h18v12H3zM8 20.5h8M12 16.5v4",
+  camera: "M3 7.5h12v10H3zM15 11l6-3.5v10L15 14",
+  notifications: "M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4",
+} as const;
+
+export function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
+  return (
+    <svg className="onb-icon" viewBox="0 0 24 24" aria-hidden focusable="false">
+      <path d={ICON_PATHS[name]} />
+    </svg>
+  );
 }

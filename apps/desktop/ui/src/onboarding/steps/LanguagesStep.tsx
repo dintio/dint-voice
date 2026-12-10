@@ -46,7 +46,7 @@ export function LanguagesStep() {
     save(cur.includes(code) ? cur.filter((c) => c !== code) : [...cur, code]);
   };
 
-  if (selected === null) return <div className="muted">…</div>;
+  if (selected === null) return <div className="onb-pending muted">…</div>;
   const chip = (code: string) => (
     <button
       key={code}
@@ -71,7 +71,7 @@ export function LanguagesStep() {
           aria-pressed={selected.length === 0}
           onClick={() => save([])}
         >
-          ✨ {t("lang.auto")}
+          {t("lang.auto")}
         </button>
         {PRIMARY_LANGUAGES.map(chip)}
         {shownExtra.map(chip)}

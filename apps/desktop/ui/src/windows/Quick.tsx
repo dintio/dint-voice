@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { followTheme, shellApi, type QuickAction, type QuickState } from "../api/shell";
 import { errorText } from "../utils";
 import { useTauriEvent } from "../hooks";
+import { Brand } from "../components/Brand";
+// The quick popup renders without App, so it imports the brand styles itself.
+import "../styles/brand.css";
 
 interface Item {
   action: QuickAction;
@@ -85,12 +88,28 @@ export function QuickWindow() {
     listRef.current?.focus();
   }, [state]);
 
+  const status = state?.dictating ? "listening" : state?.meeting ? "meeting" : "ready";
+
   return (
     <div className="quick" onKeyDown={onKey}>
-      <div className="quick-status small muted">
-        {state?.dictating ? "Listening…" : state?.meeting ? "Meeting is recording" : "Ready"}
+      <div className="quick-head">
+        <span className="quick-brand">
+          <Brand size={18} title={null} className="quick-logo" />
+          Dint Voice
+        </span>
+        <span className={`quick-status status-${status}`} role="status">
+          <span className="quick-status-dot" aria-hidden />
+          {state?.dictating ? "Listening…" : state?.meeting ? "Meeting is recording" : "Ready"}
+        </span>
       </div>
-      <ul className="quick-list" role="menu" tabIndex={0} ref={listRef} aria-activedescendant={`quick-${active}`}>
+      <ul
+        className="quick-list"
+        role="menu"
+        aria-label="Quick actions"
+        tabIndex={0}
+        ref={listRef}
+        aria-activedescendant={`quick-${active}`}
+      >
         {items.map((item, i) => (
           <li
             key={item.action}
@@ -101,13 +120,28 @@ export function QuickWindow() {
             onMouseEnter={() => setActive(i)}
             onClick={() => void run(item)}
           >
-            <span>{item.label}</span>
-            {item.hint && <span className="small muted">{item.hint}</span>}
+            <span className="quick-label">{item.label}</span>
+            {item.hint && <span className="quick-hint">{item.hint}</span>}
           </li>
         ))}
       </ul>
-      {message && <div className="quick-message small">{message}</div>}
-      <div className="quick-footer small muted">↑↓ to move · Enter to choose · Esc to close</div>
+      {message && (
+        <div className="quick-message" role="alert">
+          {message}
+        </div>
+      )}
+      <div className="quick-footer">
+        <span>
+          <kbd>↑</kbd>
+          <kbd>↓</kbd> move
+        </span>
+        <span>
+          <kbd>↵</kbd> choose
+        </span>
+        <span>
+          <kbd>esc</kbd> close
+        </span>
+      </div>
     </div>
   );
 }

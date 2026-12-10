@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { baseLanguages, browserLanguages, onboardingApi } from "../api";
 import { ALL_LANGUAGES, isTranslated, languageName, nativeLanguageName, useI18n } from "../i18n";
-import { type StepProps } from "./common";
+import { Icon, type StepProps } from "./common";
 
 /** At most this many device languages get a quick button. */
 const MAX_DEVICE_LANGUAGES = 4;
@@ -41,15 +41,25 @@ export function WelcomeStep({ lang, setLang }: StepProps) {
       <h1>{t("welcome.title")}</h1>
       <p className="onb-lead">{t("welcome.lead")}</p>
       <ul className="onb-features">
-        <li>{t("welcome.f1")}</li>
-        <li>{t("welcome.f2")}</li>
-        <li>{t("welcome.f3")}</li>
+        {(["welcome.f1", "welcome.f2", "welcome.f3"] as const).map((k) => (
+          <li key={k}>
+            <span className="onb-feature-icon">
+              <Icon name="check" />
+            </span>
+            <span>{t(k)}</span>
+          </li>
+        ))}
       </ul>
       <div className="card onb-privacy">
-        <div className="card-title">🔒 {t("welcome.privacy")}</div>
-        <p className="small">{t("welcome.privacyText")}</p>
+        <span className="onb-privacy-icon">
+          <Icon name="lock" />
+        </span>
+        <div>
+          <div className="card-title">{t("welcome.privacy")}</div>
+          <p className="small">{t("welcome.privacyText")}</p>
+        </div>
       </div>
-      <div className="setting-row onb-lang-row">
+      <div className="setting-row onb-row onb-lang-row">
         <span>{t("welcome.language")}</span>
         <div className="onb-lang-picker">
           <div className="onb-seg" role="radiogroup" aria-label={t("welcome.language")}>

@@ -68,11 +68,11 @@ export function DoneStep() {
         placeholder={t("done.placeholder")}
         onChange={(e) => setText(e.target.value)}
       />
-      <div className="setting-row">
-        <span className={`onb-status ${status.state}`}>
-          <span className="dot" /> {t(`done.${status.state}` as StringKey)}
+      <div className="setting-row onb-row">
+        <span className={`onb-status ${status.state}`} role="status" aria-live="polite">
+          <span className="dot" aria-hidden /> {t(`done.${status.state}` as StringKey)}
           {status.state === "recording" && status.level !== undefined && (
-            <span className="onb-level" style={{ width: `${Math.min(100, Math.round(status.level * 300))}%` }} />
+            <span className="onb-level" aria-hidden style={{ width: `${Math.min(100, Math.round(status.level * 300))}%` }} />
           )}
           {status.state === "failed" && status.message ? ` · ${status.message}` : ""}
         </span>
@@ -81,7 +81,7 @@ export function DoneStep() {
         </button>
       </div>
       {autostart !== null && (
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <span>{t("done.autostart")}</span>
           <Switch label={t("done.autostart")} checked={autostart} onChange={changeAutostart} />
         </div>

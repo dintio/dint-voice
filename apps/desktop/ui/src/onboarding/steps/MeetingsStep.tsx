@@ -47,8 +47,8 @@ export function MeetingsStep() {
     <section className="onb-step">
       <h1>{t("meet.title")}</h1>
       <p className="onb-lead">{t("meet.lead")}</p>
-      <div className="card">
-        <div className="setting-row">
+      <div className="card onb-settings">
+        <div className="setting-row onb-row">
           <div>
             <div>{t("meet.systemAudio")}</div>
             {sys && sys.state !== "available" && sys.message && <div className="small muted">{sys.message}</div>}
@@ -71,7 +71,7 @@ export function MeetingsStep() {
             )}
           </div>
         </div>
-        <label className="setting-row">
+        <label className="setting-row onb-row">
           <span>{t("meet.retention")}</span>
           <select value={days ?? ""} onChange={(e) => setRetention(e.target.value === "" ? null : Number(e.target.value))}>
             {RETENTION_OPTIONS.map((d) => (

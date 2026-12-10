@@ -1,45 +1,14 @@
-/* Shell: theme overrides, recording overlay, quick-action popup, settings window. */
+/* Shell: recording overlay, quick-action popup, settings window. */
 
-/* --- explicit theme (data-theme on <html>) overrides prefers-color-scheme --- */
-:root[data-theme="light"] {
-  color-scheme: light;
-  --bg: #ffffff;
-  --sidebar: #f4f4f6;
-  --fg: #1c1c1e;
-  --muted: #6e6e73;
-  --border: #e3e3e8;
-  --hover: rgba(0, 0, 0, 0.05);
-  --active: rgba(37, 99, 235, 0.12);
-  --accent: #2563eb;
-  --accent-fg: #ffffff;
-  --danger: #d70015;
-  --ok: #1f9d55;
-  --warn: #b25000;
-  --card: #fbfbfd;
-  --mark: rgba(255, 204, 0, 0.45);
-}
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #1e1e20;
-  --sidebar: #252528;
-  --fg: #ececef;
-  --muted: #98989f;
-  --border: #3a3a3e;
-  --hover: rgba(255, 255, 255, 0.06);
-  --active: rgba(77, 138, 255, 0.22);
-  --accent: #4d8aff;
-  --accent-fg: #ffffff;
-  --danger: #ff6961;
-  --ok: #4cd07d;
-  --warn: #ffb340;
-  --card: #262629;
-  --mark: rgba(255, 204, 0, 0.3);
-}
+/* Theme tokens, including the explicit data-theme overrides, live in styles.css. */
 
 .sr-only {
   position: absolute;
   width: 1px;
   height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
@@ -57,7 +26,10 @@
   min-width: 200px;
 }
 
-/* --- recording overlay (only the overlay window is transparent) --- */
+/* ==========================================================================
+ * Recording overlay (300 × 56 transparent, non-focusable window).
+ * Everything must fit inside the fixed window: one line, ellipsis, no wrap.
+ * ========================================================================== */
 :root[data-window="overlay"],
 :root[data-window="overlay"] body,
 :root[data-window="overlay"] #root {
@@ -65,46 +37,86 @@
   overflow: hidden;
 }
 
-/* The overlay has its own, slightly higher-contrast palette. */
+/* The overlay has its own, higher-contrast palette (charcoal glass by default). */
 .overlay-root {
-  --ov-bg: rgba(28, 28, 30, 0.92);
-  --ov-fg: #f5f5f7;
-  --ov-muted: rgba(245, 245, 247, 0.65);
-  --ov-red: #ff453a;
+  --ov-bg: rgba(26, 27, 29, 0.94);
+  --ov-fg: #f1f0eb;
+  --ov-muted: rgba(241, 240, 235, 0.62);
+  --ov-line: rgba(255, 255, 255, 0.1);
+  --ov-btn: rgba(255, 255, 255, 0.1);
+  --ov-btn-hover: rgba(255, 255, 255, 0.18);
+  --ov-accent: #4fd1bd;
+  --ov-red: #f2685c;
+  --ov-red-hover: #d55b51; /* = color-mix(--ov-red 88%, #000); fallback for Safari < 16.2 */
+  --ov-red-halo: rgba(242, 104, 92, 0.22);
+  --ov-accent-track: rgba(79, 209, 189, 0.25);
+  --ov-ok: #4ade80;
+  --ov-warn: #fbbf24;
+  --ov-focus: #4fd1bd;
+  --ov-shadow: 0 2px 4px rgba(0, 0, 0, 0.2), 0 6px 18px rgba(0, 0, 0, 0.28);
   height: 100vh;
+  width: 100vw;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 4px;
+  gap: 4px;
+  padding: 4px 6px;
+  overflow: hidden;
   opacity: 0;
-  transform: scale(0.96);
+  transform: translateY(2px) scale(0.98);
   transition:
     opacity 90ms ease-in,
     transform 90ms ease-in;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
   font-size: 13px;
+  line-height: 1.2;
+  letter-spacing: -0.003em;
   user-select: none;
   -webkit-user-select: none;
   cursor: default;
 }
 .overlay-root.shown {
   opacity: 1;
-  transform: scale(1);
+  transform: none;
   transition:
-    opacity 120ms ease-out,
-    transform 120ms ease-out;
+    opacity 140ms cubic-bezier(0.2, 0, 0, 1),
+    transform 140ms cubic-bezier(0.2, 0, 0, 1);
 }
 :root[data-theme="light"] .overlay-root {
-  --ov-bg: rgba(255, 255, 255, 0.95);
-  --ov-fg: #1c1c1e;
-  --ov-muted: rgba(28, 28, 30, 0.6);
+  --ov-bg: rgba(252, 250, 246, 0.96);
+  --ov-fg: #1f1d1a;
+  --ov-muted: rgba(31, 29, 26, 0.6);
+  --ov-line: rgba(60, 50, 30, 0.12);
+  --ov-btn: rgba(60, 50, 30, 0.07);
+  --ov-btn-hover: rgba(60, 50, 30, 0.13);
+  --ov-accent: #0f766e;
+  --ov-red: #c8382b;
+  --ov-red-hover: #b03126;
+  --ov-red-halo: rgba(200, 56, 43, 0.22);
+  --ov-accent-track: rgba(15, 118, 110, 0.25);
+  --ov-ok: #15803d;
+  --ov-warn: #a15c07;
+  --ov-focus: #0f766e;
+  --ov-shadow: 0 1px 3px rgba(40, 32, 18, 0.1), 0 6px 18px rgba(40, 32, 18, 0.14);
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) .overlay-root {
-    --ov-bg: rgba(255, 255, 255, 0.95);
-    --ov-fg: #1c1c1e;
-    --ov-muted: rgba(28, 28, 30, 0.6);
+    --ov-bg: rgba(252, 250, 246, 0.96);
+    --ov-fg: #1f1d1a;
+    --ov-muted: rgba(31, 29, 26, 0.6);
+    --ov-line: rgba(60, 50, 30, 0.12);
+    --ov-btn: rgba(60, 50, 30, 0.07);
+    --ov-btn-hover: rgba(60, 50, 30, 0.13);
+    --ov-accent: #0f766e;
+    --ov-red: #c8382b;
+    --ov-red-hover: #b03126;
+    --ov-red-halo: rgba(200, 56, 43, 0.22);
+    --ov-accent-track: rgba(15, 118, 110, 0.25);
+    --ov-ok: #15803d;
+    --ov-warn: #a15c07;
+    --ov-focus: #0f766e;
+    --ov-shadow: 0 1px 3px rgba(40, 32, 18, 0.1), 0 6px 18px rgba(40, 32, 18, 0.14);
   }
 }
 
@@ -113,82 +125,99 @@
   align-items: center;
   gap: 10px;
   height: 44px;
+  min-width: 0;
   max-width: 100%;
-  padding: 0 8px 0 14px;
+  padding: 0 7px 0 15px;
   border-radius: 22px;
   background: var(--ov-bg);
   color: var(--ov-fg);
   box-shadow:
-    0 4px 16px rgba(0, 0, 0, 0.25),
-    0 0 0 0.5px rgba(127, 127, 127, 0.35);
-  transition:
-    background 150ms ease,
-    width 150ms ease;
+    var(--ov-shadow),
+    inset 0 0 0 1px var(--ov-line);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  backdrop-filter: blur(18px) saturate(1.4);
+  transition: background 150ms ease;
+}
+/* No buttons: keep the pill visually balanced. */
+.overlay-pill:not(:has(.overlay-buttons)) {
+  padding-right: 15px;
 }
 .overlay-pill.state-error {
   box-shadow:
-    0 4px 16px rgba(0, 0, 0, 0.25),
-    0 0 0 1px var(--ov-red);
+    var(--ov-shadow),
+    inset 0 0 0 1px var(--ov-red);
 }
 
 .overlay-icon {
   flex: none;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: var(--ov-muted);
 }
 .overlay-icon.icon-recording {
   background: var(--ov-red);
-  animation: overlay-pulse 1.4s ease-in-out infinite;
+  box-shadow: 0 0 0 3px var(--ov-red-halo);
+  animation: overlay-pulse 1.6s ease-in-out infinite;
 }
 .overlay-icon.icon-paused {
   background: var(--ov-muted);
+  box-shadow: none;
 }
 .overlay-icon.icon-spinner {
   background: none;
-  border: 2px solid var(--ov-muted);
-  border-top-color: var(--ov-fg);
-  width: 12px;
-  height: 12px;
+  border: 2px solid var(--ov-accent-track);
+  border-top-color: var(--ov-accent);
+  width: 13px;
+  height: 13px;
   animation: overlay-spin 0.8s linear infinite;
 }
 .overlay-icon.icon-check {
-  background: #30d158;
+  background: var(--ov-ok);
+}
+.overlay-icon.icon-suggestion {
+  background: var(--ov-accent);
 }
 .overlay-icon.icon-error {
   background: var(--ov-red);
 }
 .overlay-icon.icon-blocked {
-  background: #ff9f0a;
+  background: var(--ov-warn);
 }
 
 .overlay-meter {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 26px;
-  width: 120px;
+  height: 22px;
+  width: 104px;
   flex: none;
 }
 .overlay-meter span {
   flex: 1;
   height: 100%;
   border-radius: 1px;
-  background: var(--ov-fg);
-  opacity: 0.85;
+  background: var(--ov-accent);
   transform-origin: center;
   transition: transform 60ms linear;
 }
 
 .overlay-text {
+  flex: 0 1 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  font-weight: 500;
+}
+.overlay-text.small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ov-muted);
 }
 .overlay-timer {
   font-variant-numeric: tabular-nums;
+  font-size: 12px;
   color: var(--ov-muted);
   flex: none;
 }
@@ -196,29 +225,64 @@
   display: flex;
   gap: 4px;
   flex: none;
+  margin-left: auto;
 }
 .overlay-btn {
+  flex: none;
   border: none;
-  border-radius: 14px;
-  height: 28px;
-  min-width: 28px;
-  padding: 0 10px;
+  border-radius: 15px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 11px;
   font: inherit;
   font-size: 12px;
+  font-weight: 500;
   color: var(--ov-fg);
-  background: rgba(127, 127, 127, 0.22);
+  background: var(--ov-btn);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  white-space: nowrap;
+  transition: background 100ms ease;
 }
 .overlay-btn:hover {
-  background: rgba(127, 127, 127, 0.36);
+  background: var(--ov-btn-hover);
+}
+.overlay-btn:focus-visible {
+  outline: 2px solid var(--ov-focus);
+  outline-offset: 1px;
+}
+.overlay-btn.icon {
+  padding: 0;
+  width: 30px;
+}
+.overlay-btn svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
 }
 .overlay-btn.stop {
   padding: 0;
-  width: 28px;
+  width: 30px;
   background: var(--ov-red);
+}
+.overlay-btn.stop:hover {
+  background: var(--ov-red-hover);
+}
+/* color-mix() needs Safari 16.2+ (macOS 13 ships 16.0); the plain values above are the fallback. */
+@supports (color: color-mix(in srgb, red 50%, blue)) {
+  .overlay-pill.state-error {
+    box-shadow:
+      var(--ov-shadow),
+      inset 0 0 0 1px color-mix(in srgb, var(--ov-red) 70%, transparent);
+  }
+  .overlay-btn.stop:hover {
+    background: color-mix(in srgb, var(--ov-red) 88%, #000);
+  }
 }
 .stop-square {
   width: 10px;
@@ -231,20 +295,111 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 24px;
+  min-width: 0;
   max-width: 100%;
-  padding: 6px 10px;
-  border-radius: 10px;
+  padding: 0 3px 0 11px;
+  border-radius: 12px;
   background: var(--ov-bg);
   color: var(--ov-fg);
+  box-shadow:
+    var(--ov-shadow),
+    inset 0 0 0 1px var(--ov-line);
+  white-space: nowrap;
+  font-size: 12px;
+}
+.overlay-balloon:not(:has(.overlay-btn)) {
+  padding-right: 11px;
+}
+.overlay-balloon-original,
+.overlay-balloon-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.overlay-balloon-original {
+  flex: 0 2 auto;
+  color: var(--ov-muted);
+}
+.overlay-balloon-text {
+  flex: 0 1 auto;
+}
+.overlay-balloon.style-diff .overlay-balloon-text {
+  color: var(--ov-accent);
+  font-weight: 500;
 }
 .overlay-balloon.style-ghost {
   font-style: italic;
   color: var(--ov-muted);
 }
+.overlay-balloon .overlay-btn {
+  height: 20px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 11px;
+}
+
+/* Pill + balloon must share the 56px window: 1 + 26 (pill) + 2 (gap) + 26 (balloon) + 1 = 56.
+   Buttons stay 24px tall (WCAG 2.5.8 minimum target) with a 1px inset inside each 26px row;
+   icon-only buttons are 24 x 24. */
+.overlay-root.has-balloon {
+  padding-block: 1px;
+  gap: 2px;
+}
+.overlay-root.has-balloon .overlay-pill,
+.overlay-root.has-balloon .overlay-balloon {
+  height: 26px;
+  flex: none;
+  gap: 8px;
+  padding: 0 1px 0 10px;
+  border-radius: 13px;
+  font-size: 12px;
+}
+.overlay-root.has-balloon .overlay-pill:not(:has(.overlay-buttons)),
+.overlay-root.has-balloon .overlay-balloon:not(:has(.overlay-btn)) {
+  padding-right: 10px;
+}
+.overlay-root.has-balloon .overlay-buttons {
+  gap: 2px;
+}
+.overlay-root.has-balloon .overlay-meter {
+  height: 14px;
+  width: 72px;
+}
+.overlay-root.has-balloon .overlay-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 9px;
+  border-radius: 12px;
+  font-size: 11px;
+}
+.overlay-root.has-balloon .overlay-pill .overlay-btn.icon,
+.overlay-root.has-balloon .overlay-pill .overlay-btn.stop {
+  width: 24px;
+  padding: 0;
+}
+.overlay-root.has-balloon .stop-square {
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+}
+.overlay-root.has-balloon .overlay-icon {
+  width: 7px;
+  height: 7px;
+}
+.overlay-root.has-balloon .overlay-icon.icon-spinner {
+  width: 10px;
+  height: 10px;
+}
+.overlay-root.has-balloon .overlay-btn svg {
+  width: 11px;
+  height: 11px;
+}
 
 @keyframes overlay-pulse {
   50% {
-    opacity: 0.45;
+    opacity: 0.5;
   }
 }
 @keyframes overlay-spin {
@@ -260,16 +415,22 @@
     transition: opacity 80ms linear;
   }
   .overlay-pill,
+  .overlay-btn,
   .overlay-meter span {
     transition: none;
   }
-  .overlay-icon.icon-recording,
-  .overlay-icon.icon-spinner {
+  .overlay-icon.icon-recording {
     animation: none;
+  }
+  /* Keep a (slow) spinner so "processing" is still distinguishable. */
+  .overlay-icon.icon-spinner {
+    animation-duration: 2.4s;
   }
 }
 
-/* --- quick-action popup --- */
+/* ==========================================================================
+ * Quick-action popup (300 × 340, keyboard-driven).
+ * ========================================================================== */
 :root[data-window="quick"] body {
   overflow: hidden;
 }
@@ -280,42 +441,149 @@
   background: var(--bg);
   color: var(--fg);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
 }
+.quick-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 8px;
+  min-width: 0;
+}
+.quick-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.quick-logo {
+  flex: none;
+}
 .quick-status {
-  padding: 10px 14px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quick-status-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.quick-status.status-listening .quick-status-dot,
+.quick-status.status-meeting .quick-status-dot {
+  background: var(--danger);
 }
 .quick-list {
   list-style: none;
   margin: 0;
   padding: 4px 6px;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  outline: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.quick-list:focus-visible {
   outline: none;
 }
 .quick-item {
   display: flex;
   flex-direction: column;
+  gap: 1px;
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: 8px;
   cursor: pointer;
+  min-width: 0;
+}
+.quick-label {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quick-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .quick-item.active {
   background: var(--active);
+}
+.quick-item.active .quick-label {
+  color: var(--accent-ink, var(--accent));
+}
+/* Keyboard focus on the list shows a ring on the active row. */
+.quick-list:focus-visible .quick-item.active {
+  box-shadow: inset 0 0 0 1.5px var(--focus, var(--accent));
 }
 .quick-item.disabled {
   opacity: 0.45;
   cursor: default;
 }
+.quick-item.disabled.active {
+  background: var(--hover);
+}
+.quick-item.disabled.active .quick-label {
+  color: inherit;
+}
 .quick-message {
-  padding: 6px 14px;
+  flex: none;
+  margin: 0 10px 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
   color: var(--warn);
+  background: var(--card);
+  overflow-wrap: anywhere;
+  max-height: 4.2em;
+  overflow-y: auto;
 }
 .quick-footer {
+  flex: none;
+  display: flex;
+  gap: 12px;
   padding: 8px 14px;
   border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.quick-footer kbd {
+  display: inline-block;
+  min-width: 16px;
+  padding: 0 4px;
+  margin-right: 2px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--card);
+  font: inherit;
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+  color: var(--fg);
 }
 @media (prefers-reduced-motion: no-preference) {
   .quick-item {
@@ -330,10 +598,26 @@
 
 .shell-shortcut-input {
   width: 11rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--card);
+  border: 1px solid var(--control-border, var(--border-strong));
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.shell-shortcut-input:hover {
+  border-color: var(--faint);
+}
+.shell-shortcut-input:focus-visible {
+  outline: none;
+  border-color: var(--accent-ink);
+  box-shadow: 0 0 0 3px var(--focus);
 }
 
 .shell-shortcut-input.recording {
-  outline: 2px solid var(--accent, #4f7cff);
+  outline: 2px solid var(--accent-ink, var(--accent));
   font-style: italic;
 }

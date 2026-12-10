@@ -54,7 +54,7 @@ export function DictationStep() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recording]);
 
-  if (!setup) return <div className="muted">…</div>;
+  if (!setup) return <div className="onb-pending muted">…</div>;
   const options = SHORTCUTS.filter((s) => IS_MAC || !s.mac);
   if (!options.some((s) => s.value === setup.shortcut)) options.push({ value: setup.shortcut, label: setup.shortcut });
 
@@ -62,8 +62,8 @@ export function DictationStep() {
     <section className="onb-step">
       <h1>{t("dict.title")}</h1>
       <p className="onb-lead">{t("dict.lead")}</p>
-      <div className="card">
-        <div className="setting-row">
+      <div className="card onb-settings">
+        <div className="setting-row onb-row">
           <span>{t("dict.shortcut")}</span>
           <div className="btn-row">
             <select value={setup.shortcut} onChange={(e) => save("dictation.shortcut", e.target.value)}>
@@ -79,9 +79,9 @@ export function DictationStep() {
           </div>
         </div>
         {setup.shortcutError && <div className="small error-text">{setup.shortcutError}</div>}
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <span>{t("dict.mode")}</span>
-          <div className="onb-seg" role="radiogroup">
+          <div className="onb-seg" role="radiogroup" aria-label={t("dict.mode")}>
             {(["hold", "toggle"] as const).map((m) => (
               <button
                 key={m}
@@ -96,7 +96,7 @@ export function DictationStep() {
             ))}
           </div>
         </div>
-        <div className="setting-row">
+        <div className="setting-row onb-row">
           <div>
             <div>{t("dict.live")}</div>
             <div className="small muted">{t("dict.liveHint")}</div>

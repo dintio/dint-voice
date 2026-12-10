@@ -74,9 +74,19 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Monochrome Dint "d" (public/brand/dint-mark-mono.svg rendered to 44x44,
+/// i.e. 22 pt @2x). Only the alpha channel matters: macOS draws template
+/// images in the menu-bar colour.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
+
 fn tray_icon(app: &AppHandle) -> Option<tauri::image::Image<'static>> {
-    // 32x32 app icon; used as a template (monochrome) image on macOS.
-    tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+    // macOS: transparent template silhouette. Elsewhere: the full-colour app icon.
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = TRAY_TEMPLATE_PNG;
+    #[cfg(not(target_os = "macos"))]
+    let bytes: &[u8] = include_bytes!("../icons/32x32.png");
+    tauri::image::Image::from_bytes(bytes)
         .ok()
         .or_else(|| app.default_window_icon().map(|i| i.clone().to_owned()))
 }
@@ -315,6 +325,35 @@ module_commands!();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_template_is_transparent_d_silhouette() {
+        let img = tauri::image::Image::from_bytes(TRAY_TEMPLATE_PNG).expect("tray template decodes");
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        assert_eq!((w, h), (44, 44));
+        let rgba = img.rgba();
+        // Alpha at a point on the 48-unit brand grid.
+        let alpha = |gx: f32, gy: f32| {
+            let x = (gx * w as f32 / 48.0) as usize;
+            let y = (gy * h as f32 / 48.0) as usize;
+            rgba[(y * w + x) * 4 + 3]
+        };
+        // Transparent background (corners), not a filled square.
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(rgba[(y * w + x) * 4 + 3], 0, "corner ({x},{y}) must be transparent");
+        }
+        // The stamp: opaque scalloped disc with the d knocked out (the d sits at 60%
+        // scale around the centre); the waveform bars stay opaque inside the d.
+        assert!(alpha(24.0, 6.0) > 200, "stamp top");
+        assert!(alpha(12.0, 12.0) > 200, "stamp body, above the bowl");
+        assert_eq!(alpha(16.5, 26.5), 0, "bowl is knocked out");
+        assert_eq!(alpha(30.7, 16.0), 0, "stem is knocked out");
+        assert!(alpha(23.4, 26.4) > 200, "middle waveform bar stays");
+        // A meaningful silhouette: neither almost empty nor a near-solid block.
+        let opaque = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 128).count();
+        let share = opaque as f32 / (w * h) as f32;
+        assert!((0.15..0.6).contains(&share), "opaque share {share}");
+    }
 
     #[test]
     fn actions_route_to_app_operations() {

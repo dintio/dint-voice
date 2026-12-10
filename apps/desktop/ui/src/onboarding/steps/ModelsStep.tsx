@@ -80,7 +80,7 @@ export function ModelsStep({ setCanNext, next }: StepProps) {
     if (failed) report(failed);
   };
 
-  if (!setup || !rec) return <div className="muted">…</div>;
+  if (!setup || !rec) return <div className="onb-pending muted">…</div>;
   const byId = (id: string) => setup.models.find((m) => m.id === id);
   const live = byId(rec.live);
   const accurate = rec.accurate !== rec.live ? byId(rec.accurate) : undefined;

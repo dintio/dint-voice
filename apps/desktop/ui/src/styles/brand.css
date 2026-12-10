@@ -1,0 +1,81 @@
+/* Brand + app shell additions (Brand component, grouped sidebar nav).
+   Base shell styles stay in styles.css; this file only adds classes.
+   Note: imported via App.tsx, i.e. before styles.css, so overrides need higher specificity. */
+
+/* Brand palette. Forest green is the identity colour; ivory and charcoal are the grounds.
+   The light green variant keeps contrast on charcoal (dark theme). */
+:root {
+  --brand-emerald: #1f5a3c;
+  --brand-emerald-light: #5fbf8a;
+  --brand-ivory: #f7f4ec;
+  --brand-charcoal: #1b1d1c;
+  --brand-mark: var(--brand-emerald);
+  --brand-word: var(--fg);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --brand-mark: var(--brand-emerald-light);
+  }
+}
+:root[data-theme="dark"] {
+  --brand-mark: var(--brand-emerald-light);
+}
+
+/* Brand component */
+.brand-svg {
+  display: block;
+  flex: none;
+  overflow: visible;
+}
+.brand-mark-fill {
+  fill: var(--brand-mark);
+}
+.brand-word {
+  stroke: var(--brand-word);
+}
+
+/* Sidebar lockup: "dint" logo + product name */
+.sidebar .brand.brand-lockup {
+  gap: 8px;
+  padding: 6px 10px 18px;
+  align-items: flex-end;
+}
+.brand-lockup-product {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  line-height: 1;
+  padding-bottom: 1px;
+}
+
+/* Grouped navigation */
+.nav-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.nav-group-label {
+  padding: 0 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.nav[aria-current="page"] svg {
+  opacity: 1;
+}
+.sidebar-footer .nav-footer-list {
+  margin: 0 -4px 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nav {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+}

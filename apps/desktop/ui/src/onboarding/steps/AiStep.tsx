@@ -87,7 +87,7 @@ export function AiStep() {
       setResult(await aiApi.test(provider, undefined, model.trim() || undefined));
     });
 
-  if (!ai) return <div className="muted">…</div>;
+  if (!ai) return <div className="onb-pending muted">…</div>;
   const options: { id: AiChoice; title: StringKey; hint: StringKey }[] = [
     { id: "none", title: "ai.none", hint: "ai.noneHint" },
     { id: "key", title: "ai.key", hint: "ai.keyHint" },
@@ -113,13 +113,13 @@ export function AiStep() {
         ))}
       </div>
       {choice !== "none" && (
-        <div className="card">
-          <label className="setting-row">
+        <div className="card onb-settings">
+          <label className="setting-row onb-row">
             <span>{t("ai.provider")}</span>
             <ProviderPicker providers={providers} value={provider} onChange={setProvider} />
           </label>
           {choice === "key" && (
-            <label className="setting-row">
+            <label className="setting-row onb-row">
               <span>
                 {t("ai.apiKey")} {keyStored(ai, "llm", provider) && <span className="tag">✓</span>}
               </span>
@@ -132,7 +132,7 @@ export function AiStep() {
               />
             </label>
           )}
-          <label className="setting-row">
+          <label className="setting-row onb-row">
             <span>{t("ai.model")}</span>
             <input list="onb-ai-models" value={model} onChange={(e) => setModel(e.target.value)} />
             <datalist id="onb-ai-models">
@@ -151,7 +151,11 @@ export function AiStep() {
               {t("ai.save")} + {t("ai.test")}
             </button>
           </div>
-          {result && <div className={`small ${result.ok ? "ok-text" : "error-text"}`}>{result.message}</div>}
+          {result && (
+            <div className={`small ${result.ok ? "ok-text" : "error-text"}`} role="status">
+              {result.message}
+            </div>
+          )}
         </div>
       )}
       <ErrorLine error={error} />
