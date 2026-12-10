@@ -6,10 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use interprocess::ConnectWaitMode;
-use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::{ConnectOptions, Stream};
 use serde_json::json;
 
+use crate::deadline::{Deadline, is_timeout};
 use crate::instance::Endpoint;
 use crate::protocol::{
     ControlError, ControlRequest, ControlResponse, DEFAULT_MAX_MESSAGE_BYTES, ErrorKind, PROTOCOL_VERSION,
@@ -74,10 +74,10 @@ impl IpcClient {
     pub fn call(&self, req: ControlRequest, timeout: Duration) -> Result<ControlResponse, IpcError> {
         let deadline = Instant::now() + timeout;
         let stream = self.connect(deadline)?;
-        let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        stream.set_recv_timeout(Some(remaining))?;
-        stream.set_send_timeout(Some(remaining))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let mut reader = BufReader::new(stream);
+        // Declared after `reader` so it is disarmed before the stream closes.
+        let _deadline = Deadline::arm(reader.get_ref(), remaining)?;
 
         let hello = !matches!(req, ControlRequest::Hello { .. });
         let mut batch = String::new();
@@ -147,10 +147,7 @@ fn is_absent(e: &io::Error) -> bool {
 }
 
 fn map_io(e: io::Error) -> IpcError {
-    match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => IpcError::Timeout,
-        _ => IpcError::Io(e),
-    }
+    if is_timeout(&e) { IpcError::Timeout } else { IpcError::Io(e) }
 }
 
 impl IpcError {

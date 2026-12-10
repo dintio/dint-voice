@@ -12,6 +12,7 @@
 pub mod api;
 pub mod cli;
 mod client;
+mod deadline;
 pub mod instance;
 pub mod links;
 pub mod protocol;

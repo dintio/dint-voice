@@ -16,6 +16,7 @@ use interprocess::local_socket::{Listener, Stream};
 use serde_json::Value;
 
 use crate::api::{ControlApi, dispatch};
+use crate::deadline::{Deadline, is_timeout};
 use crate::instance::Endpoint;
 use crate::protocol::{ControlError, DEFAULT_MAX_MESSAGE_BYTES, ErrorKind, decode_request, encode_response};
 use crate::wire::{Line, read_line, write_line};
@@ -194,25 +195,30 @@ fn same_user(stream: &Stream) -> bool {
 }
 
 fn handle_connection(stream: Stream, api: &dyn ControlApi, config: &ServerConfig) -> io::Result<()> {
-    stream.set_recv_timeout(Some(config.idle_timeout))?;
-    stream.set_send_timeout(Some(config.write_timeout))?;
     let mut reader = BufReader::new(stream);
+    // Each write gets `write_timeout`, each wait for a request `idle_timeout`.
+    let send = |reader: &mut BufReader<Stream>, line: &str| {
+        let _deadline = Deadline::arm(reader.get_ref(), config.write_timeout)?;
+        write_line(reader.get_mut(), line)
+    };
     if !same_user(reader.get_ref()) {
         let err = ControlError::new(ErrorKind::Unauthorized, "peer is not the same user");
-        return write_line(reader.get_mut(), &encode_response(&Value::Null, &Err(err)));
+        return send(&mut reader, &encode_response(&Value::Null, &Err(err)));
     }
     loop {
-        let line = match read_line(&mut reader, config.max_message_bytes) {
+        let read = {
+            let _deadline = Deadline::arm(reader.get_ref(), config.idle_timeout)?;
+            read_line(&mut reader, config.max_message_bytes)
+        };
+        let line = match read {
             Ok(Line::Data(line)) => line,
             Ok(Line::Eof) => return Ok(()),
             Ok(Line::TooLarge) => {
                 let err = ControlError::new(ErrorKind::TooLarge, "message too large");
                 // The rest of the line is unread, so the stream is out of sync: close it.
-                return write_line(reader.get_mut(), &encode_response(&Value::Null, &Err(err)));
+                return send(&mut reader, &encode_response(&Value::Null, &Err(err)));
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                return Ok(());
-            }
+            Err(e) if is_timeout(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -230,7 +236,7 @@ fn handle_connection(stream: Stream, api: &dyn ControlApi, config: &ServerConfig
             }
             Err((id, err)) => (id, Err(err)),
         };
-        write_line(reader.get_mut(), &encode_response(&id, &result))?;
+        send(&mut reader, &encode_response(&id, &result))?;
     }
 }
 
@@ -259,13 +265,14 @@ impl ServerHandle {
     fn stop_now(&mut self) {
         let Some(accept) = self.accept.take() else { return };
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept with a throw-away connection.
-        if let Ok(name) = self.endpoint.name() {
-            let _ = Stream::connect(name);
-        }
+        // Wake the blocking accept with a throw-away connection, kept open until the
+        // accept thread is joined: a Windows pipe client that closes before the server
+        // reaches `ConnectNamedPipe` is discarded (ERROR_NO_DATA) and accept keeps waiting.
+        let wake = self.endpoint.name().ok().and_then(|name| Stream::connect(name).ok());
         if accept.join().is_err() {
             tracing::error!("ipc accept thread panicked");
         }
+        drop(wake);
         self.lock.take();
     }
 }
