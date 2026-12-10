@@ -27,7 +27,7 @@ use std::sync::Arc;
 pub use anthropic::Anthropic;
 pub use cliproxy::{AuthFile, AuthStart, AuthStatus, CliProxy, CliProxyManagement, LoginProvider};
 pub use openai::OpenAiCompatible;
-pub use stt::OpenAiStt;
+pub use stt::{OpenAiStt, STT_ENGINE_ID, STT_PLUGIN_PREFIX, cloud_engine_id, is_cloud_engine, stt_plugin_id};
 pub use wav::encode_wav_16;
 
 use dint_net::{NetClient, NetConfig, NetError, Profile};

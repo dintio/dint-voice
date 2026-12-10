@@ -856,7 +856,7 @@ fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, Strin
     if let Some(cloud) = crate::ai::cloud_stt_engine(state, &reg) {
         return Ok(cloud);
     }
-    let id = format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID);
+    let id = dint_engine::local_engine_id();
     let engine = reg.speech_engine(&id).ok_or("The local speech engine is not available")?;
     let model = setting::<String>(state, crate::dictation::MODEL_KEY)
         .filter(|m| !m.is_empty())

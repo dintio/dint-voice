@@ -14,14 +14,16 @@ These are the extension points that exist in `crates/plugin` (traits in `capabil
 | `audio-source` | `AudioSource` / `audio_source` | Microphone, system audio, other inputs | yes | – |
 | `text-inserter` | `TextInserter` / `text_inserter` | Put text into the focused field | yes | – |
 | `shortcut-source` | `ShortcutSource` / `shortcut_source` | Global keyboard shortcuts (press / release) | yes | – |
-| `context-provider` | `ContextProvider` / `context_provider` | Focused app, field text, screenshot | yes (no implementation yet) | – |
+| `context-provider` | `ContextProvider` / `context_provider` | Focused app, field text, screenshot | yes (no implementation yet; registrations are accepted but not called by the host) | – |
 | `text-processor` | `TextProcessor` / `text_processor` | Text pipeline: cleanup, vocabulary, style, correction | yes | **yes** |
-| `llm-provider` | `LlmProvider` / `llm_provider` | Chat/completion models | yes | **yes** |
+| `llm-provider` | `LlmProvider` / `llm_provider` | Chat/completion models | yes | **yes** (registered, not yet used by the host, see below) |
 | `voice-command` | `VoiceCommand` / `voice_command` | Spoken commands → actions | yes | **yes** |
 | `exporter` | `Exporter` / `exporter` | Send finished meetings somewhere | yes | **yes** |
 | `event-subscriber` | `EventSubscriber` / `event_subscriber` | React to app events (webhooks, automations) | yes | **yes** |
 
 The first five extension points are latency-critical and tied to the operating system, so for now they can only be implemented in Rust, inside the app. Everything that works on text or finished data is open to process plugins (manifest `provides` types: `text-processor`, `llm-provider`, `voice-command`, `exporter`, `event-subscriber`).
+
+**`llm-provider` is not used by the host yet.** Third-party `llm-provider` plugins load, register and show up in **Plugins**, but the app does not call them: AI tasks (`cleanup`, `autocorrect`, `summary`) use the providers configured in the AI settings, built directly from `dint-llm`. The `llm.models` / `llm.complete` methods are part of the protocol so plugins written today keep working once the host can pick a registered provider. The same holds for `context-provider`: the trait and registration exist, nothing calls it yet.
 
 ### Text pipeline
 
@@ -48,6 +50,10 @@ normalize → vocabulary → style ─► LLM cleanup (voice mode prompt) ─►
 - **Voice mode id.** The mode id is passed to processors in `TextContext.voice_mode` (omitted when unset, so older process plugins are unaffected).
 - **Live dictation** types text as it is spoken, so it runs only the `normalize` stage, without the LLM.
 - **Meeting transcripts** do not go through the text job or voice modes.
+
+### Text insertion
+
+The host inserts text through one insert-with-fallback (`dint_dictation::Inserter`, also used outside dictations via `Dictator::insert_text`): the `text-inserter`s that report `available` for the focused app are tried in priority order (lower first), the one that last worked for that app goes first, and a failing or panicking inserter falls through to the next.
 
 ### Events
 
@@ -98,7 +104,7 @@ Registered by `apps/desktop/src/plugins.rs` at startup (built-ins first, then en
 
 Other implementations that exist in the code but are **not** registered in the plugin registry:
 
-- `io.dint.markdown-export` (`dint_plugin::builtin::MarkdownExport`, `exporter`): available in the crate, not loaded by the desktop app. Meeting export (md/txt/srt/vtt/json) is done by `apps/desktop/src/meetings/export.rs`; registered exporters are additionally called after a meeting is ready.
+- `io.dint.markdown-export` (`dint_plugin::builtin::MarkdownExport`, `exporter`): available in the crate, not loaded by the desktop app, because it needs a target folder and there is no setting for one yet. Registered exporters (`Registry::export`) are called after a meeting is ready, so loading it in `builtins()` with a user-chosen folder is all that is missing. Manual meeting export (md/txt/srt/vtt/json) is done by `apps/desktop/src/meetings/export.rs`.
 - LLM providers in `dint-llm` (`io.dint.llm.<preset>` for OpenAI-compatible presets `openai`, `openrouter`, `groq`, `ollama`, `lmstudio`, `litellm`, `custom`; `io.dint.llm.anthropic`; `io.dint.llm.cliproxy`) implement `Plugin` + `LlmProvider`, but the desktop app does not register them: it builds them through the provider resolver (`dint_ai::Resolver`, see ARCHITECTURE.md) from the AI settings per task (`cleanup`, `autocorrect`, `summary`) and voice mode. LLM providers from process plugins are registered but not used by the AI cleanup yet (deferred).
 - Video: `io.dint.screen-macos` (ScreenCaptureKit), `io.dint.screen-synthetic` and `io.dint.ffmpeg-encoder` are ids of `dint-video`'s own `VideoSource` / `Encoder` traits, not `dint-plugin` extension points (see Planned).
 
@@ -258,7 +264,8 @@ These are designed in [plan/](plan/) but do **not** exist in `crates/plugin` tod
 | `video-source` extension point (Rust only) + `screen-record` / `camera` permissions | Screen, window, region and webcam capture. Today `dint-video` has its own `VideoSource` trait (`io.dint.screen-macos`, `io.dint.screen-synthetic`), not a registry extension point | plan/07-video-reliability.md |
 | `encoder` extension point (Rust only) | Video encoding; today `dint-video`'s own `Encoder` trait (`io.dint.ffmpeg-encoder`, ffmpeg sidecar via `dint-exec`) | plan/07-video-reliability.md |
 | `link-handler` capability | Plugins handle `dint://` sub-paths (process method `link.open`) | plan/03-tauri-network.md |
-| `context-provider` implementations | Focused app, field text, active-window screenshot per platform (the trait exists) | PLAN.md |
+| `context-provider` implementations | Focused app, field text, active-window screenshot per platform (the trait and registration exist; the host has no lookup or caller yet) | PLAN.md |
+| Host use of `llm-provider` plugins | Let AI tasks pick a registered `llm-provider` (built-in `dint-llm` providers or process plugins) instead of only the AI settings | – |
 | Process `speech-engine` | Speech engines outside the app (WASM or sidecar) | PLAN.md |
 
 Further roadmap:

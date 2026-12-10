@@ -161,6 +161,29 @@ struct ActiveDownload {
     cancel: Arc<AtomicBool>,
 }
 
+/// Insert `text` into `target` outside a dictation (paste from history,
+/// quick actions): the dictation's insert-with-fallback (panic guard, per-app
+/// preference). Refuses to insert into our own windows.
+pub fn insert_text(
+    app: &AppHandle,
+    target: dint_plugin::TargetApp,
+    text: &str,
+) -> Result<&'static str, String> {
+    if target.id.contains("io.dint.voice") {
+        return Err("Switch to the app you want to paste into first".into());
+    }
+    let method = match app.try_state::<Runtime>() {
+        Some(runtime) => runtime.dictator.insert_text(target, text),
+        None => dint_dictation::Inserter::new(
+            app.state::<AppState>().registry.clone(),
+            Some(target),
+            Default::default(),
+        )
+        .insert(text),
+    }?;
+    Ok(method.as_str())
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -183,7 +206,7 @@ fn prefs(state: &AppState) -> Prefs {
             .unwrap_or_default()
     };
     let config = DictationConfig {
-        engine: Some(format!("{}/{}", dint_engine::PLUGIN_ID, dint_engine::ENGINE_ID)),
+        engine: Some(dint_engine::local_engine_id()),
         model: get(MODEL_KEY).as_str().unwrap_or(dint_engine::default_model_id()).to_owned(),
         languages: serde_json::from_value(get(LANGUAGES_KEY)).unwrap_or_default(),
         live: get(LIVE_KEY).as_bool().unwrap_or(true),
@@ -271,11 +294,10 @@ impl Runtime {
         if dint_engine::is_installed(&models_dir, &model) {
             let registry = state.registry.clone();
             std::thread::spawn(move || {
-                let engine = registry.read().unwrap_or_else(|e| e.into_inner()).speech_engine(&format!(
-                    "{}/{}",
-                    dint_engine::PLUGIN_ID,
-                    dint_engine::ENGINE_ID
-                ));
+                let engine = registry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .speech_engine(&dint_engine::local_engine_id());
                 if let Some(engine) = engine {
                     let started = std::time::Instant::now();
                     let silence = dint_plugin::AudioChunk {

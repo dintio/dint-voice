@@ -60,6 +60,11 @@ impl<T: ?Sized> Clone for Entry<T> {
 ///
 /// The host calls the `run_*` / `emit` / lookup methods; disabled plugins
 /// are skipped everywhere, so a plugin can be toggled without a restart.
+///
+/// `context-provider` and `llm-provider` registrations are accepted and
+/// listed ([`Registry::ids`]) but the host has no lookup for them yet: no
+/// context provider exists, and the app builds its LLM providers from the
+/// AI settings. Add a lookup together with its first caller.
 #[derive(Default)]
 pub struct Registry {
     plugins: Vec<(Arc<dyn Plugin>, PluginInfo)>,
@@ -400,10 +405,6 @@ impl Registry {
         }
     }
 
-    pub fn llm(&self, id: &str) -> Option<Arc<dyn LlmProvider>> {
-        self.active(&self.llms).find(|e| e.id == id).map(|e| e.item.clone())
-    }
-
     pub fn speech_engine(&self, id: &str) -> Option<Arc<dyn SpeechEngine>> {
         self.active(&self.engines).find(|e| e.id == id).map(|e| e.item.clone())
     }
@@ -418,10 +419,6 @@ impl Registry {
 
     pub fn first_speech_engine(&self) -> Option<(String, Arc<dyn SpeechEngine>)> {
         self.active(&self.engines).next().map(|e| (e.id.clone(), e.item.clone()))
-    }
-
-    pub fn context_provider(&self) -> Option<Arc<dyn ContextProvider>> {
-        self.active(&self.context).next().map(|e| e.item.clone())
     }
 
     /// Inserters in the order they should be tried for `target`.

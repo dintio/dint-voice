@@ -22,7 +22,7 @@ pub use job::{
     TextJob, TextOutput, accept, build_request, call_with_timeout, generic_request, processor_selected,
 };
 pub use resolver::{
-    BuildFn, Overrides, Resolved, Resolver, SttChoice, cloud_engine_id, resolve_stt, stt_choice,
+    BuildFn, Overrides, Resolved, Resolver, SttChoice, resolve_stt, stt_choice,
 };
 pub use settings::{
     AiSettings, CLIPROXY_DEFAULT_BASE, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, SELF_HOSTED_KINDS, STT_PROVIDERS,

@@ -193,11 +193,6 @@ impl Resolver {
     }
 }
 
-/// Registry id of the cloud STT engine for a provider.
-pub fn cloud_engine_id(provider: &str) -> String {
-    format!("io.dint.stt.{provider}/cloud")
-}
-
 /// Speech engine + model chosen in Settings → AI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttChoice {
@@ -210,7 +205,7 @@ pub struct SttChoice {
 /// (`has_engine`). `None` = the local engine. Dictation and meetings both
 /// use this, so they always agree.
 pub fn stt_choice(settings: &AiSettings, has_engine: &dyn Fn(&str) -> bool) -> Option<SttChoice> {
-    let engine = cloud_engine_id(&settings.stt_cloud);
+    let engine = dint_llm::cloud_engine_id(&settings.stt_cloud);
     (settings.wants_cloud_stt() && has_engine(&engine))
         .then(|| SttChoice { engine, model: settings.stt_cloud_model.trim().to_owned() })
 }

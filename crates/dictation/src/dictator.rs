@@ -14,7 +14,7 @@ use dint_plugin::{
     TextMode, TranscribeOptions,
 };
 
-use crate::insert::{Inserter, Preferred};
+use crate::insert::{InsertPreferences, Inserter};
 use crate::live::{LiveWorker, Msg};
 use crate::{DictationConfig, Error, Result, Status, guard, join_words, lock, read};
 
@@ -45,7 +45,7 @@ struct Shared {
     session_hook: Mutex<Option<SessionHook>>,
     /// LLM access for the voice mode's cleanup; `None` = no LLM step.
     text_env: Mutex<Option<Arc<dyn TextEnv>>>,
-    preferred: Preferred,
+    preferred: InsertPreferences,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
     session: Mutex<Option<Session>>,
@@ -90,7 +90,7 @@ impl Dictator {
                 target,
                 session_hook: Mutex::new(None),
                 text_env: Mutex::new(None),
-                preferred: Preferred::default(),
+                preferred: InsertPreferences::default(),
                 busy: AtomicBool::new(false),
                 session: Mutex::new(None),
                 cancel_flag: Mutex::new(None),
@@ -115,6 +115,14 @@ impl Dictator {
     /// Install (or clear) the LLM access used for the voice mode's cleanup.
     pub fn set_text_env(&self, env: Option<Arc<dyn TextEnv>>) {
         *lock(&self.shared.text_env) = env;
+    }
+
+    /// Insert `text` into `target` outside a dictation (paste from history,
+    /// quick actions) with the same fallback, panic guard and per-app
+    /// preference as dictations. Returns the method that worked or a human
+    /// message.
+    pub fn insert_text(&self, target: TargetApp, text: &str) -> Result<InsertMethod, String> {
+        Inserter::new(self.shared.registry.clone(), Some(target), self.shared.preferred.clone()).insert(text)
     }
 
     /// True while audio is being recorded.
