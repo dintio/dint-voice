@@ -326,7 +326,7 @@ fn pump_stderr(stderr: impl Read, tool: &str, quiet: bool, tail: &Mutex<VecDeque
     }
 }
 
-/// Kills the process group led by `pid` (Unix) or the process (Windows).
+/// Kills the process group led by `pid` (Unix) or the process tree (Windows).
 fn kill_tree(pid: u32) {
     #[cfg(unix)]
     {
@@ -339,10 +339,23 @@ fn kill_tree(pid: u32) {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // TODO(windows): Job Object with KILL_ON_JOB_CLOSE (process-wrap); for now the
-        // caller's Child::kill on drop covers the direct child only.
+        // `taskkill /T` also ends grandchildren (e.g. llama-server router children).
+        // The PID cannot be reused meanwhile: our `Child` keeps the process handle open.
+        // TODO(windows): a Job Object with KILL_ON_JOB_CLOSE would also cover crashes.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         let _ = pid;
     }
 }

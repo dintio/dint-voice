@@ -47,6 +47,8 @@ pub struct LocalAi {
     key: String,
     registry: ToolRegistry,
     running: Mutex<Option<Running>>,
+    /// Serializes starts; `running` itself is never held during a slow start.
+    starting: Mutex<()>,
     /// Last warm-up (unix seconds), so dictation starts do not spam loads.
     last_warm: AtomicU64,
     stopped: AtomicBool,
@@ -76,6 +78,7 @@ impl LocalAi {
             key: random_key(),
             registry: ToolRegistry::new(),
             running: Mutex::new(None),
+            starting: Mutex::new(()),
             last_warm: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         }
@@ -147,6 +150,8 @@ impl LocalAi {
     /// Delete a downloaded model (and a half download). The server restarts.
     pub fn delete(&self, id: &str) -> Result<()> {
         let model = catalog::find(id).ok_or_else(|| failed(format!("unknown local model '{id}'")))?;
+        // Hold the start lock so no new server picks the file up meanwhile.
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         self.restart();
         let path = self.model_path(&model);
         for p in [part_path(&path), path] {
@@ -179,21 +184,38 @@ impl LocalAi {
 
     /// Start the server unless it runs; returns where to reach it.
     pub fn ensure_running(&self) -> Result<Endpoint> {
+        if let Some(ep) = self.alive()? {
+            return Ok(ep);
+        }
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        // Another caller may have started it while we waited.
+        if let Some(ep) = self.alive()? {
+            return Ok(ep);
+        }
+        let mut r = self.start()?;
+        if self.stopped.load(Ordering::SeqCst) {
+            r.child.kill();
+            return Err(failed("Local AI is shutting down"));
+        }
+        let ep = self.endpoint(r.port);
+        *self.lock() = Some(r);
+        Ok(ep)
+    }
+
+    /// Endpoint of a live server; clears a dead one.
+    fn alive(&self) -> Result<Option<Endpoint>> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(failed("Local AI is shutting down"));
         }
         let mut g = self.lock();
         if let Some(r) = g.as_mut() {
             if matches!(r.child.try_wait(), Ok(None)) {
-                return Ok(self.endpoint(r.port));
+                return Ok(Some(self.endpoint(r.port)));
             }
             tracing::warn!(stderr = ?r.child.stderr_tail(), "local AI server exited; restarting");
             *g = None;
         }
-        let r = self.start()?;
-        let ep = self.endpoint(r.port);
-        *g = Some(r);
-        Ok(ep)
+        Ok(None)
     }
 
     fn endpoint(&self, port: u16) -> Endpoint {
@@ -209,6 +231,13 @@ impl LocalAi {
         let models = self.installed();
         if models.is_empty() {
             return Err(failed("No local model downloaded: download one on the Models page"));
+        }
+        let dir = self.models_dir();
+        if !ini_safe(&dir) {
+            return Err(failed(format!(
+                "Local AI cannot use the folder {} (unusual characters)",
+                dir.display()
+            )));
         }
         let preset = self.root.join("models.ini");
         fs::write(&preset, preset_ini(&models, &self.models_dir()))
@@ -322,6 +351,13 @@ impl Drop for LocalAi {
     }
 }
 
+/// The INI parser has no quoting: a path must not hold line breaks or comment
+/// characters, nor start/end with spaces.
+fn ini_safe(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    !s.contains(['\n', '\r', ';', '#', '[', ']']) && s.trim() == s
+}
+
 /// Router presets: one section per installed model, keyed by the catalog id.
 pub fn preset_ini(models: &[LocalModel], dir: &Path) -> String {
     let mut s = format!("[*]\nreasoning = off\nsleep-idle-seconds = {IDLE_UNLOAD_SECS}\n");
@@ -340,11 +376,8 @@ fn part_path(p: &Path) -> PathBuf {
 
 fn random_key() -> String {
     let mut buf = [0u8; 24];
-    if getrandom::fill(&mut buf).is_err() {
-        // The server is loopback-only; the key only keeps other local apps out.
-        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        buf[..16].copy_from_slice(&t.to_le_bytes());
-    }
+    // The OS RNG does not fail in practice; never fall back to a guessable key.
+    getrandom::fill(&mut buf).expect("OS random number generator unavailable");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -409,6 +442,14 @@ mod tests {
                 ini.contains(&format!("[{}]\nmodel = /data/models/{}\nctx-size = {}", m.id, m.file, m.ctx))
             );
         }
+    }
+
+    #[test]
+    fn rejects_paths_the_ini_cannot_hold() {
+        assert!(ini_safe(Path::new("/Users/a b/Library/Application Support/io.dint.voice/local-ai/models")));
+        assert!(!ini_safe(Path::new("/tmp/x;y")));
+        assert!(!ini_safe(Path::new("/tmp/x#y")));
+        assert!(!ini_safe(Path::new("/tmp/x\ny")));
     }
 
     #[test]

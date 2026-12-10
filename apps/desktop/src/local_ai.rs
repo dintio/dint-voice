@@ -50,16 +50,17 @@ pub fn shutdown(app: &AppHandle) {
 pub fn warm_for_dictation(app: &AppHandle, mode: &dint_modes::VoiceMode) {
     let Some(m) = app.try_state::<LocalModels>() else { return };
     let settings = app.state::<AppState>().ai.config().settings;
+    let Some(step) = mode.llm.as_ref() else { return };
     let (task_kind, task_model) = settings.task_choice("cleanup");
-    let step = mode.llm.as_ref();
-    let kind = step.and_then(|l| l.provider.clone()).filter(|p| !p.is_empty()).unwrap_or(task_kind.clone());
+    let kind = step.provider.clone().filter(|p| !p.is_empty()).unwrap_or(task_kind.clone());
     if kind != PROVIDER_ID {
         return;
     }
-    let model = step
-        .and_then(|l| l.model.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if task_kind == PROVIDER_ID { task_model } else { String::new() });
+    let model = step.model.clone().filter(|s| !s.is_empty()).unwrap_or(if task_kind == PROVIDER_ID {
+        task_model
+    } else {
+        String::new()
+    });
     if !model.is_empty() {
         m.ai.warm(&model);
     }
@@ -230,10 +231,17 @@ pub async fn local_model_download(
     std::thread::Builder::new()
         .name("dint-local-model-download".into())
         .spawn(move || {
-            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            struct ClearSlot(AppHandle);
+            impl Drop for ClearSlot {
+                fn drop(&mut self) {
+                    *lock(&self.0.state::<LocalModels>().download) = None;
+                }
+            }
+            let slot = ClearSlot(handle.clone());
+            let mut last: Option<std::time::Instant> = None;
             let mut progress = |phase: &str, downloaded: u64, total: Option<u64>| {
-                if last.elapsed().as_millis() >= 200 {
-                    last = std::time::Instant::now();
+                if last.is_none_or(|l| l.elapsed().as_millis() >= 200) {
+                    last = Some(std::time::Instant::now());
                     let phase = if phase == "runtime" { "runtime" } else { "model" };
                     let p = LocalDownloadProgress {
                         model: model.clone(),
@@ -259,7 +267,7 @@ pub async fn local_model_download(
                 Err(_) if cancel.load(Ordering::SeqCst) => Some("Cancelled".to_owned()),
                 Err(e) => Some(e.to_string()),
             };
-            *lock(&handle.state::<LocalModels>().download) = None;
+            drop(slot);
             let p = LocalDownloadProgress {
                 model,
                 phase: "model",
@@ -319,8 +327,11 @@ pub async fn local_model_use(app: AppHandle, model: String, tasks: Vec<String>) 
     .map_err(CmdError::from)
 }
 
-/// Point `tasks` at a local model. Writing through [`dint_ai::AiSettings::save`]
-/// reaches the settings dispatcher, which rebuilds the providers.
+/// Make `model` serve exactly `tasks` (unchecked tasks stop using it).
+/// Only per-task choices change; the global provider becomes `dint-local`
+/// when all tasks are chosen, or when no AI was set up at all and the first
+/// model is used for everything. Saving reaches the settings dispatcher,
+/// which rebuilds the providers.
 fn set_tasks(state: &AppState, model: &str, tasks: &[String]) -> Result<(), String> {
     for t in tasks {
         if !dint_ai::TASKS.contains(&t.as_str()) {
@@ -330,22 +341,34 @@ fn set_tasks(state: &AppState, model: &str, tasks: &[String]) -> Result<(), Stri
     let store = state.store();
     let mut s = dint_ai::AiSettings::load(&store);
     let all = dint_ai::TASKS.iter().all(|t| tasks.iter().any(|x| x == t));
-    if all || s.provider == "none" {
-        // Make it the default; tasks follow it unless they have their own choice.
+    if all {
         s.provider = PROVIDER_ID.to_owned();
         s.base_url.clear();
         s.model = model.to_owned();
     }
+    let ours = (PROVIDER_ID.to_owned(), model.to_owned());
     for t in dint_ai::TASKS {
         let chosen = tasks.iter().any(|x| x == t);
+        let follows_global = s.provider == PROVIDER_ID && s.model == model;
         let o = s.tasks.entry((*t).to_owned()).or_default();
         if chosen {
-            if s.provider == PROVIDER_ID && s.model == model {
-                *o = Default::default();
+            *o = if follows_global {
+                Default::default()
             } else {
-                o.provider = PROVIDER_ID.to_owned();
-                o.model = model.to_owned();
-            }
+                dint_ai::TaskOverride { provider: PROVIDER_ID.to_owned(), model: model.to_owned() }
+            };
+        } else if o.provider == PROVIDER_ID && o.model == model {
+            o.provider.clear();
+            o.model.clear();
+        }
+    }
+    // Unchecked tasks that still reach this model through the global choice.
+    for t in dint_ai::TASKS {
+        if !tasks.iter().any(|x| x == t) && s.task_choice(t) == ours {
+            s.tasks.insert(
+                (*t).to_owned(),
+                dint_ai::TaskOverride { provider: "none".to_owned(), model: String::new() },
+            );
         }
     }
     s.tasks.retain(|_, o| *o != dint_ai::TaskOverride::default());
@@ -419,13 +442,39 @@ mod tests {
     }
 
     #[test]
-    fn first_local_model_without_provider_becomes_default_and_delete_resets_it() {
+    fn one_task_without_provider_only_sets_that_task() {
         let s = state();
-        set_tasks(&s, "gemma-3-1b", &["cleanup".into()]).unwrap();
+        set_tasks(&s, "qwen3.5-9b", &["summary".into()]).unwrap();
         let a = settings(&s);
-        assert_eq!(a.provider, PROVIDER_ID);
-        assert_eq!(a.task_choice("cleanup"), (PROVIDER_ID.to_owned(), "gemma-3-1b".to_owned()));
-        unset_model(&s, "gemma-3-1b").unwrap();
+        assert_eq!(a.provider, "none");
+        assert_eq!(a.task_choice("summary"), (PROVIDER_ID.to_owned(), "qwen3.5-9b".to_owned()));
+        assert_eq!(a.task_choice("cleanup").0, "none");
+        unset_model(&s, "qwen3.5-9b").unwrap();
+        assert!(settings(&s).tasks.is_empty());
+    }
+
+    #[test]
+    fn unchecking_a_task_stops_it_using_the_model() {
+        let s = state();
+        let all: Vec<String> = dint_ai::TASKS.iter().map(|t| t.to_string()).collect();
+        set_tasks(&s, "qwen3.5-2b", &all).unwrap();
+        // Model is global: unchecking cleanup turns AI off for cleanup only.
+        set_tasks(&s, "qwen3.5-2b", &["autocorrect".into(), "summary".into()]).unwrap();
+        let a = settings(&s);
+        assert_eq!(a.task_choice("cleanup").0, "none");
+        assert_eq!(a.task_choice("summary"), (PROVIDER_ID.to_owned(), "qwen3.5-2b".to_owned()));
+        // Re-checking it brings it back to the global choice.
+        set_tasks(&s, "qwen3.5-2b", &all).unwrap();
+        assert!(settings(&s).tasks.is_empty());
+
+        // Model as an override: unchecking removes the override.
+        set_tasks(&s, "gemma-3-4b", &["summary".into()]).unwrap();
+        assert_eq!(settings(&s).task_choice("summary").1, "gemma-3-4b");
+        set_tasks(&s, "gemma-3-4b", &[]).unwrap();
+        assert_eq!(settings(&s).task_choice("summary"), (PROVIDER_ID.to_owned(), "qwen3.5-2b".to_owned()));
+
+        // Deleting the global model resets everything that used it.
+        unset_model(&s, "qwen3.5-2b").unwrap();
         let a = settings(&s);
         assert_eq!(a.provider, "none");
         assert!(a.tasks.is_empty());

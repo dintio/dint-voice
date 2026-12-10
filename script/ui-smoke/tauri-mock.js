@@ -211,16 +211,16 @@
     set_plugin_enabled: () => handlers.list_plugins(),
     local_models: () => ({
       supported: true, runtimeInstalled: true, runtimeVersion: "b13132", runtimeSizeBytes: 17266103, running: false,
-      downloading: null, ramGb: 16, modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
+      downloading: null, ramGb: 8, modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
       tasks: [
         { task: "cleanup", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "autocorrect", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "summary", provider: "openai", model: "gpt-4o-mini" },
       ],
       models: [
-        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 8192, goodFor: ["cleanup"], recommended: false, installed: false, partialBytes: null, usedFor: [] },
-        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 8192, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
-        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 32, contextTokens: 16384, goodFor: ["summary", "cleanup"], recommended: false, installed: false, partialBytes: 1200000000, usedFor: [] },
+        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 32768, goodFor: ["cleanup", "autocorrect"], recommended: false, installed: false, partialBytes: null, usedFor: [] },
+        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 32768, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
+        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 16, contextTokens: 32768, goodFor: ["summary"], recommended: false, installed: false, partialBytes: 1200000000, usedFor: [] },
       ],
     }),
     local_model_download: () => null,
