@@ -184,6 +184,8 @@ mod tests {
             duration_ms: 1000,
             model: None,
             audio: None,
+            voice_mode: None,
+            engine: None,
         }
     }
 

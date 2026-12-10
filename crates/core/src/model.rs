@@ -20,6 +20,12 @@ pub struct Dictation {
     pub duration_ms: u32,
     pub model: Option<String>,
     pub audio: Option<Id<AudioFile>>,
+    /// Voice mode the text was processed with (e.g. `email`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_mode: Option<String>,
+    /// Speech engine (`plugin/id`) that produced `raw_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// How text reached the target field. Stored so the app can learn per app

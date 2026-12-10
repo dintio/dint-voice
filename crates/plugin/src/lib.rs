@@ -43,7 +43,7 @@ pub use error::{PluginError, Result};
 pub use events::{Event, EventKind};
 pub use manifest::{Capability, Permission, PluginManifest, Runtime, SettingField, SettingKind, discover};
 pub use pipeline::{PipelineOutput, Stage};
-pub use registry::{Plugin, PluginInfo, Registrar, Registry};
+pub use registry::{Plugin, PluginInfo, ProcessorRef, Registrar, Registry};
 pub use types::*;
 
 /// Version of the plugin API. Manifests declare a semver requirement

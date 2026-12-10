@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dint_ai::{CleanupStep, Pipeline, TextEnv, TextJob};
 use dint_core::{Dictation, InsertMethod};
 use dint_plugin::{
     AudioChunk, AudioSink, AudioStream, CommandAction, Event, Registry, SpeechEngine, TargetApp, TextContext,
@@ -42,6 +43,8 @@ struct Shared {
     on_status: StatusCallback,
     target: TargetFn,
     session_hook: Mutex<Option<SessionHook>>,
+    /// LLM access for the voice mode's cleanup; `None` = no LLM step.
+    text_env: Mutex<Option<Arc<dyn TextEnv>>>,
     preferred: Preferred,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
@@ -86,6 +89,7 @@ impl Dictator {
                 on_status,
                 target,
                 session_hook: Mutex::new(None),
+                text_env: Mutex::new(None),
                 preferred: Preferred::default(),
                 busy: AtomicBool::new(false),
                 session: Mutex::new(None),
@@ -106,6 +110,11 @@ impl Dictator {
     /// Install (or clear) the per-session config hook.
     pub fn set_session_hook(&self, hook: Option<SessionHook>) {
         *lock(&self.shared.session_hook) = hook;
+    }
+
+    /// Install (or clear) the LLM access used for the voice mode's cleanup.
+    pub fn set_text_env(&self, env: Option<Arc<dyn TextEnv>>) {
+        *lock(&self.shared.text_env) = env;
     }
 
     /// True while audio is being recorded.
@@ -293,7 +302,8 @@ impl Shared {
             };
         let inserter = Inserter::new(self.registry.clone(), target.clone(), self.preferred.clone());
         let ctx = text_context(config, target);
-        LiveWorker::spawn(stream, self.registry.clone(), inserter, ctx, cancelled.clone())
+        let mode = config.voice_mode.clone();
+        LiveWorker::spawn(stream, self.registry.clone(), inserter, ctx, mode, cancelled.clone())
             .inspect_err(|e| tracing::warn!(%e, "could not start live transcription"))
             .ok()
     }
@@ -469,11 +479,7 @@ impl Job<'_> {
                 tracing::info!(command = %id, ?action, "voice command not supported yet");
                 return Outcome::Failed(format!("The voice command \"{raw}\" is not supported yet"));
             }
-            None => {
-                // Read lock only: shared with other readers; writers wait.
-                let out = read(&self.shared.registry).run_pipeline(&raw, &ctx, None);
-                out.text
-            }
+            None => self.process_text(&raw, ctx),
         };
         if final_text.is_empty() || self.is_cancelled() {
             return Outcome::Nothing;
@@ -488,6 +494,38 @@ impl Job<'_> {
         }
     }
 
+    /// Full text job: pipeline, then the voice mode's LLM cleanup. The
+    /// registry is only read-locked around the pipeline passes, never during
+    /// the LLM call.
+    fn process_text(&self, raw: &str, ctx: TextContext) -> String {
+        let env = lock(&self.shared.text_env).clone();
+        let (budget, max_change) =
+            env.as_ref().map_or((dint_ai::DEFAULT_BUDGET, dint_ai::DEFAULT_MAX_CHANGE), |e| e.limits());
+        let vocabulary = env.as_ref().map(|e| e.vocabulary()).unwrap_or_default();
+        let job = TextJob {
+            ctx,
+            mode: self.config.voice_mode.as_ref(),
+            pipeline: Pipeline::All,
+            cleanup: CleanupStep::Auto,
+            budget,
+            max_change,
+            vocabulary: &vocabulary,
+            ..TextJob::new(raw)
+        };
+        let out = guard("text pipeline", || Ok(job.run(Some(&self.shared.registry), env.as_deref())))
+            .unwrap_or_else(|e| {
+                tracing::error!(%e, "text job failed, keeping the raw text");
+                dint_ai::TextOutput {
+                    text: raw.to_owned(),
+                    changed_by: vec![],
+                    errors: vec![],
+                    cleanup: dint_ai::CleanupOutcome::NotRun,
+                }
+            });
+        tracing::debug!(changed_by = ?out.changed_by, cleanup = ?out.cleanup, "text job done");
+        out.text
+    }
+
     fn dictation(&self, raw_text: String, final_text: String, method: InsertMethod) -> Dictation {
         Dictation {
             id: dint_core::Id::new(),
@@ -500,6 +538,8 @@ impl Job<'_> {
             duration_ms: self.duration_ms,
             model: if self.config.model.is_empty() { None } else { Some(self.config.model.clone()) },
             audio: None,
+            voice_mode: self.config.voice_mode.as_ref().map(|m| m.id.clone()),
+            engine: Some(self.engine_id.to_owned()),
         }
     }
 }
@@ -527,6 +567,7 @@ fn text_context(config: &DictationConfig, target: &Option<TargetApp>) -> TextCon
         language: single_language(config),
         target: target.clone(),
         text_before: None,
+        voice_mode: config.voice_mode.as_ref().map(|m| m.id.clone()),
     }
 }
 

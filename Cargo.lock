@@ -1301,6 +1301,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dint-ai"
+version = "0.1.0"
+dependencies = [
+ "dint-core",
+ "dint-llm",
+ "dint-modes",
+ "dint-net",
+ "dint-plugin",
+ "dint-secrets",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "dint-capture"
 version = "0.1.0"
 dependencies = [
@@ -1360,7 +1375,9 @@ dependencies = [
 name = "dint-dictation"
 version = "0.1.0"
 dependencies = [
+ "dint-ai",
  "dint-core",
+ "dint-modes",
  "dint-plugin",
  "serde",
  "serde_json",
@@ -1617,6 +1634,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2",
+ "dint-ai",
  "dint-capture",
  "dint-clipboard",
  "dint-core",

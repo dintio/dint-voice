@@ -1,5 +1,9 @@
-//! AI: providers + keys (keychain), voice modes, the cleanup processor,
+//! AI: providers + keys (keychain), voice modes, the text job host side,
 //! cloud speech-to-text and the experimental CLIProxyAPI login.
+//!
+//! Provider resolution and the text job are framework-neutral and live in
+//! [`dint_ai`]; this module persists settings, holds [`AiShared`] and
+//! exposes the Tauri commands.
 //!
 //! Secrets only live in the [`dint_secrets`] store; settings hold
 //! provider/model/URL choices. The webview never talks to a provider: every
@@ -7,22 +11,24 @@
 
 pub mod config;
 pub mod modes;
-pub mod processor;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dint_ai::{CleanupOutcome, CleanupStep, Overrides, Pipeline, TextJob};
 use dint_dictation::Dictator;
-use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset, prompts};
+use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset};
 use dint_modes::{AppRule, VoiceMode};
-use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role, TextContext};
+use dint_plugin::{CompletionRequest, CompletionResponse, Message, Registry, Role, SpeechEngine};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
-use config::{AiConfig, AiSettings, AiShared, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS};
+use config::{
+    AiConfig, AiSettings, AiSettingsStore, AiShared, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS,
+};
 
 module_commands!(
     ai_settings_get,
@@ -80,7 +86,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 pub fn refresh(state: &AppState) -> AiConfig {
     let mut cfg = state.ai.refresh(&state.store());
     let secrets = state.ai.secrets();
-    let stt = config::build_stt(&cfg.settings, secrets.as_deref());
+    let stt = dint_ai::resolve_stt(&cfg.settings, secrets.as_deref());
     {
         let mut reg = state.registry_mut();
         let old: Vec<String> = reg
@@ -120,20 +126,30 @@ fn complete_with(
     task: &str,
     mut req: CompletionRequest,
 ) -> Result<CompletionResponse, String> {
-    let cfg = shared.config();
-    let task = if config::TASKS.contains(&task) { task } else { "cleanup" };
-    let r = cfg.task(task)?;
+    let r = shared.resolve(task, &Overrides::default())?;
     if req.model.is_empty() {
         req.model = r.model.clone();
-    }
-    if req.model.is_empty() {
-        return Err("No model chosen in Settings → AI".into());
     }
     r.provider.complete(&req).map_err(|e| e.to_string())
 }
 
-/// Per-session hook: pick the voice mode for the focused app and shape the config.
+/// Cloud speech engine + model chosen in Settings → AI, if it is on and
+/// registered: the same choice dictation makes (see [`dint_ai::stt_choice`]).
+pub fn cloud_stt_engine(state: &AppState, reg: &Registry) -> Option<(String, Arc<dyn SpeechEngine>, String)> {
+    let choice = dint_ai::stt_choice(&state.ai.config().settings, &|id| reg.speech_engine(id).is_some())?;
+    let engine = reg.speech_engine(&choice.engine)?;
+    let model = Some(choice.model)
+        .filter(|m| !m.is_empty())
+        .or_else(|| engine.models().first().map(|m| m.id.clone()))
+        .unwrap_or_default();
+    Some((choice.engine, engine, model))
+}
+
+/// Per-session hook: pick the voice mode for the focused app and shape the
+/// config (the mode travels in `DictationConfig::voice_mode`). Also gives the
+/// dictator LLM access for the mode's cleanup.
 pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
+    dictator.set_text_env(Some(app.state::<AppState>().ai.clone()));
     let handle = app.clone();
     dictator.set_session_hook(Some(Arc::new(move |cfg, target| {
         let state = handle.state::<AppState>();
@@ -148,17 +164,16 @@ pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
             modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
         }
         tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
-        *shared.active_engine.lock().unwrap_or_else(|e| e.into_inner()) = cfg.engine.clone();
-        shared.set_active_mode(Some(mode));
+        cfg.voice_mode = Some(mode);
     })));
 }
 
-/// Record mode + engine of a stored dictation (history filters).
+/// Record mode + engine of a stored dictation (history filters). Both come
+/// with the dictation itself (no shared "active mode").
 pub fn on_dictation_saved(app: &AppHandle, dictation: &dint_core::Dictation) {
     let state = app.state::<AppState>();
-    let mode = state.ai.active_mode().map(|m| m.id);
-    let engine = state.ai.active_engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Err(e) = state.store().set_dictation_meta(dictation.id, mode.as_deref(), engine.as_deref()) {
+    let (mode, engine) = (dictation.voice_mode.as_deref(), dictation.engine.as_deref());
+    if let Err(e) = state.store().set_dictation_meta(dictation.id, mode, engine) {
         tracing::warn!(%e, "saving dictation mode failed");
     }
 }
@@ -344,15 +359,10 @@ fn provider_for(
     kind: Option<String>,
     base_url: Option<String>,
 ) -> Result<(Arc<dyn dint_plugin::LlmProvider>, String), String> {
-    let cfg = shared.config();
-    let kind = kind.filter(|k| !k.is_empty()).unwrap_or(cfg.settings.provider.clone());
-    let base = base_url
-        .filter(|u| !u.trim().is_empty())
-        .map(|u| u.trim().to_owned())
-        .or_else(|| cfg.settings.base_url_for(&kind));
+    let settings = shared.config().settings;
+    let kind = kind.filter(|k| !k.trim().is_empty()).unwrap_or(settings.provider.clone());
     let secrets = shared.secrets();
-    let key = config::read_key(secrets.as_deref(), "llm", &kind);
-    let p = config::build_provider(&kind, base.as_deref(), key, &cfg.settings.net())?;
+    let p = shared.resolver.provider(&settings, secrets.as_deref(), &kind, base_url.as_deref())?;
     Ok((p, kind))
 }
 
@@ -425,7 +435,13 @@ pub async fn ai_complete(state: State<'_, AppState>, task: String, text: String)
     blocking(move || improve_text(&shared, &task, &text, None)).await
 }
 
-/// Clean up `text` with `mode`'s prompt (or the generic cleanup prompt).
+/// Time budget of user-requested AI rewrites ("Improve with AI", mode tests).
+const EXPLICIT_BUDGET: Duration = Duration::from_secs(30);
+/// User-requested rewrites may change the length a lot.
+const EXPLICIT_MAX_CHANGE: f64 = 10.0;
+
+/// Clean up `text` with `mode`'s prompt (or the generic cleanup prompt), as a
+/// [`TextJob`] without registry pipeline.
 pub fn improve_text(
     shared: &AiShared,
     task: &str,
@@ -436,46 +452,32 @@ pub fn improve_text(
         return Err("Nothing to improve".into());
     }
     let vocab = shared.vocabulary_terms();
-    let ctx = TextContext::default();
-    if let Some(mode) = mode.filter(|m| m.llm.is_some()) {
-        let r = processor::resolve_for_mode(shared, mode)?;
-        let req =
-            processor::build_request(text, &ctx, mode, &r.model, &vocab).ok_or("This mode has no AI step")?;
-        return r.provider.complete(&req).map(|r| r.text.trim().to_owned()).map_err(|e| e.to_string());
-    }
-    let vars = [
-        ("language", "the language of the text".to_owned()),
-        ("style", "neutral".to_owned()),
-        ("vocabulary", if vocab.is_empty() { "none".to_owned() } else { vocab.join(", ") }),
-    ]
-    .into_iter()
-    .collect();
-    let req = CompletionRequest {
-        model: String::new(),
-        messages: vec![
-            Message::text(Role::System, prompts::render(prompts::CLEANUP, &vars)),
-            Message::text(Role::User, prompts::transcript_block(text)),
-        ],
-        max_tokens: Some(((text.len() / 2) as u32).clamp(256, 4096)),
-        temperature: Some(0.2),
-        json_schema: None,
+    let job = TextJob {
+        mode: mode.filter(|m| m.llm.is_some()),
+        task,
+        pipeline: Pipeline::Skip,
+        cleanup: CleanupStep::Explicit,
+        budget: EXPLICIT_BUDGET,
+        max_change: EXPLICIT_MAX_CHANGE,
+        vocabulary: &vocab,
+        ..TextJob::new(text)
     };
-    let out = complete_with(shared, task, req)?.text;
-    processor::accept(text, &out, 10.0)
+    explicit_result(job.run(None, Some(shared)))
+}
+
+fn explicit_result(out: dint_ai::TextOutput) -> Result<String, String> {
+    match out.cleanup {
+        CleanupOutcome::Applied { .. } => Ok(out.text),
+        CleanupOutcome::Unavailable(e) | CleanupOutcome::Failed(e) => Err(e),
+        CleanupOutcome::NotRun => Err("Nothing to improve".into()),
+    }
 }
 
 // ---------- CLIProxyAPI (experimental) ----------
 
 fn management(shared: &AiShared) -> Result<CliProxyManagement, String> {
-    let cfg = shared.config();
-    if !cfg.settings.cliproxy_enabled {
-        return Err("CLIProxyAPI is off in Settings → AI".into());
-    }
     let secrets = shared.secrets();
-    let key = config::read_key(secrets.as_deref(), "llm", CLIPROXY_MANAGEMENT)
-        .ok_or("CLIProxyAPI management key missing")?;
-    CliProxyManagement::new(&cfg.settings.cliproxy_base_url, key, &cfg.settings.net())
-        .map_err(|e| e.to_string())
+    dint_ai::cliproxy_management(&shared.config().settings, secrets.as_deref())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -745,9 +747,17 @@ pub async fn test_mode(
         return Ok(ModeTestResult { prompt, output: None, error: None });
     }
     let r = run_blocking(move || {
-        let resolved = processor::resolve_for_mode(&shared, &mode)?;
-        let budget = Duration::from_secs(30);
-        processor::cleanup(&text, &TextContext::default(), &mode, &resolved, &vocab, budget, 10.0)
+        // Larger budget than dictation: the user waits for this on purpose.
+        let job = TextJob {
+            mode: Some(&mode),
+            pipeline: Pipeline::Skip,
+            cleanup: CleanupStep::Explicit,
+            budget: EXPLICIT_BUDGET,
+            max_change: EXPLICIT_MAX_CHANGE,
+            vocabulary: &vocab,
+            ..TextJob::new(&text)
+        };
+        explicit_result(job.run(None, Some(&*shared)))
     })
     .await;
     Ok(match r {
@@ -793,11 +803,11 @@ mod tests {
         let secrets = MemoryStore::new();
         let mut s =
             AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&secrets));
         assert!(cfg.task("cleanup").unwrap_err().contains("key missing"));
 
         config::write_key(&secrets, "llm", "openai", "sk-xyz").unwrap();
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&secrets));
         let r = cfg.task("cleanup").unwrap();
         assert_eq!((r.kind.as_str(), r.model.as_str()), ("openai", "gpt-4o-mini"));
         assert_eq!(r.provider.name(), "OpenAI");
@@ -806,39 +816,39 @@ mod tests {
             "summary".into(),
             config::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
         );
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&secrets));
         assert_eq!(cfg.task("summary").unwrap().model, "llama3");
         assert_eq!(cfg.task("summary").unwrap().kind, "ollama");
 
         s.local_only = true;
-        let cfg = AiConfig::build(s.clone(), Some(&secrets));
+        let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&secrets));
         assert!(cfg.task("cleanup").unwrap_err().contains("Local-only"));
         assert!(cfg.task("summary").is_ok(), "ollama is local");
 
-        let none = AiConfig::build(AiSettings::default(), Some(&secrets));
+        let none = AiConfig::build(&dint_ai::Resolver::new(), AiSettings::default(), Some(&secrets));
         assert!(none.task("cleanup").is_err());
         assert!(
-            config::is_loopback("http://127.0.0.1:11434/v1") && config::is_loopback("http://localhost/x")
+            dint_ai::is_loopback("http://127.0.0.1:11434/v1") && dint_ai::is_loopback("http://localhost/x")
         );
-        assert!(!config::is_loopback("https://api.openai.com/v1"));
+        assert!(!dint_ai::is_loopback("https://api.openai.com/v1"));
     }
 
     #[test]
     fn cloud_stt_needs_opt_in_and_consent() {
         let secrets = MemoryStore::new();
         let mut s = AiSettings::default();
-        assert!(config::build_stt(&s, Some(&secrets)).unwrap().is_none(), "local by default");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).unwrap().is_none(), "local by default");
         s.stt_engine = "cloud".into();
-        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no consent");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err(), "no consent");
         s.stt_consent = true;
-        assert!(config::build_stt(&s, Some(&secrets)).is_err(), "no key");
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err(), "no key");
         config::write_key(&secrets, "stt", "openai", "sk-1").unwrap();
-        let stt = config::build_stt(&s, Some(&secrets)).unwrap().unwrap();
+        let stt = dint_ai::resolve_stt(&s, Some(&secrets)).unwrap().unwrap();
         use dint_plugin::Plugin;
         assert_eq!(stt.manifest().id, "io.dint.stt.openai");
-        assert_eq!(modes::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
+        assert_eq!(dint_ai::cloud_engine_id("openai"), "io.dint.stt.openai/cloud");
         s.local_only = true;
-        assert!(config::build_stt(&s, Some(&secrets)).is_err());
+        assert!(dint_ai::resolve_stt(&s, Some(&secrets)).is_err());
     }
 
     #[test]

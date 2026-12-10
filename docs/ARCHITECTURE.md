@@ -42,6 +42,7 @@ Workspace members: `apps/desktop` and `crates/*` (root `Cargo.toml`).
 | `exec` | The only place that starts external programs: allowlist, SHA-256 check, no shell, clean env | host service |
 | `probe` | System profile (OS, display server, RAM, CPU, locale) and derived feature support / model advice | host service |
 | `media` | Waveform peaks, level meter/silence, VAD, RNNoise filter, subtitles (SRT/WebVTT) | host service |
+| `ai` | Provider resolution (`Resolver`: task / voice-mode / explicit overrides → provider + model + kind, cached; `stt_choice` for cloud STT) and the text job (`TextJob`: pipeline → LLM cleanup with budget + accept guard); `AiSettings` snapshot; the `io.dint.llm-cleanup` switch plugin | host service + built-in plugin |
 | `modes` | Voice modes (language, STT choice, processors, LLM prompt, insert behaviour) and app/site rules; TOML import/export | host service |
 | `sync` | Persistent, content-addressed, resumable upload queue; targets: HTTP (tus-like) and folder | host service |
 | `video` | Screen recording: `VideoSource` (synthetic; macOS ScreenCaptureKit behind feature `sck`), frame pacer, ffmpeg encoder sidecar, fMP4 repair | host service |
@@ -50,7 +51,8 @@ Dependency rules:
 
 ```
 apps/desktop (Tauri) ──► all dint-* crates
-dictation ──► plugin, core            capture / engine / insertion ──► plugin, core
+dictation ──► ai, plugin, modes, core capture / engine / insertion ──► plugin, core
+ai ──► plugin, llm, modes, net, secrets
 shortcuts ──► plugin                  llm ──► plugin, net
 video ──► capture, core               sync ──► store, core      modes ──► store
 store / media ──► core                diag ──► probe            plugin ──► core
@@ -84,7 +86,7 @@ The Tauri layer is a thin adapter. Each module owns one area and declares its co
 | `tray` | Tray icon and menu | – | – |
 | `control` | Single instance, CLI control socket, deep links | `cli_path` | `pair-request`, `oauth-callback` |
 | `lifecycle` | Autostart, ordered shutdown, keep-awake | `get_autostart`, `set_autostart`, `quit_app` | – |
-| `ai/` (`config`, `modes`, `processor`) | LLM/STT providers, secrets, voice modes, AI cleanup plugin | `ai_settings_get`, `ai_settings_set`, `set_api_key`, `has_api_key`, `delete_api_key`, `list_models`, `test_provider`, `ai_complete`, `cliproxy_login_start`, `cliproxy_login_status`, `cliproxy_accounts`, `cliproxy_remove`, `list_modes`, `save_mode`, `delete_mode`, `list_rules`, `save_rules`, `import_modes`, `import_modes_text`, `export_modes`, `set_default_mode`, `set_mode_override`, `test_mode` | `ai-changed` |
+| `ai/` (`config`, `modes`) | AI settings persistence, `AiShared` (resolver, keys, vocabulary; the dictator's `TextEnv`), voice mode selection, commands. Logic lives in `dint-ai` | `ai_settings_get`, `ai_settings_set`, `set_api_key`, `has_api_key`, `delete_api_key`, `list_models`, `test_provider`, `ai_complete`, `cliproxy_login_start`, `cliproxy_login_status`, `cliproxy_accounts`, `cliproxy_remove`, `list_modes`, `save_mode`, `delete_mode`, `list_rules`, `save_rules`, `import_modes`, `import_modes_text`, `export_modes`, `set_default_mode`, `set_mode_override`, `test_mode` | `ai-changed` |
 | `ops` | Notifications, diagnostics, system probe, logging setup | `get_notification_settings`, `set_notification_settings`, `notification_history`, `clear_notification_history`, `diagnostics_preview`, `diagnostics_bundle`, `open_logs_folder`, `system_info`, `get_diagnostics_settings`, `set_diagnostics_settings`, `notify_update_available` | `notifications-changed` |
 | `media` | `dint-media://` playback, waveform, storage, retention | `waveform`, `storage_info`, `run_retention_now` | – |
 | `meetings` (+ `meetings/export`, `screen`, `transcribe`) | Meeting + screen recording, import, transcription, summaries, export (md/txt/srt/vtt/json) | `meeting_start`, `meeting_stop`, `meeting_pause`, `meeting_status`, `get_meeting`, `update_meeting`, `delete_meeting`, `import_audio`, `recover_meeting`, `export_meeting`, `recording_info`, `screen_targets`, `screen_start`, `screen_stop`, `screen_pause`, `screen_status`, `list_recordings`, `transcribe_recording`, `delete_recording_files`, `open_screen_permission` | `meeting-status`, `meeting-finished`, `screen-status`, `screen-finished` |
@@ -101,6 +103,31 @@ The webview has no `fs:`, `sql:`, `http:`, `shell:`, `store:` or similar capabil
 - **Channels** (`tauri::ipc::Channel<T>`) for streams with many messages (transcript deltas, levels, peaks, progress); the frontend creates the channel and passes it to a `subscribe_*` command. No module uses channels yet; model-download progress is still an event.
 - **Raw audio or video never crosses IPC.** Recording, encoding and processing happen in Rust.
 - **Playback** goes through the custom URI scheme `dint-media://` (`media::SCHEME`) with HTTP `Range` support (206 / 416, at most 4 MiB per open-ended range). Paths are relative to the data directory, limited to `audio/` and `video/`, and resolved without leaving the root (no `..`, absolute paths or escaping symlinks). The CSP allows `dint-media:` only for `img-src`, `media-src` and `connect-src`.
+- **AI provider resolution** has one entry point, `dint_ai::Resolver`, used by:
+  - `AiConfig::build`
+  - `ai::complete` (meeting summaries)
+  - the voice-mode cleanup
+  - `list_models`/`test_provider`
+  - the CLIProxyAPI management client
+  - cloud STT (`resolve_stt` and `stt_choice`, so dictation and the meeting accurate pass pick the same engine and `stt.cloud_model`)
+
+  Rules:
+  - **Provider:** the override (voice mode or explicit), else the `llm.tasks.<task>` provider, else `llm.provider`.
+  - **Model:** the override, else the task model, else `llm.model` when the provider is the global one; no model is an error.
+  - **Base URL:**
+    - `cliproxy` → `llm.cliproxy.base_url` + `/v1`.
+    - The global provider and the self-hosted kinds `custom` and `litellm` (also when used as a task or mode override) → `llm.base_url`.
+    - Any other kind → its built-in default.
+  - **Cache:** providers are cached per (kind, base URL, key hash, local-only) and cleared on every settings or key change.
+- **Text job** (`dint_ai::TextJob`): "apply a voice mode to text".
+  - **Inputs:** text, `TextContext`, an explicit `Option<VoiceMode>`, pipeline selection (all / stages / skip), cleanup step (off / auto / explicit), budget, max length change.
+  - **Output:** text, `changed_by`, `errors` and a `CleanupOutcome`.
+  - The LLM call never runs while the registry lock is held.
+  - **Callers:**
+    - `Dictator::finish_batch`: everything, auto cleanup, `llm.cleanup.*` limits.
+    - The live commit: normalize only.
+    - `improve_text` (`ai_complete`, `improve_dictation`) and `test_mode`: no pipeline, explicit cleanup, 30 s budget.
+  - **No global "active mode":** the session hook puts the mode in `DictationConfig.voice_mode`. Its id is stored with the dictation (`Dictation.voice_mode` / `engine`, in the existing `dictations` columns) and read back by id (`Store::dictation_voice_mode`).
 - **The webview never talks to providers.** All network traffic goes through `dint-net` in Rust.
 
 ## Windows

@@ -1,0 +1,24 @@
+[package]
+name = "dint-ai"
+description = "AI for Dint Voice: provider resolution (LLM + cloud STT) and the text job (pipeline + LLM cleanup)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dint-plugin.workspace = true
+dint-llm.workspace = true
+dint-modes.workspace = true
+dint-net.workspace = true
+dint-secrets.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dint-core.workspace = true
+serde_json.workspace = true
