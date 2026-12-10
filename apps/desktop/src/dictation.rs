@@ -99,15 +99,27 @@ pub struct StatusCell(pub Mutex<DictationStatus>);
 
 /// Remember and broadcast a status change.
 pub fn emit_status(app: &AppHandle, status: DictationStatus) {
-    if let Some(cell) = app.try_state::<StatusCell>() {
-        *cell.0.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-    }
+    let prev = app.try_state::<StatusCell>().map(|cell| {
+        std::mem::replace(&mut *cell.0.lock().unwrap_or_else(|e| e.into_inner()), status.clone())
+    });
     crate::windows::on_dictation_status(app, &status);
     crate::ops::on_dictation_status(app, &status);
-    crate::recording::notify(app);
+    // Level meter updates arrive many times a second; the recording control
+    // only cares about phase changes.
+    if !is_level_update(prev.as_ref(), &status) {
+        crate::recording::notify(app);
+    }
     if let Err(e) = app.emit(STATUS_EVENT, status) {
         tracing::warn!(%e, "emitting dictation status failed");
     }
+}
+
+/// Whether `next` only moves the level meter of the phase `prev` already announced.
+fn is_level_update(prev: Option<&DictationStatus>, next: &DictationStatus) -> bool {
+    next.level.is_some()
+        && next.dictation.is_none()
+        && next.message.is_none()
+        && prev.is_some_and(|p| p.state == next.state)
 }
 
 /// Dictator + shortcut listener, held in Tauri managed state.
@@ -587,6 +599,22 @@ mod tests {
         );
         let idle = serde_json::to_value(DictationStatus::default()).unwrap();
         assert_eq!(idle, serde_json::json!({"state": "idle"}));
+    }
+
+    #[test]
+    fn level_updates_do_not_notify_the_recording_control() {
+        let st = |state, level: Option<f32>| DictationStatus { state, level, ..Default::default() };
+        let rec = st(DictationState::Recording, None);
+        assert!(is_level_update(Some(&rec), &st(DictationState::Recording, Some(0.4))));
+        // Phase change, first status, or a status without a level: notify.
+        assert!(!is_level_update(
+            Some(&st(DictationState::Idle, None)),
+            &st(DictationState::Recording, Some(0.1))
+        ));
+        assert!(!is_level_update(None, &st(DictationState::Recording, Some(0.1))));
+        assert!(!is_level_update(Some(&rec), &rec));
+        let msg = DictationStatus { message: Some("x".into()), ..st(DictationState::Recording, Some(0.1)) };
+        assert!(!is_level_update(Some(&rec), &msg));
     }
 
     fn applied(binding: &str, mode: ShortcutMode, model: &str, installed: bool) -> Applied {
