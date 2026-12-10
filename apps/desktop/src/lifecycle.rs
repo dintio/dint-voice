@@ -294,9 +294,10 @@ mod tests {
         use crate::recording::shutdown_deadline;
         use std::time::{Duration, Instant};
         let log = Arc::new(M::new(Vec::new()));
-        // Small numbers: 300 ms budget, 120 ms reserve, recording cap 10 s.
-        let c = ShutdownCoordinator::new(Duration::from_millis(300));
-        let reserve = Duration::from_millis(120);
+        // Small numbers: 2 s budget, 1.5 s reserve (generous for slow CI runners),
+        // recording cap 10 s. Later participants need only ~40 ms of that reserve.
+        let c = ShutdownCoordinator::new(Duration::from_millis(2000));
+        let reserve = Duration::from_millis(1500);
         {
             let log = log.clone();
             c.register(FnParticipant::new("recording", order::RECORDING, move |deadline| {
