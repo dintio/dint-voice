@@ -50,10 +50,7 @@ pub fn affects_runtime(key: &str) -> bool {
 
 /// Effective local speech model: `dictation.model`, else the engine default.
 pub fn model_id(store: &dint_store::Store) -> String {
-    store
-        .get_or_default(&keys::DICTATION_MODEL)
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| dint_engine::default_model_id().to_owned())
+    dint_meetings::local_model_id(store)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

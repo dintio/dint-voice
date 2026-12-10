@@ -202,9 +202,8 @@ os_supported: boolean,
 notes: Array<string>, };
 
 /**
- * Payload of the `*-finished` events ([`FINISHED_EVENT`],
- * [`screen::FINISHED_EVENT`], [`screen::camera::FINISHED_EVENT`]): the meeting or
- * recording id, plus why it failed or what it is doing now.
+ * Payload of the `*-finished` events (meeting, screen, camera): the meeting
+ * or recording id, plus why it failed or what it is doing now.
  */
 export type FinishedPayload = { id: string, error?: string, 
 /**
@@ -258,7 +257,7 @@ export type InsertMode = "live" | "after_release" | "clipboard" | "none";
 export type LiveSegment = { id: string, startMs: number, endMs: number, track: string, speaker: string | null, text: string, final: boolean, };
 
 /**
- * Payload of [`TRANSCRIPT_EVENT`].
+ * Payload of the desktop's `meeting-transcript` event.
  */
 export type LiveTranscriptEvent = { meetingId: string, segments: Array<LiveSegment>, };
 

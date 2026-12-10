@@ -418,7 +418,9 @@ impl ControlApi for AppControl {
         }
         let id = crate::meetings::transcribe_file(&self.app, path, language.map(str::to_owned))
             .map_err(internal)?;
-        let text = crate::meetings::export(&self.app, &id, "txt").unwrap_or_else(|_| format!("meeting {id}"));
+        let text =
+            dint_meetings::export(&self.app.state::<AppState>().store(), &id, dint_meetings::Format::Txt)
+                .unwrap_or_else(|_| format!("meeting {id}"));
         Ok(Transcription { text, language: language.map(str::to_owned) })
     }
 
@@ -429,8 +431,9 @@ impl ControlApi for AppControl {
         out: Option<&Path>,
     ) -> ControlResult<ExportOutcome> {
         self.require_content()?;
-        let content =
-            crate::meetings::export(&self.app, &id.to_string(), format_str(format)).map_err(internal)?;
+        let format = dint_meetings::Format::parse(format_str(format)).map_err(internal)?;
+        let content = dint_meetings::export(&self.app.state::<AppState>().store(), &id.to_string(), format)
+            .map_err(internal)?;
         match out {
             Some(out) => {
                 std::fs::write(out, content.as_bytes())

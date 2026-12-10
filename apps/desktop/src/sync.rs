@@ -354,7 +354,7 @@ fn handle(app: &AppHandle, store: &Store, msg: Msg) {
         }
         Msg::Meeting(id) => {
             if queue.policy().allows(SyncItem::Meetings) {
-                match crate::meetings::export(app, &id, "json") {
+                match dint_meetings::export(store, &id, dint_meetings::Format::Json) {
                     Ok(json) => {
                         let name = format!("{id}.json");
                         match stage(&outbox(app).join("meetings"), &name, json.as_bytes()) {

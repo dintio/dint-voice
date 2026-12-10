@@ -1,12 +1,12 @@
 //! Meetings (plan 07, B-features): microphone + system-audio recording with a
-//! reliable capture session, live draft transcript (`live`), accurate
-//! post-recording transcription per track, summary, export, crash recovery,
-//! file import and screen recording (`screen`).
+//! reliable capture session (the `dint-recording` adapter), the live draft
+//! transcript sink (`live`), crash recovery, screen recording (`screen`) and
+//! the meeting commands. Transcription, diarization, summary, import and
+//! export are the meeting pipeline in `dint-meetings` ([`TauriHost`] wires
+//! its events, notifications and summaries to the app).
 
-pub mod export;
 pub mod live;
 pub mod screen;
-pub mod transcribe;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,24 +17,22 @@ use dint_capture::{
     SessionSource, SharedSession, SystemAudioStatus, TrackSpec,
 };
 use dint_core::{
-    AudioFile, Id, Meeting, MeetingSource, MeetingStatus, RecordingState as CoreState, Segment, SegmentState,
-    Speaker, Track, TrackKind as CoreTrack,
+    AudioFile, Id, Meeting, MeetingSource, MeetingStatus, RecordingState as CoreState, Speaker, Track,
+    TrackKind as CoreTrack,
 };
+use dint_meetings::{FinishedPayload, Format, ImportOptions, MeetingPipeline, PipelineHost, segment_label};
 use dint_notify::{Lang, Notification, NotificationKind};
-use dint_plugin::{CompletionRequest, Event, MeetingExport, Message, Role, SpeechEngine, TranscribeOptions};
+use dint_plugin::{CompletionRequest, Event, TranscribeOptions};
 use dint_recording::{
     ActiveKind, FailStage, Kind, KindAdapter, Phase, PostWork, PrepareCtx, Prepared, RecordingError,
 };
 use dint_store::{Recording, RecordingTrack, TrackStatus};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
-use export::{ExportDoc, ExportSegment, Format};
 #[allow(clippy::wildcard_imports)]
 use screen::*;
 
@@ -66,37 +64,6 @@ pub struct MeetingStatusDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub progress: Option<(usize, usize)>,
-}
-
-/// Payload of the `*-finished` events ([`FINISHED_EVENT`],
-/// [`screen::FINISHED_EVENT`], [`screen::camera::FINISHED_EVENT`]): the meeting or
-/// recording id, plus why it failed or what it is doing now.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[derive(ts_rs::TS)]
-pub struct FinishedPayload {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub error: Option<String>,
-    /// Set when the item is not done yet (e.g. `processing` after an import).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub state: Option<String>,
-}
-
-impl FinishedPayload {
-    pub fn done(id: impl ToString) -> Self {
-        Self { id: id.to_string(), ..Default::default() }
-    }
-
-    pub fn failed(id: impl ToString, error: impl ToString) -> Self {
-        Self { id: id.to_string(), error: Some(error.to_string()), state: None }
-    }
-
-    pub fn in_state(id: impl ToString, state: &str) -> Self {
-        Self { id: id.to_string(), error: None, state: Some(state.into()) }
-    }
 }
 
 /// Level of one track in [`MeetingStatusDto`].
@@ -163,13 +130,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn iso(t: OffsetDateTime) -> String {
-    t.format(&Rfc3339).unwrap_or_default()
-}
-
-pub(crate) fn year_month(t: OffsetDateTime) -> String {
-    format!("{:04}/{:02}", t.year(), u8::from(t.month()))
-}
+pub(crate) use dint_meetings::{iso, relative_to, year_month};
 
 pub(crate) fn lock_path(state: &AppState) -> PathBuf {
     state.dirs.root().join("run").join("recording.lock")
@@ -239,7 +200,7 @@ pub fn start_meeting_with(
     let now = dint_core::now();
     let meeting = Meeting {
         id: Id::new(),
-        title: default_title(now),
+        title: dint_meetings::default_title(now),
         started_at: now,
         ended_at: None,
         status: MeetingStatus::Recording,
@@ -498,7 +459,7 @@ impl ActiveKind for ActiveMeeting {
             // Transcription can take minutes: not part of the bounded
             // shutdown wait (a meeting left `processing` is recovered).
             let spawned = std::thread::Builder::new().name("dint-meeting-process".into()).spawn(move || {
-                let _ = process_meeting(&app, id, &audio, None);
+                process_meeting(&app, id, &audio);
             });
             if let Err(e) = spawned {
                 tracing::error!("cannot start meeting processing: {e}");
@@ -545,7 +506,7 @@ fn start_live(
     meeting: Id<Meeting>,
     tracks: Vec<live::LiveTrack>,
 ) -> Option<live::LiveWorker> {
-    let (_, engine, model) = match pick_engine(state) {
+    let choice = match pipeline(state).pick_engine() {
         Ok(e) => e,
         Err(e) => {
             tracing::info!("live transcript disabled: {e}");
@@ -554,118 +515,71 @@ fn start_live(
     };
     let languages: Vec<String> = setting(state, &dint_store::keys::DICTATION_LANGUAGES);
     let opts = TranscribeOptions { languages, vocabulary: Vec::new(), diarize: false };
-    let engine = live::LiveEngine { engine, model, opts };
-    live::LiveWorker::spawn(app.clone(), meeting, tracks, engine, live::LiveConfig::default())
-        .map_err(|e| tracing::warn!("live transcript worker: {e}"))
-        .ok()
+    let engine = live::LiveEngine { engine: choice.engine, model: choice.model, opts };
+    live::LiveWorker::spawn(
+        live::AppLiveSink(app.clone()),
+        meeting,
+        tracks,
+        engine,
+        live::LiveConfig::default(),
+    )
+    .map_err(|e| tracing::warn!("live transcript worker: {e}"))
+    .ok()
+}
+
+// --- pipeline (logic in `dint-meetings`) ---------------------------------------
+
+/// The meeting pipeline over the app's store, data directories and registry.
+pub(crate) fn pipeline(state: &AppState) -> MeetingPipeline<'_> {
+    MeetingPipeline::new(&state.store, &state.dirs, &state.registry)
+}
+
+/// [`PipelineHost`] for the desktop app: progress as `meeting-status`,
+/// `meeting-finished`, notifications through `ops`, summaries through the
+/// app's AI resolver (`summary` task).
+pub(crate) struct TauriHost(pub AppHandle);
+
+impl PipelineHost for TauriHost {
+    fn progress(&self, meeting: Id<Meeting>, done: usize, total: usize) {
+        let _ = self.0.emit(
+            STATUS_EVENT,
+            MeetingStatusDto {
+                state: "processing".into(),
+                meeting_id: Some(meeting.to_string()),
+                progress: Some((done, total)),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn finished(&self, payload: FinishedPayload) {
+        let _ = self.0.emit(FINISHED_EVENT, payload);
+    }
+
+    fn notify(&self, notification: Notification) {
+        crate::ops::notify(&self.0, notification);
+    }
+
+    fn summarise(&self, request: CompletionRequest) -> Result<String, String> {
+        crate::ai::complete(&self.0, "summary", request).map(|r| r.text)
+    }
 }
 
 /// Transcribe an audio file into a new meeting; returns the meeting id.
 /// Blocks until transcription is done (the UI calls it on a worker thread).
 pub fn transcribe_file(app: &AppHandle, path: &Path, language: Option<String>) -> Result<String, String> {
-    let id = create_import_meeting(app, path)?;
-    import_into(app, id, path, language)?;
+    let state = app.state::<AppState>();
+    let id = pipeline(&state).import(path, &ImportOptions { language }, &TauriHost(app.clone()))?;
     Ok(id.to_string())
 }
 
-fn create_import_meeting(app: &AppHandle, path: &Path) -> Result<Id<Meeting>, String> {
-    if !path.is_file() {
-        return Err("File not found".into());
-    }
-    let now = dint_core::now();
-    let title =
-        path.file_stem().and_then(|s| s.to_str()).map(str::to_owned).unwrap_or_else(|| default_title(now));
-    let m = Meeting {
-        id: Id::new(),
-        title,
-        started_at: now,
-        ended_at: Some(now),
-        status: MeetingStatus::Processing,
-        source: MeetingSource::Import,
-        notes: String::new(),
-        updated_at: now,
-    };
-    app.state::<AppState>().store().insert_meeting(&m).map_err(|e| e.to_string())?;
-    let _ = app.emit(FINISHED_EVENT, FinishedPayload::in_state(m.id, "processing"));
-    Ok(m.id)
+/// Transcribe `audio` of meeting `id` (blocking); ends `ready` or `failed`.
+fn process_meeting(app: &AppHandle, id: Id<Meeting>, audio: &[(Track, PathBuf)]) {
+    let state = app.state::<AppState>();
+    let _ = pipeline(&state).process_audio(id, audio, &ImportOptions::default(), &TauriHost(app.clone()));
 }
 
-fn import_into(
-    app: &AppHandle,
-    id: Id<Meeting>,
-    path: &Path,
-    language: Option<String>,
-) -> Result<(), String> {
-    let r = (|| {
-        let state = app.state::<AppState>();
-        let now = dint_core::now();
-        let af_id: Id<AudioFile> = Id::new();
-        let rel = format!("{}/{}-mixed.wav", year_month(now), af_id.uuid());
-        let dest = state.dirs.audio().join(&rel);
-        if let Some(p) = dest.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        let is_wav = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        let samples = match is_wav.then(|| transcribe::load_16k(path)) {
-            Some(Ok(s)) => s,
-            _ => {
-                transcribe::ffmpeg_to_wav(path, &dest)?;
-                transcribe::load_16k(&dest)?
-            }
-        };
-        let buf = dint_media::AudioBuf::new(transcribe::SAMPLE_RATE, samples);
-        dint_media::wav::write_wav(&dest, &buf, dint_media::SampleFormat::Int16)
-            .map_err(|e| e.to_string())?;
-        let duration_ms = buf.samples.len() as u64 * 1000 / u64::from(transcribe::SAMPLE_RATE);
-        let af = AudioFile {
-            id: af_id,
-            meeting: Some(id),
-            track: Track::Mixed,
-            relative_path: rel,
-            sample_rate: transcribe::SAMPLE_RATE,
-            channels: 1,
-            duration_ms,
-            sha256: dint_exec::sha256_file(&dest).ok(),
-            created_at: now,
-        };
-        state.store().insert_audio_file(&af).map_err(|e| e.to_string())?;
-        Ok::<_, String>(dest)
-    })();
-    match r {
-        Ok(dest) => process_meeting(app, id, &[(Track::Mixed, dest)], language),
-        Err(e) => {
-            fail_meeting(app, id, &e);
-            Err(e)
-        }
-    }
-}
-
-/// Export a meeting or dictation as `md|txt|srt|vtt|json`; returns the text.
-pub fn export(app: &AppHandle, id: &str, format: &str) -> Result<String, String> {
-    let format = Format::parse(format)?;
-    let doc = export_doc(&app.state::<AppState>(), id)?;
-    export::render(&doc, format)
-}
-
-// --- pipeline ---------------------------------------------------------------
-
-fn default_title(now: OffsetDateTime) -> String {
-    let t = OffsetDateTime::now_local().unwrap_or(now);
-    const M: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    format!(
-        "Meeting {} {} {:02}:{:02}",
-        t.day(),
-        M[usize::from(u8::from(t.month())) - 1],
-        t.hour(),
-        t.minute()
-    )
-}
-
-pub(crate) fn relative_to(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
-    Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
-}
+// --- helpers ------------------------------------------------------------------
 
 fn apply_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
     match n {
@@ -713,399 +627,6 @@ fn apply_notice(w: &mut BTreeMap<&'static str, String>, n: &SessionNotice) {
         }
         _ => {}
     }
-}
-
-/// Engine and model for the accurate pass.
-fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, String), String> {
-    let reg = state.registry();
-    if let Some(cloud) = crate::ai::cloud_stt_engine(state, &reg) {
-        return Ok(cloud);
-    }
-    let id = dint_engine::local_engine_id();
-    let engine = reg.speech_engine(&id).ok_or("The local speech engine is not available")?;
-    let model = crate::dictation::model_id(&state.store());
-    if !dint_engine::is_installed(&state.dirs.models(), &model) {
-        return Err(format!("Speech model {model} is not installed. Download it in Settings → Dictation."));
-    }
-    Ok((id, engine, model))
-}
-
-fn fail_meeting(app: &AppHandle, id: Id<Meeting>, err: &str) {
-    tracing::warn!(meeting = %id, "meeting processing failed: {err}");
-    let _ = app.state::<AppState>().store().set_meeting_status(id, MeetingStatus::Failed, None);
-    let _ = app.emit(FINISHED_EVENT, FinishedPayload::failed(id, err));
-}
-
-/// Transcribe + summarise; meeting ends `ready` or `failed`.
-fn process_meeting(
-    app: &AppHandle,
-    id: Id<Meeting>,
-    audio: &[(Track, PathBuf)],
-    language: Option<String>,
-) -> Result<(), String> {
-    let r = process_inner(app, id, audio, language);
-    if let Err(e) = &r {
-        fail_meeting(app, id, e);
-    }
-    r
-}
-
-fn process_inner(
-    app: &AppHandle,
-    id: Id<Meeting>,
-    audio: &[(Track, PathBuf)],
-    language: Option<String>,
-) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let _ = state.store().set_meeting_status(id, MeetingStatus::Processing, None);
-    if audio.is_empty() {
-        return Err("No audio was recorded".into());
-    }
-    let (engine_id, engine, model) = pick_engine(&state)?;
-    let languages: Vec<String> = match language.filter(|l| !l.is_empty()) {
-        Some(l) => vec![l],
-        None => setting(&state, &dint_store::keys::DICTATION_LANGUAGES),
-    };
-    let opts = TranscribeOptions { languages: languages.clone(), vocabulary: Vec::new(), diarize: false };
-    tracing::info!(meeting = %id, engine = %engine_id, "transcribing meeting");
-    let diarize_model = diarize_model(&state);
-    // Each track separately (mic = "Me", system = "Others" or one label per
-    // diarized speaker), then merged by time.
-    let mut per_track = Vec::new();
-    let mut failures = Vec::new();
-    // Whether speakers were actually detected on some track; when not (model
-    // missing, setting off, failure) the stored speakers are left alone.
-    let mut diarized = false;
-    let tracks_total = audio.len();
-    for (n, (track, path)) in audio.iter().enumerate() {
-        let r = transcribe::load_16k(path).and_then(|samples| {
-            let mut segs =
-                transcribe::transcribe_samples(&engine, &model, &opts, &samples, |done, total| {
-                    // Overall progress across tracks.
-                    let _ = app.emit(
-                        STATUS_EVENT,
-                        MeetingStatusDto {
-                            state: "processing".into(),
-                            meeting_id: Some(id.to_string()),
-                            progress: Some((n * total + done, tracks_total * total.max(1))),
-                            ..Default::default()
-                        },
-                    );
-                })?;
-            clear_speakers(&mut segs);
-            if let Some(dm) =
-                diarize_model.as_deref().filter(|_| *track != Track::Microphone && !segs.is_empty())
-            {
-                // Best effort: without speakers the transcript is still useful.
-                match dint_engine::diarize::diarize(&state.dirs.models(), dm, &samples, None) {
-                    Ok(turns) => {
-                        label_speakers(&mut segs, &turns);
-                        diarized = true;
-                    }
-                    Err(e) => {
-                        tracing::warn!(meeting = %id, track = track.as_str(), "diarization failed: {e}")
-                    }
-                }
-            }
-            Ok(segs)
-        });
-        match r {
-            Ok(segs) => per_track.push((*track, segs)),
-            Err(e) => {
-                tracing::warn!(meeting = %id, track = track.as_str(), "track transcription failed: {e}");
-                failures.push(e);
-            }
-        }
-    }
-    if per_track.is_empty() {
-        return Err(failures.pop().unwrap_or_else(|| "transcription failed".into()));
-    }
-    let (speakers, segments) = merge_with_speakers(id, per_track);
-    let speakers = state
-        .store()
-        .replace_with_final_transcript(id, diarized.then_some(&speakers[..]), &segments)
-        .map_err(|e| e.to_string())?;
-    // Segments as stored (speaker ids may have been re-pointed to existing rows).
-    let segments = state.store().segments(id).map_err(|e| e.to_string())?;
-
-    let mut meeting = state.store().meeting(id).map_err(|e| e.to_string())?.ok_or("meeting deleted")?;
-    let text = summary_transcript(&segments, &speakers);
-    if !text.trim().is_empty() {
-        match summarise(app, &text, languages.first().map(String::as_str)) {
-            Ok((title, notes)) => {
-                if let Some(t) = title.filter(|_| meeting.title.starts_with("Meeting ")) {
-                    meeting.title = t;
-                }
-                meeting.notes = notes;
-                let _ = state.store().update_meeting_notes(id, &meeting.title, &meeting.notes);
-            }
-            Err(e) => tracing::info!(meeting = %id, "summary skipped: {e}"),
-        }
-    }
-    let _ = state.store().set_meeting_status(id, MeetingStatus::Ready, None);
-    meeting.status = MeetingStatus::Ready;
-    let minutes = segments.last().map_or(0, |s| s.end_ms / 60_000) as u32;
-    let _ = app.emit(FINISHED_EVENT, FinishedPayload::done(id));
-    crate::ops::notify(
-        app,
-        Notification::localized(
-            NotificationKind::TranscriptReady { title: Some(meeting.title.clone()), minutes },
-            Lang::En,
-        ),
-    );
-    let summary = (!meeting.notes.is_empty()).then(|| meeting.notes.clone());
-    let reg = state.registry();
-    reg.emit(&Event::MeetingReady { meeting: id, summary: summary.clone() });
-    for (plugin, err) in reg.export(&MeetingExport { meeting, segments, summary, speakers }) {
-        tracing::warn!(plugin, "exporter failed: {err}");
-    }
-    Ok(())
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SummaryJson {
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    decisions: Vec<Value>,
-    #[serde(default)]
-    action_items: Vec<Value>,
-    #[serde(default)]
-    topics: Vec<Value>,
-}
-
-fn value_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Object(o) => {
-            let task = o.get("task").and_then(Value::as_str).unwrap_or_default();
-            let owner = o.get("owner").and_then(Value::as_str).map(|s| format!(" ({s})")).unwrap_or_default();
-            let due = o.get("due").and_then(Value::as_str).map(|s| format!(", due {s}")).unwrap_or_default();
-            format!("{task}{owner}{due}")
-        }
-        other => other.to_string(),
-    }
-}
-
-/// LLM summary → (suggested title, markdown notes).
-pub fn summary_markdown(raw: &str) -> (Option<String>, String) {
-    let body =
-        raw.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let Ok(j) = serde_json::from_str::<SummaryJson>(body) else {
-        return (None, raw.trim().to_owned());
-    };
-    let mut out = j.summary.trim().to_owned();
-    for (head, list) in
-        [("Decisions", &j.decisions), ("Action items", &j.action_items), ("Topics", &j.topics)]
-    {
-        if !list.is_empty() {
-            out.push_str(&format!("\n\n### {head}\n"));
-            for v in list {
-                out.push_str(&format!("\n- {}", value_text(v)));
-            }
-        }
-    }
-    (j.title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()), out)
-}
-
-fn summarise(
-    app: &AppHandle,
-    transcript: &str,
-    language: Option<&str>,
-) -> Result<(Option<String>, String), String> {
-    let mut vars = std::collections::HashMap::new();
-    vars.insert("language", language.unwrap_or("the language of the transcript").to_owned());
-    let prompt = dint_llm::prompts::render(dint_llm::prompts::MEETING_SUMMARY, &vars);
-    let text: String = transcript.chars().take(120_000).collect();
-    let req = CompletionRequest {
-        model: String::new(),
-        messages: vec![
-            Message::text(Role::System, prompt),
-            Message::text(Role::User, dint_llm::prompts::transcript_block(&text)),
-        ],
-        max_tokens: Some(1500),
-        temperature: Some(0.2),
-        json_schema: None,
-    };
-    let res = crate::ai::complete(app, "summary", req)?;
-    Ok(summary_markdown(&res.text))
-}
-
-/// The installed diarization model, when speaker detection is enabled.
-fn diarize_model(state: &AppState) -> Option<String> {
-    if !setting(state, &dint_store::keys::MEETINGS_DIARIZE) {
-        return None;
-    }
-    let id = dint_engine::default_diarize_model_id();
-    dint_engine::is_installed(&state.dirs.models(), id).then(|| id.to_owned())
-}
-
-/// Speaker labels come from diarization only: an engine's own labels (cloud
-/// STT) would relabel "Me" or collide across tracks.
-fn clear_speakers(segs: &mut [dint_plugin::TranscribedSegment]) {
-    for s in segs {
-        s.speaker = None;
-    }
-}
-
-/// Set `speaker` ("S1", "S2", ...) on each segment from diarization turns.
-/// With fewer than two speakers nothing is labelled: one voice on the system
-/// track is just "Others".
-pub fn label_speakers(segs: &mut [dint_plugin::TranscribedSegment], turns: &[dint_engine::SpeakerTurn]) {
-    let spans: Vec<(u64, u64)> = segs.iter().map(|s| (s.start_ms, s.end_ms)).collect();
-    let assigned = dint_engine::assign_speakers(&spans, turns);
-    clear_speakers(segs);
-    if assigned.iter().flatten().max().copied().unwrap_or(0) < 2 {
-        return;
-    }
-    for (s, a) in segs.iter_mut().zip(assigned) {
-        s.speaker = a.map(|n| format!("S{n}"));
-    }
-}
-
-/// Merge per-track transcripts by time, with one [`Speaker`] per distinct
-/// `speaker` label.
-/// Labels are per track ("S1" on the system track); a mixed-track import and a
-/// system track never occur in the same meeting, so labels do not collide.
-pub fn merge_with_speakers(
-    meeting: Id<Meeting>,
-    per_track: Vec<(Track, Vec<dint_plugin::TranscribedSegment>)>,
-) -> (Vec<Speaker>, Vec<Segment>) {
-    let mut speakers: Vec<Speaker> = Vec::new();
-    for label in per_track.iter().flat_map(|(_, segs)| segs.iter().filter_map(|s| s.speaker.as_ref())) {
-        if !speakers.iter().any(|s| &s.label == label) {
-            speakers.push(Speaker { id: Id::new(), meeting, label: label.clone(), display_name: None });
-        }
-    }
-    speakers.sort_by_key(|s| dint_store::speaker_order(&s.label));
-    let segments = merge_labelled(meeting, per_track)
-        .into_iter()
-        .map(|(seg, label)| Segment {
-            speaker: label.and_then(|l| speakers.iter().find(|s| s.label == l)).map(|s| s.id),
-            ..seg
-        })
-        .collect();
-    (speakers, segments)
-}
-
-/// Per-track transcripts merged into one final transcript ordered by time
-/// (ties: earlier end first, then microphone before system), each segment
-/// with its engine speaker label.
-fn merge_labelled(
-    meeting: Id<Meeting>,
-    per_track: Vec<(Track, Vec<dint_plugin::TranscribedSegment>)>,
-) -> Vec<(Segment, Option<String>)> {
-    let mut out: Vec<(Segment, Option<String>)> = per_track
-        .into_iter()
-        .flat_map(|(track, segs)| {
-            segs.into_iter().map(move |s| {
-                let seg = Segment {
-                    id: Id::new(),
-                    meeting,
-                    track,
-                    speaker: None,
-                    start_ms: s.start_ms,
-                    end_ms: s.end_ms,
-                    text: s.text,
-                    state: SegmentState::Final,
-                };
-                (seg, s.speaker)
-            })
-        })
-        .collect();
-    let rank = |t: Track| match t {
-        Track::Microphone => 0,
-        Track::System => 1,
-        Track::Mixed => 2,
-    };
-    out.sort_by_key(|(s, _)| (s.start_ms, s.end_ms, rank(s.track)));
-    out
-}
-
-/// Transcript text for the summary; speaker-labelled when several tracks
-/// ("Me" / "Others") or several diarized speakers contributed.
-pub fn summary_transcript(segments: &[Segment], speakers: &[Speaker]) -> String {
-    let multi = segments.iter().any(|s| s.track != segments[0].track || s.speaker.is_some());
-    segments
-        .iter()
-        .map(|s| match segment_label(s, speakers).filter(|_| multi) {
-            Some(l) => format!("{l}: {}", s.text),
-            None => s.text.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn track_label(t: Track) -> Option<String> {
-    match t {
-        Track::Microphone => Some("Me".into()),
-        Track::System => Some("Others".into()),
-        Track::Mixed => None,
-    }
-}
-
-/// Label of a segment: its diarized speaker, else the track label.
-pub fn segment_label(seg: &Segment, speakers: &[Speaker]) -> Option<String> {
-    seg.speaker
-        .and_then(|id| speakers.iter().find(|s| s.id == id))
-        .map(Speaker::name)
-        .or_else(|| track_label(seg.track))
-}
-
-fn export_doc(state: &AppState, id: &str) -> Result<ExportDoc, String> {
-    let store = state.store();
-    if let Ok(mid) = id.parse::<Id<Meeting>>()
-        && let Some(m) = store.meeting(mid).map_err(|e| e.to_string())?
-    {
-        let segments = store.segments(mid).map_err(|e| e.to_string())?;
-        let speakers = store.speakers(mid).map_err(|e| e.to_string())?;
-        return Ok(ExportDoc {
-            id: m.id.to_string(),
-            kind: "meeting",
-            title: m.title,
-            started_at: iso(m.started_at),
-            ended_at: m.ended_at.map(iso),
-            status: Some(m.status.as_str().into()),
-            source: Some(m.source.as_str().into()),
-            summary: (!m.notes.is_empty()).then_some(m.notes),
-            segments: segments
-                .into_iter()
-                .map(|s| ExportSegment {
-                    start_ms: s.start_ms,
-                    end_ms: s.end_ms,
-                    speaker: segment_label(&s, &speakers),
-                    text: s.text,
-                })
-                .collect(),
-        });
-    }
-    if let Ok(did) = id.parse::<Id<dint_core::Dictation>>()
-        && let Some(d) = store.dictation(did).map_err(|e| e.to_string())?
-    {
-        return Ok(ExportDoc {
-            id: d.id.to_string(),
-            kind: "dictation",
-            title: d
-                .target_app
-                .clone()
-                .map(|a| format!("Dictation in {a}"))
-                .unwrap_or_else(|| "Dictation".into()),
-            started_at: iso(d.created_at),
-            ended_at: None,
-            status: None,
-            source: None,
-            summary: None,
-            segments: vec![ExportSegment {
-                start_ms: 0,
-                end_ms: u64::from(d.duration_ms).max(1000),
-                speaker: None,
-                text: d.final_text,
-            }],
-        });
-    }
-    Err("Meeting or dictation not found".into())
 }
 
 // --- crash recovery ----------------------------------------------------------
@@ -1515,10 +1036,12 @@ async fn import_audio(app: AppHandle, path: Option<String>) -> CmdResult<Option<
             }
         }
     };
-    let id = create_import_meeting(&app, &path)?;
+    let host = TauriHost(app.clone());
+    let id = pipeline(&app.state::<AppState>()).create_import(&path, &host)?;
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let _ = import_into(&app2, id, &path, None);
+        let state = app2.state::<AppState>();
+        let _ = pipeline(&state).import_into(id, &path, &ImportOptions::default(), &host);
     });
     Ok(Some(id.to_string()))
 }
@@ -1528,20 +1051,14 @@ async fn import_audio(app: AppHandle, path: Option<String>) -> CmdResult<Option<
 async fn recover_meeting(app: AppHandle, id: String) -> CmdResult<()> {
     let mid = parse_meeting(&id)?;
     let state = app.state::<AppState>();
-    let audio: Vec<(Track, PathBuf)> = state
-        .store()
-        .audio_files(mid)?
-        .into_iter()
-        .map(|a| (a.track, state.dirs.audio().join(&a.relative_path)))
-        .filter(|(_, p)| p.is_file())
-        .collect();
+    let audio = pipeline(&state).saved_audio(mid)?;
     if audio.is_empty() {
         return Err("No audio could be recovered for this meeting".into());
     }
     state.store().set_meeting_status(mid, MeetingStatus::Processing, None)?;
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let _ = process_meeting(&app2, mid, &audio, None);
+        process_meeting(&app2, mid, &audio);
     });
     Ok(())
 }
@@ -1551,8 +1068,8 @@ async fn recover_meeting(app: AppHandle, id: String) -> CmdResult<()> {
 async fn export_meeting(app: AppHandle, id: String, format: String) -> CmdResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt as _;
     let fmt = Format::parse(&format)?;
-    let doc = export_doc(&app.state::<AppState>(), &id)?;
-    let content = export::render(&doc, fmt)?;
+    let doc = dint_meetings::export_doc(&app.state::<AppState>().store(), &id)?;
+    let content = dint_meetings::export::render(&doc, fmt)?;
     let name: String = doc
         .title
         .chars()
@@ -1734,98 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_segments_by_time_with_speakers() {
-        let seg = |a, b, t: &str| dint_plugin::TranscribedSegment {
-            start_ms: a,
-            end_ms: b,
-            text: t.into(),
-            speaker: None,
-        };
-        let mid: Id<Meeting> = Id::new();
-        let (_, merged) = merge_with_speakers(
-            mid,
-            vec![
-                (Track::Microphone, vec![seg(0, 2_000, "hi"), seg(5_000, 6_000, "fine")]),
-                (Track::System, vec![seg(2_500, 4_000, "how are you"), seg(5_000, 5_500, "ok")]),
-            ],
-        );
-        let order: Vec<_> = merged.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(order, ["hi", "how are you", "ok", "fine"]);
-        assert!(merged.iter().all(|s| s.state == SegmentState::Final && s.meeting == mid));
-        let labels: Vec<_> = merged.iter().map(|s| track_label(s.track)).collect();
-        assert_eq!(labels[0].as_deref(), Some("Me"));
-        assert_eq!(labels[1].as_deref(), Some("Others"));
-        assert_eq!(summary_transcript(&merged, &[]), "Me: hi\nOthers: how are you\nOthers: ok\nMe: fine");
-        let (_, mic_only) =
-            merge_with_speakers(mid, vec![(Track::Microphone, vec![seg(0, 1, "a"), seg(1, 2, "b")])]);
-        assert_eq!(summary_transcript(&mic_only, &[]), "a\nb");
-        assert_eq!(summary_transcript(&[], &[]), "");
-    }
-
-    #[test]
-    fn diarized_system_track_gets_speakers() {
-        let seg = |a, b, t: &str| dint_plugin::TranscribedSegment {
-            start_ms: a,
-            end_ms: b,
-            text: t.into(),
-            speaker: None,
-        };
-        let turn = |start_ms, end_ms, speaker| dint_engine::SpeakerTurn { start_ms, end_ms, speaker };
-        let mut system =
-            vec![seg(1_000, 3_000, "hello"), seg(4_000, 6_000, "hi there"), seg(7_000, 8_000, "bye")];
-        // The model's speaker 2 talks first; labels follow order of appearance.
-        label_speakers(&mut system, &[turn(900, 3_100, 2), turn(3_900, 6_200, 1), turn(6_900, 8_000, 2)]);
-        let labels: Vec<_> = system.iter().map(|s| s.speaker.as_deref()).collect();
-        assert_eq!(labels, [Some("S1"), Some("S2"), Some("S1")]);
-
-        let mid: Id<Meeting> = Id::new();
-        let (speakers, merged) = merge_with_speakers(
-            mid,
-            vec![(Track::Microphone, vec![seg(3_200, 3_800, "me too")]), (Track::System, system)],
-        );
-        assert_eq!(speakers.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["S1", "S2"]);
-        assert!(speakers.iter().all(|s| s.meeting == mid));
-        assert_eq!(
-            summary_transcript(&merged, &speakers),
-            "Speaker 1: hello\nMe: me too\nSpeaker 2: hi there\nSpeaker 1: bye"
-        );
-        let named: Vec<Speaker> = speakers
-            .iter()
-            .map(|s| Speaker { display_name: (s.label == "S2").then(|| "Bob".into()), ..s.clone() })
-            .collect();
-        assert_eq!(segment_label(&merged[2], &named).as_deref(), Some("Bob"));
-        assert_eq!(segment_label(&merged[1], &named).as_deref(), Some("Me"));
-    }
-
-    #[test]
-    fn single_voice_is_not_split() {
-        // An engine label ("A") never survives: one voice is just "Others".
-        let mut segs = vec![dint_plugin::TranscribedSegment {
-            start_ms: 0,
-            end_ms: 1_000,
-            text: "solo".into(),
-            speaker: Some("A".into()),
-        }];
-        clear_speakers(&mut segs);
-        assert_eq!(segs[0].speaker, None);
-        segs[0].speaker = Some("A".into());
-        label_speakers(&mut segs, &[dint_engine::SpeakerTurn { start_ms: 0, end_ms: 1_000, speaker: 3 }]);
-        assert_eq!(segs[0].speaker, None);
-        label_speakers(&mut segs, &[]);
-        assert_eq!(segs[0].speaker, None);
-        let (speakers, merged) = merge_with_speakers(Id::new(), vec![(Track::System, segs)]);
-        assert!(speakers.is_empty());
-        assert_eq!(segment_label(&merged[0], &speakers).as_deref(), Some("Others"));
-    }
-
-    #[test]
-    fn speaker_labels_sort_naturally() {
-        let mut v = vec!["S10", "S2", "S1"];
-        v.sort_by_key(|l| dint_store::speaker_order(l));
-        assert_eq!(v, ["S1", "S2", "S10"]);
-    }
-
-    #[test]
     fn recovered_track_from_name() {
         assert_eq!(recovered_track(Path::new("/a/rid-system.wav")), Track::System);
         assert_eq!(recovered_track(Path::new("/a/rid-microphone.wav")), Track::Microphone);
@@ -1866,50 +1291,11 @@ mod tests {
     }
 
     #[test]
-    fn finished_payload_serialization() {
-        assert_eq!(
-            serde_json::to_value(FinishedPayload::done("m")).unwrap(),
-            serde_json::json!({ "id": "m" })
-        );
-        assert_eq!(
-            serde_json::to_value(FinishedPayload::failed("m", "boom")).unwrap(),
-            serde_json::json!({ "id": "m", "error": "boom" })
-        );
-        assert_eq!(
-            serde_json::to_value(FinishedPayload::in_state("m", "processing")).unwrap(),
-            serde_json::json!({ "id": "m", "state": "processing" })
-        );
-    }
-
-    #[test]
     fn meter_scale() {
         assert_eq!(meter(-90.0), 0.0);
         assert_eq!(meter(0.0), 1.0);
         assert!((meter(-30.0) - 0.5).abs() < 1e-6);
         assert_eq!(meter(f32::NEG_INFINITY), 0.0);
-    }
-
-    #[test]
-    fn summary_json_to_markdown() {
-        let raw = r#"```json
-{"title":"Budget","summary":"We set the budget.","decisions":["Go"],"action_items":[{"owner":"Ann","task":"Send mail","due":null}],"topics":[]}
-```"#;
-        let (title, md) = summary_markdown(raw);
-        assert_eq!(title.as_deref(), Some("Budget"));
-        assert!(md.starts_with("We set the budget."));
-        assert!(md.contains("### Decisions\n\n- Go"));
-        assert!(md.contains("- Send mail (Ann)"));
-        assert!(!md.contains("Topics"));
-        assert_eq!(summary_markdown("plain words"), (None, "plain words".into()));
-    }
-
-    #[test]
-    fn relative_paths() {
-        assert_eq!(
-            relative_to(Path::new("/d/audio"), Path::new("/d/audio/2026/12/x.wav")).as_deref(),
-            Some("2026/12/x.wav")
-        );
-        assert_eq!(relative_to(Path::new("/d/audio"), Path::new("/e/x.wav")), None);
     }
 
     #[test]

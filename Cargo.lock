@@ -1486,6 +1486,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dint-meetings"
+version = "0.1.0"
+dependencies = [
+ "dint-ai",
+ "dint-capture",
+ "dint-core",
+ "dint-engine",
+ "dint-exec",
+ "dint-llm",
+ "dint-media",
+ "dint-notify",
+ "dint-plugin",
+ "dint-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+ "ts-rs",
+]
+
+[[package]]
 name = "dint-modes"
 version = "0.1.0"
 dependencies = [
@@ -1667,6 +1689,7 @@ dependencies = [
  "dint-ipc",
  "dint-llm",
  "dint-media",
+ "dint-meetings",
  "dint-modes",
  "dint-net",
  "dint-notify",

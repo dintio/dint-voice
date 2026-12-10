@@ -410,7 +410,7 @@ pub(crate) fn mux(video: &Path, audio: &Path, audio_offset_s: f64) -> Result<(),
     let id = tool.id.clone();
     reg.register(tool).map_err(|e| e.to_string())?;
     let tmp = video.with_extension("mux.mp4");
-    let r = super::transcribe::run_ffmpeg(
+    let r = dint_meetings::transcribe::run_ffmpeg(
         &reg,
         &id,
         &mux_args(video, audio, &tmp, audio_offset_s),

@@ -20,7 +20,7 @@ use dint_ai::{CleanupOutcome, CleanupStep, Overrides, Pipeline, TextJob};
 use dint_dictation::Dictator;
 use dint_llm::{AuthStatus, CliProxyManagement, LoginProvider, Preset};
 use dint_modes::{AppRule, VoiceMode};
-use dint_plugin::{CompletionRequest, CompletionResponse, Message, Registry, Role, SpeechEngine};
+use dint_plugin::{CompletionRequest, CompletionResponse, Message, Role};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
@@ -127,18 +127,6 @@ fn complete_with(
         req.model = r.model.clone();
     }
     r.provider.complete(&req).map_err(|e| e.to_string())
-}
-
-/// Cloud speech engine + model chosen in Settings → AI, if it is on and
-/// registered: the same choice dictation makes (see [`dint_ai::stt_choice`]).
-pub fn cloud_stt_engine(state: &AppState, reg: &Registry) -> Option<(String, Arc<dyn SpeechEngine>, String)> {
-    let choice = dint_ai::stt_choice(&state.ai.config().settings, &|id| reg.speech_engine(id).is_some())?;
-    let engine = reg.speech_engine(&choice.engine)?;
-    let model = Some(choice.model)
-        .filter(|m| !m.is_empty())
-        .or_else(|| engine.models().first().map(|m| m.id.clone()))
-        .unwrap_or_default();
-    Some((choice.engine, engine, model))
 }
 
 /// Per-session hook: pick the voice mode for the focused app and shape the
