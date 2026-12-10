@@ -247,7 +247,6 @@ pub enum Route {
     CopyLastDictation,
     OpenPage(&'static str),
     ShowMain,
-    OpenSettings,
     Quit,
     Plugin { plugin_id: String, item_id: String },
 }
@@ -265,7 +264,8 @@ pub fn route(action: &TrayAction) -> Route {
         TrayAction::CopyLastDictation => Route::CopyLastDictation,
         TrayAction::OpenHistory => Route::OpenPage("dictations"),
         TrayAction::OpenMain => Route::ShowMain,
-        TrayAction::OpenSettings => Route::OpenSettings,
+        // Settings open as a page in the main window, not a separate window.
+        TrayAction::OpenSettings => Route::OpenPage("settings"),
         TrayAction::Quit => Route::Quit,
         TrayAction::Plugin { plugin_id, item_id } => {
             Route::Plugin { plugin_id: plugin_id.clone(), item_id: item_id.clone() }
@@ -303,10 +303,6 @@ fn execute(app: &AppHandle, route: Route) -> Result<(), String> {
         }
         Route::ShowMain => {
             crate::windows::show_main(app);
-            Ok(())
-        }
-        Route::OpenSettings => {
-            crate::windows::open_settings(app);
             Ok(())
         }
         Route::Quit => {
@@ -363,7 +359,7 @@ mod tests {
         assert_eq!(route(&TrayAction::Resume), Route::PauseMeeting(false));
         assert_eq!(route(&TrayAction::OpenHistory), Route::OpenPage("dictations"));
         assert_eq!(route(&TrayAction::OpenMain), Route::ShowMain);
-        assert_eq!(route(&TrayAction::OpenSettings), Route::OpenSettings);
+        assert_eq!(route(&TrayAction::OpenSettings), Route::OpenPage("settings"));
         assert_eq!(route(&TrayAction::Quit), Route::Quit);
         assert_eq!(
             route(&TrayAction::SelectMicrophone { device_id: Some("usb".into()) }),
@@ -391,7 +387,7 @@ mod tests {
         assert_eq!(menu.action_for("dictation").map(route), Some(Route::StopDictation));
         assert_eq!(menu.action_for("quit").map(route), Some(Route::Quit));
         assert_eq!(menu.action_for("copy_last").map(route), Some(Route::CopyLastDictation));
-        assert_eq!(menu.action_for("settings").map(route), Some(Route::OpenSettings));
+        assert_eq!(menu.action_for("settings").map(route), Some(Route::OpenPage("settings")));
         // The status line is not clickable.
         assert_eq!(menu.action_for("status"), None);
         let idle = build_menu(&TrayState::Idle, &TrayContext::default());

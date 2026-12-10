@@ -1140,7 +1140,7 @@ async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
         "stop_meeting" => control.stop(meeting).map_err(|e| CmdError::from(e.message))?,
         "fix" => {
             apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
-            open_settings(&app);
+            open_page(&app, "settings");
         }
         "dismiss" => apply_overlay_event(&app, OverlayEvent::ErrorDismissed),
         "apply" | "ignore" => apply_overlay_event(&app, OverlayEvent::SuggestionResolved),
@@ -1542,7 +1542,7 @@ fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
             if let Some(w) = app.get_webview_window(QUICK) {
                 let _ = w.hide();
             }
-            open_settings(app);
+            open_page(app, "settings");
             Ok("opened".into())
         }
         "main" => {
