@@ -265,13 +265,14 @@ impl ServerHandle {
     fn stop_now(&mut self) {
         let Some(accept) = self.accept.take() else { return };
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept with a throw-away connection.
-        if let Ok(name) = self.endpoint.name() {
-            let _ = Stream::connect(name);
-        }
+        // Wake the blocking accept with a throw-away connection, kept open until the
+        // accept thread is joined: a Windows pipe client that closes before the server
+        // reaches `ConnectNamedPipe` is discarded (ERROR_NO_DATA) and accept keeps waiting.
+        let wake = self.endpoint.name().ok().and_then(|name| Stream::connect(name).ok());
         if accept.join().is_err() {
             tracing::error!("ipc accept thread panicked");
         }
+        drop(wake);
         self.lock.take();
     }
 }
