@@ -276,6 +276,48 @@ export type LlmStep = { provider?: string | null, model?: string | null,
  */
 prompt: string, };
 
+export type LocalDownloadProgress = { model: string, 
+/**
+ * `runtime` (the llama.cpp server, once) or `model`.
+ */
+phase: "runtime" | "model", downloaded: number, total: number | null, done: boolean, error: string | null, };
+
+export type LocalModel = { id: string, name: string, family: string, description: string, license: string, sizeBytes: number, minRamGb: number, contextTokens: number, 
+/**
+ * Tasks it is good at (`cleanup`, `autocorrect`, `summary`), best first.
+ */
+goodFor: Array<string>, recommended: boolean, installed: boolean, 
+/**
+ * Bytes of an interrupted download that will be resumed.
+ */
+partialBytes: number | null, 
+/**
+ * Tasks currently set to this model.
+ */
+usedFor: Array<string>, };
+
+export type LocalModels = { 
+/**
+ * llama.cpp has a build for this computer.
+ */
+supported: boolean, runtimeInstalled: boolean, runtimeVersion: string, 
+/**
+ * Download size of the runtime (0 when unsupported).
+ */
+runtimeSizeBytes: number, running: boolean, models: Array<LocalModel>, 
+/**
+ * Model being downloaded, if any.
+ */
+downloading: string | null, 
+/**
+ * Memory of this computer (GB), to flag models that are too big.
+ */
+ramGb: number, modelsDir: string, 
+/**
+ * Task → provider/model it uses now (`provider` empty = no AI).
+ */
+tasks: Array<TaskUse>, };
+
 /**
  * Name in the two UI languages.
  */
@@ -667,6 +709,8 @@ locale: string | null, };
  * Per-task override; empty provider = the global provider.
  */
 export type TaskOverride = { provider: string, model: string, };
+
+export type TaskUse = { task: string, provider: string, model: string, };
 
 export type TestResult = { ok: boolean, message: string, };
 

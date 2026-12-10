@@ -76,6 +76,9 @@
     "retention.video_days": 30,
     "recording.min_free_mb_audio": 500,
     "recording.min_free_mb_video": 2000,
+    "video.fps": 30,
+    "video.codec": "h264",
+    "video.max_resolution": "1080p",
   };
 
   const models = [
@@ -206,9 +209,28 @@
       pluginsDir: "/Users/demo/Library/Application Support/io.dint.voice/plugins",
     }),
     set_plugin_enabled: () => handlers.list_plugins(),
+    local_models: () => ({
+      supported: true, runtimeInstalled: true, runtimeVersion: "b13132", runtimeSizeBytes: 17266103, running: false,
+      downloading: null, ramGb: 16, modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
+      tasks: [
+        { task: "cleanup", provider: "dint-local", model: "qwen3.5-2b" },
+        { task: "autocorrect", provider: "dint-local", model: "qwen3.5-2b" },
+        { task: "summary", provider: "openai", model: "gpt-4o-mini" },
+      ],
+      models: [
+        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 8192, goodFor: ["cleanup"], recommended: false, installed: false, partialBytes: null, usedFor: [] },
+        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 8192, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
+        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 32, contextTokens: 16384, goodFor: ["summary", "cleanup"], recommended: false, installed: false, partialBytes: 1200000000, usedFor: [] },
+      ],
+    }),
+    local_model_download: () => null,
+    local_model_cancel: () => null,
+    local_model_delete: () => handlers.local_models(),
+    local_model_use: () => handlers.local_models(),
     ai_settings_get: () => ({ settings: aiSettings, providers, sttProviders: ["openai", "groq"], keys: { "llm.openai": true }, errors: {}, secretBackend: "keychain" }),
     ai_settings_set: (a) => ({ ...handlers.ai_settings_get(), settings: a.settings }),
     cliproxy_accounts: () => [],
+    subscription_accounts: () => [],
     list_models: () => [{ id: "llama3.2", name: "llama3.2" }],
     get_notification_settings: () => ({
       enabled: { recording_started: true, recording_stopped: true, transcript_ready: true, corrected: false, consent_reminder: true, call_detected: true, sync_done: false, error: true, update_available: true },

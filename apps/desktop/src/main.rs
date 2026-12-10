@@ -36,6 +36,7 @@ mod contract;
 mod control;
 mod dictation;
 mod lifecycle;
+mod local_ai;
 mod media;
 mod meetings;
 mod onboarding;
@@ -87,6 +88,7 @@ fn main() -> anyhow::Result<()> {
             tracing::info!(update_check_allowed = commands::update_check_allowed(), "window starting");
             let handle = app.handle();
             ops::setup(handle)?;
+            local_ai::setup(handle)?;
             ai::setup(handle)?;
             let runtime = dictation::Runtime::new(handle);
             runtime.apply(handle);
@@ -180,6 +182,7 @@ const HANDLERS: &[(Names, Handler)] = &[
     (meetings::COMMANDS, meetings::handler),
     (sync::COMMANDS, sync::handler),
     (onboarding::COMMANDS, onboarding::handler),
+    (local_ai::COMMANDS, local_ai::handler),
 ];
 
 #[cfg(test)]

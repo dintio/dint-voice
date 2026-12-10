@@ -43,7 +43,11 @@ pub fn catalog() -> Vec<LocalModel> {
             name: "Qwen3.5 0.8B",
             family: "Qwen",
             file: "Qwen3.5-0.8B-Q4_K_M.gguf",
-            url: hf!("Qwen3.5-0.8B-GGUF", "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0", "Qwen3.5-0.8B-Q4_K_M.gguf"),
+            url: hf!(
+                "Qwen3.5-0.8B-GGUF",
+                "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+                "Qwen3.5-0.8B-Q4_K_M.gguf"
+            ),
             size_bytes: 532_517_120,
             sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
             ctx: 32_768,
@@ -57,7 +61,11 @@ pub fn catalog() -> Vec<LocalModel> {
             name: "Gemma 3 1B",
             family: "Google",
             file: "gemma-3-1b-it-Q4_K_M.gguf",
-            url: hf!("gemma-3-1b-it-GGUF", "f0b45be0aac41bd6a100a4b5734cad5f67255bfb", "gemma-3-1b-it-Q4_K_M.gguf"),
+            url: hf!(
+                "gemma-3-1b-it-GGUF",
+                "f0b45be0aac41bd6a100a4b5734cad5f67255bfb",
+                "gemma-3-1b-it-Q4_K_M.gguf"
+            ),
             size_bytes: 806_058_272,
             sha256: "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd",
             ctx: 32_768,
@@ -103,7 +111,11 @@ pub fn catalog() -> Vec<LocalModel> {
             name: "Gemma 3 4B",
             family: "Google",
             file: "gemma-3-4b-it-Q4_K_M.gguf",
-            url: hf!("gemma-3-4b-it-GGUF", "5a3566e716d80f709ed7b79817eaf7733d2a1fce", "gemma-3-4b-it-Q4_K_M.gguf"),
+            url: hf!(
+                "gemma-3-4b-it-GGUF",
+                "5a3566e716d80f709ed7b79817eaf7733d2a1fce",
+                "gemma-3-4b-it-Q4_K_M.gguf"
+            ),
             size_bytes: 2_489_894_016,
             sha256: "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19",
             ctx: 32_768,

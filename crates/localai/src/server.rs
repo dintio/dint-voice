@@ -242,8 +242,10 @@ impl LocalAi {
             .env("HF_HOME", &cache)
             .env("HF_HUB_CACHE", &cache)
             .current_dir(&self.root);
-        let mut child =
-            self.registry.spawn(&dint_exec::ToolId(TOOL_ID.into()), &args, opts).map_err(|e| failed(e.to_string()))?;
+        let mut child = self
+            .registry
+            .spawn(&dint_exec::ToolId(TOOL_ID.into()), &args, opts)
+            .map_err(|e| failed(e.to_string()))?;
         let started = Instant::now();
         loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -259,7 +261,12 @@ impl LocalAi {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        tracing::info!(port, models = models.len(), ms = started.elapsed().as_millis() as u64, "local AI server started");
+        tracing::info!(
+            port,
+            models = models.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "local AI server started"
+        );
         Ok(Running { child, port })
     }
 
@@ -294,13 +301,15 @@ impl LocalAi {
         }
         let me = self.clone();
         let model = model.to_owned();
-        let _ = std::thread::Builder::new().name("local-ai-warm".into()).spawn(move || match me.ensure_running() {
-            Ok(ep) => {
-                if let Err(e) = load_model(&ep, &model) {
-                    tracing::debug!(%e, %model, "local AI warm-up load failed");
+        let _ = std::thread::Builder::new().name("local-ai-warm".into()).spawn(move || {
+            match me.ensure_running() {
+                Ok(ep) => {
+                    if let Err(e) = load_model(&ep, &model) {
+                        tracing::debug!(%e, %model, "local AI warm-up load failed");
+                    }
                 }
+                Err(e) => tracing::debug!(%e, "local AI warm-up failed"),
             }
-            Err(e) => tracing::debug!(%e, "local AI warm-up failed"),
         });
     }
 }
@@ -344,7 +353,8 @@ fn unix_secs() -> u64 {
 }
 
 fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| failed(format!("no free port: {e}")))?;
+    let l =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| failed(format!("no free port: {e}")))?;
     l.local_addr().map(|a| a.port()).map_err(|e| failed(format!("no free port: {e}")))
 }
 
@@ -395,7 +405,9 @@ mod tests {
         let ini = preset_ini(&models, Path::new("/data/models"));
         assert!(ini.starts_with("[*]\nreasoning = off\n"));
         for m in &models {
-            assert!(ini.contains(&format!("[{}]\nmodel = /data/models/{}\nctx-size = {}", m.id, m.file, m.ctx)));
+            assert!(
+                ini.contains(&format!("[{}]\nmodel = /data/models/{}\nctx-size = {}", m.id, m.file, m.ctx))
+            );
         }
     }
 

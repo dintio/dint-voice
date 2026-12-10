@@ -1,3 +1,4 @@
+import { LOCAL_PROVIDER } from "../api/localAi";
 import { useCallback, useEffect, useState } from "react";
 import { useAction } from "../hooks";
 import {
@@ -140,7 +141,7 @@ export function AISection() {
 
         {draft.provider !== "none" && provider && (
           <>
-            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
+            {draft.provider !== "cliproxy" && draft.provider !== LOCAL_PROVIDER && !isSubscription(draft.provider) && (
               <div className="setting-row">
                 <div className="ai-field">
                   <div>Base URL</div>
@@ -156,7 +157,7 @@ export function AISection() {
               </div>
             )}
 
-            {draft.provider !== "cliproxy" && !isSubscription(draft.provider) && (
+            {draft.provider !== "cliproxy" && draft.provider !== LOCAL_PROVIDER && !isSubscription(draft.provider) && (
               <KeyField
                 label="API key"
                 scope="llm"
@@ -187,6 +188,9 @@ export function AISection() {
                 </button>
               </div>
             </div>
+            {draft.provider === LOCAL_PROVIDER && (
+              <div className="small muted">Download and manage the free local models on the Models page.</div>
+            )}
             {state.errors.cleanup && <div className="small muted">Not ready: {state.errors.cleanup}</div>}
 
             <details className="ai-details">

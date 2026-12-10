@@ -227,6 +227,7 @@ const NAV = [
   ["Recordings", "Recordings"],
   ["Vocabulary", "Vocabulary"],
   ["Voice modes", "Voice modes"],
+  ["Models", "Models"],
   ["Plugins", "Plugins"],
   ["Settings", "Settings"],
 ];

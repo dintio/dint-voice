@@ -153,6 +153,7 @@ pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
             modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
         }
         tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
+        crate::local_ai::warm_for_dictation(&handle, &mode);
         cfg.voice_mode = Some(mode);
     })));
 }
@@ -210,6 +211,14 @@ fn provider_dtos() -> Vec<ProviderDto> {
                 experimental: false,
             },
             None => match id {
+                dint_localai::PROVIDER_ID => ProviderDto {
+                    id,
+                    name: dint_localai::DISPLAY_NAME,
+                    default_base_url: "",
+                    needs_key: false,
+                    local: true,
+                    experimental: false,
+                },
                 "anthropic" => ProviderDto {
                     id,
                     name: "Anthropic",

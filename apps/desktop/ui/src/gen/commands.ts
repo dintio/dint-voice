@@ -138,6 +138,11 @@ export const COMMANDS = [
   "request_permission",
   "open_permission_settings",
   "recommended_setup",
+  "local_models",
+  "local_model_download",
+  "local_model_cancel",
+  "local_model_delete",
+  "local_model_use",
 ] as const;
 
 export type Command = (typeof COMMANDS)[number];

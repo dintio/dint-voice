@@ -10,6 +10,7 @@ import { PluginsPage } from "./pages/Plugins";
 import { RecordingsPage } from "./pages/Recordings";
 import { VocabularyPage } from "./pages/Vocabulary";
 import { ModesPage } from "./pages/Modes";
+import { ModelsPage } from "./pages/Models";
 import { SettingsPage } from "./pages/Settings";
 import { followTheme } from "./api/shell";
 import { useTauriEvent } from "./hooks";
@@ -17,7 +18,7 @@ import { Brand } from "./components/Brand";
 import { Icon } from "./components/Icon";
 import "./styles/brand.css";
 
-export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "plugins" | "settings";
+export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "models" | "plugins" | "settings";
 
 type NavItem = { id: Page; label: string };
 
@@ -38,6 +39,7 @@ const NAV_GROUPS: { id: string; label: string; items: NavItem[] }[] = [
     items: [
       { id: "vocabulary", label: "Vocabulary" },
       { id: "modes", label: "Voice modes" },
+      { id: "models", label: "Models" },
       { id: "plugins", label: "Plugins" },
     ],
   },
@@ -129,6 +131,7 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
         {page === "recordings" && <RecordingsPage />}
         {page === "vocabulary" && <VocabularyPage />}
         {page === "modes" && <ModesPage />}
+        {page === "models" && <ModelsPage />}
         {page === "plugins" && <PluginsPage />}
         {page === "settings" && <SettingsPage info={info} updater={updater} />}
       </main>

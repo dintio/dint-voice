@@ -143,7 +143,11 @@ impl Resolver {
             self.lock().insert(ck, p.clone());
             return Ok(p);
         }
-        let key = if kind == "none" || kind == dint_localai::PROVIDER_ID { None } else { read_key(secrets.map(|s| s.as_ref()), "llm", kind) };
+        let key = if kind == "none" || kind == dint_localai::PROVIDER_ID {
+            None
+        } else {
+            read_key(secrets.map(|s| s.as_ref()), "llm", kind)
+        };
         let ck = CacheKey {
             kind: kind.to_owned(),
             base_url: base.clone(),

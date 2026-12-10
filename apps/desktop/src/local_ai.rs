@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dint_localai::{LocalAi, PROVIDER_ID};
-use dint_store::keys;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -30,13 +29,12 @@ pub fn root(data: &Path) -> std::path::PathBuf {
     data.join("local-ai")
 }
 
+/// Runs before `ai::setup`, so the `dint-local` provider can be built.
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let dir = root(app.state::<AppState>().dirs.root());
     let ai = Arc::new(LocalAi::new(dir));
     dint_localai::set_global(ai.clone());
     app.manage(LocalModels { ai, download: Mutex::new(None), ram_gb: Mutex::new(None) });
-    // Providers may have been built before the global existed.
-    crate::ai::refresh(&app.state::<AppState>());
     Ok(())
 }
 
@@ -74,6 +72,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(ts_rs::TS)]
+#[ts(rename = "LocalModel")]
 pub struct LocalModelDto {
     pub id: &'static str,
     pub name: &'static str,
@@ -96,6 +95,7 @@ pub struct LocalModelDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(ts_rs::TS)]
+#[ts(rename = "LocalModels")]
 pub struct LocalModelsDto {
     /// llama.cpp has a build for this computer.
     pub supported: bool,
@@ -117,6 +117,7 @@ pub struct LocalModelsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(ts_rs::TS)]
+#[ts(rename = "TaskUse")]
 pub struct TaskUseDto {
     pub task: &'static str,
     pub provider: String,
@@ -129,6 +130,7 @@ pub struct TaskUseDto {
 pub struct LocalDownloadProgress {
     pub model: String,
     /// `runtime` (the llama.cpp server, once) or `model`.
+    #[ts(type = "\"runtime\" | \"model\"")]
     pub phase: &'static str,
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -205,7 +207,11 @@ pub async fn local_models(app: AppHandle) -> CmdResult<LocalModelsDto> {
 /// progress via [`DOWNLOAD_EVENT`]. With `use_for`, the model is set for
 /// those tasks once it is installed.
 #[tauri::command]
-pub async fn local_model_download(app: AppHandle, model: String, use_for: Option<Vec<String>>) -> CmdResult<()> {
+pub async fn local_model_download(
+    app: AppHandle,
+    model: String,
+    use_for: Option<Vec<String>>,
+) -> CmdResult<()> {
     if dint_localai::find(&model).is_none() {
         return Err(CmdError::from(format!("unknown local model '{model}'")));
     }
@@ -254,7 +260,14 @@ pub async fn local_model_download(app: AppHandle, model: String, use_for: Option
                 Err(e) => Some(e.to_string()),
             };
             *lock(&handle.state::<LocalModels>().download) = None;
-            let p = LocalDownloadProgress { model, phase: "model", downloaded: 0, total: None, done: true, error };
+            let p = LocalDownloadProgress {
+                model,
+                phase: "model",
+                downloaded: 0,
+                total: None,
+                done: true,
+                error,
+            };
             let _ = handle.emit(DOWNLOAD_EVENT, p);
         })
         .map_err(CmdError::from)?;
@@ -353,12 +366,6 @@ fn unset_model(state: &AppState, model: &str) -> Result<(), String> {
         return Ok(());
     }
     s.save(&store)
-}
-
-/// Keys whose change can alter `used_for` on the Models page.
-#[allow(dead_code)]
-pub fn affects_page(key: &str) -> bool {
-    key.starts_with("llm.") || key == keys::PRIVACY_LOCAL_ONLY.key()
 }
 
 #[cfg(test)]
