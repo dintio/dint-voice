@@ -6,7 +6,7 @@ The Dint mark is a **sound stamp**: a soft scalloped badge (10 lobes) with a **t
 
 - **Why a waveform:** it says "voice" without the generic microphone every dictation app uses. The bars are negative space, so the mark is a single solid shape and works in one colour.
 - **Why a stamp:** a closed, friendly silhouette reads as an app badge at every size and gives the small bars a solid ground.
-- **Construction (48-unit grid):** stamp outline `r = 20.2 · (1 + 0.055 · cos 10θ)` around `(24, 24)`, smoothed through 40 samples. Three cut-out bars `3.2` wide with fully rounded ends (`1.6` radius), centred on the stamp at `x = 16 / 22.4 / 28.8`; heights `9 / 16 / 7.6`, vertically centred on `y = 24` (an asymmetric, speech-like rhythm, not an equaliser).
+- **Construction (48-unit grid):** stamp outline `r = 20.2 · (1 + 0.055 · cos 10θ)` around `(24, 24)`, smoothed through 40 samples. Three cut-out bars `3.2` wide with fully rounded ends (`1.6` radius), left edges at `x = 16 / 22.4 / 28.8` (group centred on `x = 24`); heights `9 / 16 / 7.6`, vertically centred on `y = 24` (an asymmetric, speech-like rhythm, not an equaliser).
 - **Wordmark:** "dint" is drawn as rounded `8`-unit strokes on the same grid (logo viewBox `152 × 48`), so letters and mark share stroke weight and terminals. The tittle of the i is forest green and echoes the mark. The product name ("Voice") is set in the system UI font next to the logo, never drawn into it.
 
 ## Palette
