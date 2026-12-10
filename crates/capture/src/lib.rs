@@ -50,8 +50,8 @@ pub use manifest::{
 };
 pub use mic::CpalMicrophone;
 pub use session::{
-    AfterWake, FinishedRecording, IdlePolicy, PowerEvent, Recorder, RecordingSession, SessionAbort,
-    SessionConfig, SessionNotice, SharedSession, StartOutcome, Ticker, TrackSpec, spawn_ticker,
+    AfterWake, FinishedRecording, IdlePolicy, PowerEvent, RecordingSession, SessionAbort, SessionConfig,
+    SessionNotice, SharedSession, Ticker, TrackSpec, spawn_ticker,
 };
 pub use source::{OpenedSource, PlainSource, SessionSource, SourceEvent, SourceEventSink, choose_device};
 pub use system::{

@@ -39,6 +39,7 @@ mod meetings;
 mod onboarding;
 mod ops;
 mod plugins;
+mod recording;
 mod settings_sync;
 mod state;
 mod sync;
@@ -90,6 +91,7 @@ fn main() -> anyhow::Result<()> {
             app.manage(runtime);
             windows::setup(handle)?;
             tray::setup(handle)?;
+            recording::setup(handle)?;
             media::setup(handle)?;
             meetings::setup(handle)?;
             onboarding::setup(handle)?;

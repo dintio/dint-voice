@@ -29,6 +29,11 @@ pub type TargetFn = Box<dyn Fn() -> Option<TargetApp> + Send + Sync>;
 /// modes: language lock, engine, live/insert behaviour). Runs inside `start`.
 pub type SessionHook = Arc<dyn Fn(&mut DictationConfig, Option<&TargetApp>) + Send + Sync>;
 
+/// Asked before every start; `Some(reason)` refuses it with
+/// [`Error::Blocked`] (no status change). Keeps dictation and recordings
+/// mutually exclusive for every caller, including the shortcut.
+pub type StartGuard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// Minimum time between two `Recording { level }` updates (~20 per second).
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -45,6 +50,7 @@ struct Shared {
     session_hook: Mutex<Option<SessionHook>>,
     /// LLM access for the voice mode's cleanup; `None` = no LLM step.
     text_env: Mutex<Option<Arc<dyn TextEnv>>>,
+    start_guard: Mutex<Option<StartGuard>>,
     preferred: InsertPreferences,
     /// True from `start` until the session is fully finished or cancelled.
     busy: AtomicBool,
@@ -90,6 +96,7 @@ impl Dictator {
                 target,
                 session_hook: Mutex::new(None),
                 text_env: Mutex::new(None),
+                start_guard: Mutex::new(None),
                 preferred: InsertPreferences::default(),
                 busy: AtomicBool::new(false),
                 session: Mutex::new(None),
@@ -125,6 +132,11 @@ impl Dictator {
         Inserter::new(self.shared.registry.clone(), Some(target), self.shared.preferred.clone()).insert(text)
     }
 
+    /// Install (or clear) the start guard.
+    pub fn set_start_guard(&self, guard: Option<StartGuard>) {
+        *lock(&self.shared.start_guard) = guard;
+    }
+
     /// True while audio is being recorded.
     pub fn is_recording(&self) -> bool {
         lock(&self.shared.session).is_some()
@@ -141,6 +153,11 @@ impl Dictator {
     pub fn start(&self) -> Result<()> {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             return Err(Error::Busy);
+        }
+        let guard = lock(&self.shared.start_guard).clone();
+        if let Some(reason) = guard.and_then(|g| g()) {
+            self.shared.busy.store(false, Ordering::SeqCst);
+            return Err(Error::Blocked(reason));
         }
         match self.shared.open_session() {
             Ok(session) => {

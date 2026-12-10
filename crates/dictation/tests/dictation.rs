@@ -482,6 +482,24 @@ fn empty_transcript_goes_idle() {
 }
 
 #[test]
+fn start_guard_blocks_without_side_effects() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("x"), FakeMic::default(), vec![ins], false);
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let b = blocked.clone();
+    h.dictator.set_start_guard(Some(Arc::new(move || {
+        b.load(Ordering::SeqCst).then(|| "A meeting is recording".to_owned())
+    })));
+    assert_eq!(h.dictator.start(), Err(dint_dictation::Error::Blocked("A meeting is recording".into())));
+    assert!(!h.dictator.is_busy());
+    assert!(!h.mic.open.load(Ordering::SeqCst), "audio never opened");
+    assert!(h.statuses().is_empty(), "no failure status for a refused start");
+    blocked.store(false, Ordering::SeqCst);
+    h.dictator.start().unwrap();
+    h.dictator.cancel();
+}
+
+#[test]
 fn engine_failure_reports_human_message() {
     let ins = FakeInserter::new(InsertMethod::Accessibility, false);
     let eng = FakeEngine { fail: true, ..engine("x") };

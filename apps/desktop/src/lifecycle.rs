@@ -4,16 +4,16 @@
 //! - Closing the last window never quits the app (it lives in the tray);
 //!   only an explicit quit ([`request_quit`]: tray, CLI, `quit_app`) does.
 //! - On exit, a `dint_shell::lifecycle::ShutdownCoordinator` runs the
-//!   participants in order: meeting recording → dictation runtime → plugins.
-//! - While a meeting records, a `dint_shell::power` keep-awake assertion is held.
+//!   participants in order: recordings (meeting/screen/camera, one
+//!   controller, `StopReason::Shutdown`, bounded wait) → dictation runtime → plugins.
+//! - While any recording runs, a `dint_shell::power` keep-awake assertion is held.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
-
+use dint_recording::ControlSnapshot;
 use dint_shell::autostart::{AUTOSTART_ARG, Autostart, platform_autostart};
 use dint_shell::lifecycle::{FnParticipant, ShutdownCoordinator, ShutdownReason, order};
 use dint_shell::power::{CaffeinateKeepAwake, KeepAwake, KeepAwakeGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager as _};
 
 use crate::commands::{CmdError, CmdResult};
@@ -41,15 +41,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app = app.clone();
-        coordinator.register(FnParticipant::new("screen", order::RECORDING, move |_| {
-            crate::meetings::screen::stop_if_recording(&app);
+        coordinator.register(FnParticipant::new("recording", order::RECORDING, move |_| {
+            crate::recording::shutdown(&app);
             Ok(())
-        }));
-    }
-    {
-        let app = app.clone();
-        coordinator.register(FnParticipant::new("meeting", order::RECORDING, move |_| {
-            if crate::meetings::is_recording(&app) { crate::meetings::stop_meeting(&app) } else { Ok(()) }
         }));
     }
     {
@@ -78,41 +72,50 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         let _ = state.store().set(&dint_store::keys::AUTOSTART_ENABLED, &enabled);
     }
 
-    start_meeting_watch(app);
+    start_recording_watch(app);
     Ok(())
 }
 
-/// Keep-awake and the meeting overlay follow `meetings::is_recording`.
-fn start_meeting_watch(app: &AppHandle) {
-    let app = app.clone();
-    let _ = std::thread::Builder::new().name("meeting-watch".into()).spawn(move || {
+/// Keep-awake (any recording), the meeting overlay and the tray follow the
+/// `RecordingControl` snapshot. Subscribers must return quickly, so a
+/// dedicated thread applies the changes in order.
+fn start_recording_watch(app: &AppHandle) {
+    let Some(control) = app.try_state::<crate::recording::Control>() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<ControlSnapshot>();
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new().name("recording-watch".into()).spawn(move || {
         let backend = CaffeinateKeepAwake::new();
-        let mut was = false;
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let Some(lc) = app.try_state::<Lifecycle>() else { continue };
-            if lc.quitting.load(Ordering::SeqCst) {
-                break;
-            }
-            let now = crate::meetings::is_recording(&app);
-            if now == was {
-                continue;
-            }
-            was = now;
-            let mut guard = lc.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
-            if now {
-                match backend.acquire("Recording a meeting") {
-                    Ok(g) => *guard = Some(g),
-                    Err(e) => tracing::info!(%e, "keep-awake unavailable"),
-                }
-            } else {
+        let mut was = ControlSnapshot::default();
+        for now in rx {
+            let Some(lc) = worker.try_state::<Lifecycle>() else { continue };
+            let (active, was_active) = (now.recording.is_some(), was.recording.is_some());
+            if active != was_active {
+                let mut guard = lc.keep_awake.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = None;
+                if active {
+                    match backend.acquire("Recording") {
+                        Ok(g) => *guard = Some(g),
+                        Err(e) => tracing::info!(%e, "keep-awake unavailable"),
+                    }
+                }
             }
-            drop(guard);
-            crate::windows::on_meeting_state(&app, now);
-            crate::tray::refresh(&app);
+            if now.meeting() != was.meeting() {
+                crate::windows::on_meeting_state(&worker, now.meeting());
+            } else if now.meeting() && now.paused != was.paused {
+                crate::windows::on_meeting_paused(&worker, now.paused);
+            }
+            crate::tray::refresh(&worker);
+            was = now;
         }
     });
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "cannot start the recording watch");
+        return;
+    }
+    control.0.subscribe(move |snap| {
+        let _ = tx.send(snap);
+    });
+    control.0.notify();
 }
 
 /// True once an explicit quit started.
