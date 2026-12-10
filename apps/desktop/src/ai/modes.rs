@@ -15,7 +15,7 @@ pub fn select_for_target(
     override_mode: Option<&str>,
 ) -> VoiceMode {
     let rules = dint_modes::load_rules(store).unwrap_or_else(|_| dint_modes::default_rules());
-    let auto = store.get(&dint_store::keys::MODES_AUTO_SELECT).unwrap_or(true);
+    let auto = store.get_or_default(&dint_store::keys::MODES_AUTO_SELECT);
     let fallback = dint_modes::default_mode_id(store).unwrap_or_else(|_| dint_modes::DEFAULT.to_owned());
     let info = target.filter(|t| !t.id.is_empty()).map(|t| TargetInfo {
         app_id: &t.id,

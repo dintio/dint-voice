@@ -19,9 +19,6 @@ use tauri::{AppHandle, Manager as _};
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
 
-/// Settings mirror of the OS login item (the OS is the source of truth).
-pub const AUTOSTART_KEY: &str = "autostart.enabled";
-
 pub struct Lifecycle {
     quitting: AtomicBool,
     coordinator: ShutdownCoordinator,
@@ -78,7 +75,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // Mirror the real login-item state into settings (shown in Settings → General).
     let (enabled, _) = autostart_state();
     if let Some(state) = app.try_state::<AppState>() {
-        let _ = state.store().set_setting(AUTOSTART_KEY, &enabled);
+        let _ = state.store().set(&dint_store::keys::AUTOSTART_ENABLED, &enabled);
     }
 
     start_meeting_watch(app);
@@ -214,7 +211,7 @@ async fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<bool> {
         autostart_backend().ok_or_else(|| CmdError::from("Start at login is not supported here"))?;
     if enabled { backend.enable() } else { backend.disable() }.map_err(CmdError::from)?;
     let now = backend.is_enabled().map_err(CmdError::from)?;
-    app.state::<AppState>().store().set_setting(AUTOSTART_KEY, &now)?;
+    app.state::<AppState>().store().set(&dint_store::keys::AUTOSTART_ENABLED, &now)?;
     Ok(now)
 }
 

@@ -21,9 +21,7 @@ pub use job::{
     CLEANUP_PLUGIN_ID, CleanupOutcome, CleanupStep, DEFAULT_BUDGET, DEFAULT_MAX_CHANGE, Pipeline, TextEnv,
     TextJob, TextOutput, accept, build_request, call_with_timeout, generic_request, processor_selected,
 };
-pub use resolver::{
-    BuildFn, Overrides, Resolved, Resolver, SttChoice, resolve_stt, stt_choice,
-};
+pub use resolver::{BuildFn, Overrides, Resolved, Resolver, SttChoice, resolve_stt, stt_choice};
 pub use settings::{
     AiSettings, CLIPROXY_DEFAULT_BASE, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, SELF_HOSTED_KINDS, STT_PROVIDERS,
     TASKS, TaskOverride, build_provider, build_stt, cliproxy_management, is_local, is_loopback, read_key,

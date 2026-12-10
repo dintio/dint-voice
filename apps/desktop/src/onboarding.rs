@@ -8,7 +8,7 @@
 
 use dint_engine::CatalogModel;
 use dint_probe::ModelRecommendation;
-use dint_store::Store;
+use dint_store::{Store, keys};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -32,8 +32,6 @@ module_commands!(
 pub const WIZARD_VERSION: u32 = 1;
 /// Number of wizard steps (welcome … done).
 pub const STEP_COUNT: u32 = 8;
-pub const COMPLETED_KEY: &str = "onboarding.completed";
-pub const LANGUAGE_KEY: &str = "ui.language";
 /// Whether `code` is a plain ISO 639 language code (`nl`, `fil`). Any such
 /// code can be the UI language; untranslated ones show English text.
 pub fn valid_language(code: &str) -> bool {
@@ -70,39 +68,39 @@ pub struct OnboardingState {
 }
 
 fn read_state(store: &Store) -> dint_store::Result<OnboardingState> {
-    let language = store.setting::<String>(LANGUAGE_KEY)?.filter(|l| valid_language(l));
+    let language = store.get(&keys::UI_LANGUAGE)?.filter(|l| valid_language(l));
     Ok(OnboardingState {
-        completed_step: store.get(&dint_store::keys::ONBOARDING_COMPLETED_STEP)?.min(STEP_COUNT),
-        completed: store.setting::<bool>(COMPLETED_KEY)?.unwrap_or(false),
+        completed_step: store.get(&keys::ONBOARDING_COMPLETED_STEP)?.min(STEP_COUNT),
+        completed: store.get(&keys::ONBOARDING_COMPLETED)?,
         version: WIZARD_VERSION,
         language,
     })
 }
 
 fn set_step(store: &Store, step: u32) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &step.min(STEP_COUNT))?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &step.min(STEP_COUNT))?;
     read_state(store)
 }
 
 fn finish(store: &Store) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &STEP_COUNT)?;
-    store.set_setting(COMPLETED_KEY, &true)?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &STEP_COUNT)?;
+    store.set(&keys::ONBOARDING_COMPLETED, &true)?;
     read_state(store)
 }
 
 fn reset(store: &Store) -> dint_store::Result<OnboardingState> {
-    store.set(&dint_store::keys::ONBOARDING_COMPLETED_STEP, &0)?;
-    store.set_setting(COMPLETED_KEY, &false)?;
+    store.set(&keys::ONBOARDING_COMPLETED_STEP, &0)?;
+    store.set(&keys::ONBOARDING_COMPLETED, &false)?;
     read_state(store)
 }
 
 /// Installs from before the wizard existed: skip it when the user already dictated.
 fn migrate_existing_install(store: &Store) -> dint_store::Result<()> {
-    if store.setting::<bool>(COMPLETED_KEY)?.is_none()
-        && store.get(&dint_store::keys::ONBOARDING_COMPLETED_STEP)? == 0
+    if !store.is_stored(&keys::ONBOARDING_COMPLETED)?
+        && store.get(&keys::ONBOARDING_COMPLETED_STEP)? == 0
         && !store.recent_dictations(1)?.is_empty()
     {
-        store.set_setting(COMPLETED_KEY, &true)?;
+        store.set(&keys::ONBOARDING_COMPLETED, &true)?;
     }
     Ok(())
 }
@@ -138,7 +136,7 @@ async fn onboarding_set_language(state: State<'_, AppState>, language: String) -
         return Err(CmdError::from(format!("unsupported language {language:?}")));
     }
     let store = state.store();
-    store.set_setting(LANGUAGE_KEY, &language)?;
+    store.set(&keys::UI_LANGUAGE, &Some(language))?;
     Ok(read_state(&store)?)
 }
 
@@ -662,7 +660,7 @@ mod tests {
             assert_eq!(set_step(&store, 3).unwrap().completed_step, 3);
             assert_eq!(set_step(&store, 99).unwrap().completed_step, STEP_COUNT);
             set_step(&store, 2).unwrap();
-            store.set_setting(LANGUAGE_KEY, "nl").unwrap();
+            store.set(&keys::UI_LANGUAGE, &Some("nl".to_owned())).unwrap();
         }
         let store = Store::open(&db).unwrap();
         let s = read_state(&store).unwrap();

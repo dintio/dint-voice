@@ -17,6 +17,12 @@ pub use recording::{
 };
 pub use transcript::{Segment, SegmentState, Transcript};
 
+/// Default push-to-talk binding for this platform (`dint_shortcuts` syntax).
+/// Lives here so the settings registry (`dint-store`) and the shortcut
+/// plugin (`dint-shortcuts`) share one value.
+pub const DEFAULT_DICTATION_SHORTCUT: &str =
+    if cfg!(target_os = "macos") { "right_option" } else { "ctrl+alt+space" };
+
 /// Current time in UTC. Kept here so every crate stamps rows the same way.
 pub fn now() -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc()

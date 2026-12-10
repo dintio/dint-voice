@@ -41,17 +41,9 @@ use screen::*;
 
 pub const STATUS_EVENT: &str = "meeting-status";
 pub const FINISHED_EVENT: &str = "meeting-finished";
-pub const MIC_DEVICE_KEY: &str = "recording.mic_device";
 /// `recordings.device_id` for this desktop (one active session per device).
 pub const DEVICE_ID: &str = "desktop";
 const MIC_SOURCE_ID: &str = "io.dint.microphone/default";
-/// Setting: record system audio as a second track (default on).
-pub const SYSTEM_AUDIO_KEY: &str = "recording.system_audio";
-/// Setting: live draft transcript while recording (default on).
-pub const LIVE_TRANSCRIPT_KEY: &str = "meetings.live_transcript";
-/// Setting: split the other participants into speakers (default on; only runs
-/// once the diarization model is downloaded).
-pub const DIARIZE_KEY: &str = "meetings.diarize";
 
 /// Live state shared by meeting and screen recordings.
 #[derive(Default)]
@@ -166,8 +158,12 @@ pub(crate) fn video_dir(state: &AppState) -> PathBuf {
     state.dirs.root().join("video")
 }
 
-pub(crate) fn setting<T: serde::de::DeserializeOwned>(state: &AppState, key: &str) -> Option<T> {
-    state.store().setting::<T>(key).ok().flatten()
+/// Typed setting (default when missing or unreadable).
+pub(crate) fn setting<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    key: &dint_store::SettingKey<T>,
+) -> T {
+    state.store().get_or_default(key)
 }
 
 /// dBFS → 0..1 meter value (−60 dBFS = 0).
@@ -280,14 +276,14 @@ pub fn start_meeting(app: &AppHandle) -> Result<String, String> {
     let (min_free, keep, lost, device) = {
         let s = state.store();
         (
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO).unwrap_or(200),
-            s.get(&dint_store::keys::RECORDING_PAUSE_KEEP_SOURCES_S).unwrap_or(300),
-            s.get(&dint_store::keys::RECORDING_ALL_SOURCES_LOST_S).unwrap_or(30),
-            s.setting::<Option<String>>(MIC_DEVICE_KEY).ok().flatten().flatten(),
+            s.get_or_default(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO),
+            s.get_or_default(&dint_store::keys::RECORDING_PAUSE_KEEP_SOURCES_S),
+            s.get_or_default(&dint_store::keys::RECORDING_ALL_SOURCES_LOST_S),
+            s.get_or_default(&dint_store::keys::RECORDING_MIC_DEVICE),
         )
     };
-    let system_enabled = setting::<bool>(&state, SYSTEM_AUDIO_KEY).unwrap_or(true);
-    let live_enabled = setting::<bool>(&state, LIVE_TRANSCRIPT_KEY).unwrap_or(true);
+    let system_enabled = setting(&state, &dint_store::keys::RECORDING_SYSTEM_AUDIO);
+    let live_enabled = setting(&state, &dint_store::keys::MEETINGS_LIVE_TRANSCRIPT);
     let system_source = if system_enabled { dint_capture::system_audio_source() } else { None };
     let cfg = session_config(&rid, media_dir, lock_path(&state), min_free, keep, lost);
     let live_tracks: Vec<live::LiveTrack> = [CoreTrack::Microphone, CoreTrack::System]
@@ -416,7 +412,7 @@ fn start_live(
             return None;
         }
     };
-    let languages: Vec<String> = setting(state, crate::dictation::LANGUAGES_KEY).unwrap_or_default();
+    let languages: Vec<String> = setting(state, &dint_store::keys::DICTATION_LANGUAGES);
     let opts = TranscribeOptions { languages, vocabulary: Vec::new(), diarize: false };
     let engine = live::LiveEngine { engine, model, opts };
     live::LiveWorker::spawn(app.clone(), meeting, tracks, engine, live::LiveConfig::default())
@@ -858,9 +854,7 @@ fn pick_engine(state: &AppState) -> Result<(String, Arc<dyn SpeechEngine>, Strin
     }
     let id = dint_engine::local_engine_id();
     let engine = reg.speech_engine(&id).ok_or("The local speech engine is not available")?;
-    let model = setting::<String>(state, crate::dictation::MODEL_KEY)
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| dint_engine::default_model_id().to_owned());
+    let model = crate::dictation::model_id(&state.store());
     if !dint_engine::is_installed(&state.dirs.models(), &model) {
         return Err(format!("Speech model {model} is not installed. Download it in Settings → Dictation."));
     }
@@ -901,7 +895,7 @@ fn process_inner(
     let (engine_id, engine, model) = pick_engine(&state)?;
     let languages: Vec<String> = match language.filter(|l| !l.is_empty()) {
         Some(l) => vec![l],
-        None => setting(&state, crate::dictation::LANGUAGES_KEY).unwrap_or_default(),
+        None => setting(&state, &dint_store::keys::DICTATION_LANGUAGES),
     };
     let opts = TranscribeOptions { languages: languages.clone(), vocabulary: Vec::new(), diarize: false };
     tracing::info!(meeting = %id, engine = %engine_id, "transcribing meeting");
@@ -1071,7 +1065,7 @@ fn summarise(
 
 /// The installed diarization model, when speaker detection is enabled.
 fn diarize_model(state: &AppState) -> Option<String> {
-    if setting::<bool>(state, DIARIZE_KEY) == Some(false) {
+    if !setting(state, &dint_store::keys::MEETINGS_DIARIZE) {
         return None;
     }
     let id = dint_engine::default_diarize_model_id();
@@ -1439,7 +1433,7 @@ pub struct SystemAudioStatusDto {
 async fn system_audio_status(state: State<'_, AppState>) -> CmdResult<SystemAudioStatusDto> {
     Ok(SystemAudioStatusDto {
         status: dint_capture::system_audio_status(),
-        enabled: setting::<bool>(&state, SYSTEM_AUDIO_KEY).unwrap_or(true),
+        enabled: setting(&state, &dint_store::keys::RECORDING_SYSTEM_AUDIO),
     })
 }
 

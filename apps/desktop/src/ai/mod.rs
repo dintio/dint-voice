@@ -26,9 +26,7 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
-use config::{
-    AiConfig, AiSettings, AiSettingsStore, AiShared, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS,
-};
+use config::{AiConfig, AiSettings, AiShared, CLIPROXY_MANAGEMENT, LLM_PROVIDERS, STT_PROVIDERS};
 
 module_commands!(
     ai_settings_get,
@@ -778,7 +776,7 @@ mod tests {
             AiSettings { provider: "openai".into(), model: "gpt-4o-mini".into(), ..Default::default() };
         s.tasks.insert(
             "summary".into(),
-            config::TaskOverride { provider: "anthropic".into(), model: "claude".into() },
+            dint_ai::TaskOverride { provider: "anthropic".into(), model: "claude".into() },
         );
         s.save(&store).unwrap();
         config::write_key(&secrets, "llm", "openai", "sk-test-1234567890abcdefghij").unwrap();
@@ -812,7 +810,7 @@ mod tests {
 
         s.tasks.insert(
             "summary".into(),
-            config::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
+            dint_ai::TaskOverride { provider: "ollama".into(), model: "llama3".into() },
         );
         let cfg = AiConfig::build(&dint_ai::Resolver::new(), s.clone(), Some(&secrets));
         assert_eq!(cfg.task("summary").unwrap().model, "llama3");

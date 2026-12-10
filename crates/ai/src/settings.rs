@@ -1,7 +1,7 @@
 //! Settings → AI (no secrets) and how a provider is built from them.
 //!
-//! Loading/saving the settings is the host's job (it owns the store); this
-//! module only holds the snapshot and the pure rules applied to it.
+//! The snapshot is loaded from and saved to the typed setting keys
+//! (`dint_store::keys`), which are also the single source of the defaults.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use dint_llm::{Anthropic, CliProxy, CliProxyManagement, OpenAiCompatible, OpenAi
 use dint_net::NetConfig;
 use dint_plugin::LlmProvider;
 use dint_secrets::{SecretRef, SecretStore, SecretString};
+use dint_store::{Store, keys};
 use serde::{Deserialize, Serialize};
 
 /// LLM providers the UI offers.
@@ -28,10 +29,10 @@ pub const LLM_PROVIDERS: &[&str] = &[
 /// Cloud STT providers.
 pub const STT_PROVIDERS: &[&str] = &["openai", "groq", "custom"];
 /// Tasks with their own provider/model override (C3).
-pub const TASKS: &[&str] = &["cleanup", "autocorrect", "summary"];
+pub const TASKS: &[&str] = &keys::LLM_TASKS;
 /// Extra secret accounts that are not an LLM provider.
 pub const CLIPROXY_MANAGEMENT: &str = "cliproxy-management";
-pub const CLIPROXY_DEFAULT_BASE: &str = "http://127.0.0.1:8317";
+pub const CLIPROXY_DEFAULT_BASE: &str = keys::CLIPROXY_DEFAULT_BASE;
 /// Provider kinds that are self-hosted at a user-specific address: an
 /// override to one of them borrows the configured `llm.base_url`.
 pub const SELF_HOSTED_KINDS: &[&str] = &["custom", "litellm"];
@@ -66,28 +67,121 @@ pub struct AiSettings {
     pub cliproxy_base_url: String,
 }
 
+/// The defaults of the setting keys (single source: `dint_store::keys`).
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            provider: "none".into(),
-            base_url: String::new(),
-            model: String::new(),
+            provider: keys::LLM_PROVIDER.default_value(),
+            base_url: keys::LLM_BASE_URL.default_value(),
+            model: keys::LLM_MODEL.default_value(),
             tasks: BTreeMap::new(),
-            stt_engine: "local".into(),
-            stt_cloud: "openai".into(),
-            stt_cloud_model: "whisper-1".into(),
-            stt_base_url: String::new(),
-            stt_consent: false,
-            local_only: false,
-            cleanup_budget_ms: 2500,
-            max_length_change: 0.4,
-            cliproxy_enabled: false,
-            cliproxy_base_url: CLIPROXY_DEFAULT_BASE.into(),
+            stt_engine: keys::STT_ENGINE.default_value(),
+            stt_cloud: keys::STT_CLOUD.default_value(),
+            stt_cloud_model: keys::STT_CLOUD_MODEL.default_value(),
+            stt_base_url: keys::STT_BASE_URL.default_value(),
+            stt_consent: keys::STT_CLOUD_CONSENT.default_value(),
+            local_only: keys::PRIVACY_LOCAL_ONLY.default_value(),
+            cleanup_budget_ms: keys::LLM_CLEANUP_BUDGET_MS.default_value(),
+            max_length_change: keys::LLM_CLEANUP_MAX_LENGTH_CHANGE.default_value(),
+            cliproxy_enabled: keys::LLM_CLIPROXY_ENABLED.default_value(),
+            cliproxy_base_url: keys::LLM_CLIPROXY_BASE_URL.default_value(),
         }
     }
 }
 
 impl AiSettings {
+    /// Read the snapshot from the typed setting keys.
+    pub fn load(store: &Store) -> Self {
+        let mut tasks = BTreeMap::new();
+        for t in TASKS {
+            if let Some(v) = store.get_or_default(&keys::llm_task(t)) {
+                let o = TaskOverride { provider: v.provider, model: v.model };
+                if o != TaskOverride::default() {
+                    tasks.insert((*t).to_owned(), o);
+                }
+            }
+        }
+        let stt_engine = store.get_or_default(&keys::STT_ENGINE);
+        Self {
+            provider: store.get_or_default(&keys::LLM_PROVIDER),
+            base_url: store.get_or_default(&keys::LLM_BASE_URL),
+            model: store.get_or_default(&keys::LLM_MODEL),
+            tasks,
+            stt_engine: if stt_engine == "cloud" { stt_engine } else { keys::STT_ENGINE.default_value() },
+            stt_cloud: store.get_or_default(&keys::STT_CLOUD),
+            stt_cloud_model: store.get_or_default(&keys::STT_CLOUD_MODEL),
+            stt_base_url: store.get_or_default(&keys::STT_BASE_URL),
+            stt_consent: store.get_or_default(&keys::STT_CLOUD_CONSENT),
+            local_only: store.get_or_default(&keys::PRIVACY_LOCAL_ONLY),
+            cleanup_budget_ms: store.get_or_default(&keys::LLM_CLEANUP_BUDGET_MS),
+            max_length_change: store.get_or_default(&keys::LLM_CLEANUP_MAX_LENGTH_CHANGE),
+            cliproxy_enabled: store.get_or_default(&keys::LLM_CLIPROXY_ENABLED),
+            cliproxy_base_url: store.get_or_default(&keys::LLM_CLIPROXY_BASE_URL),
+        }
+    }
+
+    /// Validate and persist. Values that look like API keys are refused.
+    pub fn save(&self, store: &Store) -> Result<(), String> {
+        let check = |what: &str, v: &str| -> Result<(), String> {
+            if dint_store::looks_like_secret(v) {
+                return Err(format!("{what} looks like an API key; use the key field instead"));
+            }
+            Ok(())
+        };
+        if !LLM_PROVIDERS.contains(&self.provider.as_str()) {
+            return Err(format!("unknown provider {:?}", self.provider));
+        }
+        if !STT_PROVIDERS.contains(&self.stt_cloud.as_str()) {
+            return Err(format!("unknown speech provider {:?}", self.stt_cloud));
+        }
+        for (what, v) in [
+            ("Base URL", &self.base_url),
+            ("Model", &self.model),
+            ("Speech model", &self.stt_cloud_model),
+            ("Speech base URL", &self.stt_base_url),
+            ("CLIProxyAPI URL", &self.cliproxy_base_url),
+        ] {
+            check(what, v)?;
+        }
+        for url in [&self.base_url, &self.stt_base_url, &self.cliproxy_base_url] {
+            if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!("{url:?} is not an http(s) URL"));
+            }
+        }
+        let mut task_configs = Vec::new();
+        for t in TASKS {
+            let o = self.tasks.get(*t).cloned().unwrap_or_default();
+            if !o.provider.is_empty() && !LLM_PROVIDERS.contains(&o.provider.as_str()) {
+                return Err(format!("unknown provider {:?} for {t}", o.provider));
+            }
+            check("Model", &o.model)?;
+            let cfg = keys::LlmTaskConfig { provider: o.provider, model: o.model, fallback: Vec::new() };
+            task_configs.push((keys::llm_task(t), Some(cfg)));
+        }
+        let stt_engine = if self.stt_engine == "cloud" { "cloud" } else { "local" };
+        let text = |v: &str| v.trim().to_owned();
+        let r = (|| -> dint_store::Result<()> {
+            store.set(&keys::LLM_PROVIDER, &self.provider)?;
+            store.set(&keys::LLM_BASE_URL, &text(&self.base_url))?;
+            store.set(&keys::LLM_MODEL, &text(&self.model))?;
+            store.set(&keys::STT_ENGINE, &stt_engine.to_owned())?;
+            store.set(&keys::STT_CLOUD, &self.stt_cloud)?;
+            store.set(&keys::STT_CLOUD_MODEL, &text(&self.stt_cloud_model))?;
+            store.set(&keys::STT_BASE_URL, &text(&self.stt_base_url))?;
+            store.set(&keys::STT_CLOUD_CONSENT, &self.stt_consent)?;
+            store.set(&keys::PRIVACY_LOCAL_ONLY, &self.local_only)?;
+            store.set(&keys::LLM_CLEANUP_BUDGET_MS, &self.cleanup_budget_ms.clamp(300, 30_000))?;
+            store.set(&keys::LLM_CLEANUP_MAX_LENGTH_CHANGE, &self.max_length_change.clamp(0.05, 5.0))?;
+            store.set(&keys::LLM_CLIPROXY_ENABLED, &self.cliproxy_enabled)?;
+            store.set(&keys::LLM_CLIPROXY_BASE_URL, &text(&self.cliproxy_base_url))?;
+            for (k, v) in &task_configs {
+                store.set(k, v)?;
+            }
+            Ok(())
+        })();
+        r.map_err(|e| e.to_string())
+    }
+
     /// Effective provider/model for a task.
     pub fn task_choice(&self, task: &str) -> (String, String) {
         match self.tasks.get(task) {

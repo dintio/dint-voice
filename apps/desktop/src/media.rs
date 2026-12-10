@@ -303,7 +303,7 @@ pub fn run_retention(app: &AppHandle) -> RetentionResult {
         (
             s.get(&dint_store::keys::RETENTION_AUDIO_DAYS).ok().flatten(),
             s.get(&dint_store::keys::RETENTION_VIDEO_DAYS).ok().flatten(),
-            s.get(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO).unwrap_or(200),
+            s.get_or_default(&dint_store::keys::RECORDING_MIN_FREE_MB_AUDIO),
         )
     };
     let protected = protected_ids(app);

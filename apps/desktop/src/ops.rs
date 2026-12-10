@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use dint_notify::{
     Lang, Notification, NotificationKind, NotificationSettings, Notifier, NotifyError, NotifySink, QuietHours,
 };
-use dint_store::{DataDirs, Store};
+use dint_store::{DataDirs, Store, keys};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
@@ -41,24 +41,14 @@ module_commands!(
 /// Emitted when the in-app notification list changed.
 pub const NOTIFICATIONS_EVENT: &str = "notifications-changed";
 
-const SHOW_TEXT_KEY: &str = "notifications.show_text";
-const RESPECT_QUIET_KEY: &str = "notifications.respect_quiet";
-const DICTATION_BANNERS_KEY: &str = "notifications.dictation_banners";
-const QUIET_HOURS_KEY: &str = "notifications.quiet_hours";
-const LOG_LEVEL_KEY: &str = "diagnostics.log_level";
 const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
-
-fn enabled_key(kind: &str) -> String {
-    format!("notifications.{kind}.enabled")
-}
 
 /// Start file logging (redacted, rolling) and the crash hook.
 pub fn init_logging(dirs: &DataDirs) -> dint_diag::DiagGuard {
     dint_diag::install_panic_hook(dirs.logs(), env!("CARGO_PKG_VERSION"));
     // `diagnostics.log_level` (read-only peek; the store is opened properly later).
-    let level = Store::open_read_only(&dirs.database())
-        .ok()
-        .and_then(|s| s.setting::<String>(LOG_LEVEL_KEY).ok().flatten());
+    let level =
+        Store::open_read_only(&dirs.database()).ok().and_then(|s| s.get(&keys::DIAGNOSTICS_LOG_LEVEL).ok());
     let cfg = dint_diag::LogConfig { default_filter: log_filter(level.as_deref()), ..Default::default() };
     dint_diag::init(&dirs.logs(), cfg)
 }
@@ -96,29 +86,34 @@ struct Ops {
     last_dictation: Mutex<DictationState>,
 }
 
-/// Notification settings from stored values (`get(key)` → JSON value, if stored).
-pub fn settings_from(get: impl Fn(&str) -> Option<Value>) -> NotificationSettings {
+/// Notification settings from the store (key defaults for anything unset).
+pub fn settings_from(store: &Store) -> NotificationSettings {
     let mut s = NotificationSettings::default();
     for key in NotificationKind::KEYS {
-        if let Some(on) = get(&enabled_key(key)).and_then(|v| v.as_bool()) {
-            s.set_enabled(key, on);
+        let k = keys::notification_enabled(key);
+        if store.is_stored(&k).unwrap_or(false) {
+            s.set_enabled(key, store.get_or_default(&k));
         }
     }
-    let flag = |key: &str, default: bool| get(key).and_then(|v| v.as_bool()).unwrap_or(default);
-    s.show_text = flag(SHOW_TEXT_KEY, false);
-    s.respect_quiet = flag(RESPECT_QUIET_KEY, true);
-    s.dictation_banners = flag(DICTATION_BANNERS_KEY, false);
-    s.quiet_hours =
-        get(QUIET_HOURS_KEY).and_then(|v| serde_json::from_value::<QuietHoursDto>(v).ok()).and_then(|q| {
-            (q.start_minute < 1440 && q.end_minute < 1440)
-                .then_some(QuietHours { start_minute: q.start_minute, end_minute: q.end_minute })
-        });
+    s.show_text = store.get_or_default(&keys::NOTIFICATIONS_SHOW_TEXT);
+    s.respect_quiet = store.get_or_default(&keys::NOTIFICATIONS_RESPECT_QUIET);
+    s.dictation_banners = store.get_or_default(&keys::NOTIFICATIONS_DICTATION_BANNERS);
+    s.quiet_hours = store.get_or_default(&keys::NOTIFICATIONS_QUIET_HOURS).and_then(|q| {
+        (q.start_minute < 1440 && q.end_minute < 1440)
+            .then_some(QuietHours { start_minute: q.start_minute, end_minute: q.end_minute })
+    });
     s
 }
 
 fn load_settings(state: &AppState) -> NotificationSettings {
-    let store = state.store();
-    settings_from(|k| store.setting::<Value>(k).ok().flatten())
+    settings_from(&state.store())
+}
+
+/// Re-read `notifications.*` into the running notifier (settings dispatcher).
+pub fn apply_notification_settings(app: &AppHandle) {
+    if let Some(ops) = app.try_state::<Ops>() {
+        ops.notifier.set_settings(load_settings(&app.state::<AppState>()));
+    }
 }
 
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -189,12 +184,8 @@ pub fn on_dictation_status(app: &AppHandle, status: &DictationStatus) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuietHoursDto {
-    pub start_minute: u16,
-    pub end_minute: u16,
-}
+/// `{startMinute, endMinute}`, the stored shape of `notifications.quiet_hours`.
+pub use dint_store::keys::QuietHours as QuietHoursDto;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,13 +234,13 @@ pub async fn set_notification_settings(
         let store = state.store();
         for (key, on) in &settings.enabled {
             if NotificationKind::KEYS.contains(&key.as_str()) {
-                store.set_setting(&enabled_key(key), on)?;
+                store.set(&keys::notification_enabled(key), on)?;
             }
         }
-        store.set_setting(SHOW_TEXT_KEY, &settings.show_text)?;
-        store.set_setting(RESPECT_QUIET_KEY, &settings.respect_quiet)?;
-        store.set_setting(DICTATION_BANNERS_KEY, &settings.dictation_banners)?;
-        store.set_setting(QUIET_HOURS_KEY, &settings.quiet_hours)?;
+        store.set(&keys::NOTIFICATIONS_SHOW_TEXT, &settings.show_text)?;
+        store.set(&keys::NOTIFICATIONS_RESPECT_QUIET, &settings.respect_quiet)?;
+        store.set(&keys::NOTIFICATIONS_DICTATION_BANNERS, &settings.dictation_banners)?;
+        store.set(&keys::NOTIFICATIONS_QUIET_HOURS, &settings.quiet_hours)?;
     }
     let loaded = load_settings(&state);
     if let Some(ops) = app.try_state::<Ops>() {
@@ -453,10 +444,9 @@ pub struct DiagnosticsSettings {
 }
 
 fn diagnostics_settings(store: &Store) -> CmdResult<DiagnosticsSettings> {
-    use dint_store::keys;
     let mut log_level = store.get(&keys::DIAGNOSTICS_LOG_LEVEL)?;
     if !LOG_LEVELS.contains(&log_level.as_str()) {
-        log_level = "info".into();
+        log_level = keys::DIAGNOSTICS_LOG_LEVEL.default_value();
     }
     Ok(DiagnosticsSettings {
         log_level,
@@ -475,7 +465,6 @@ pub async fn set_diagnostics_settings(
     state: State<'_, AppState>,
     settings: DiagnosticsSettings,
 ) -> CmdResult<DiagnosticsSettings> {
-    use dint_store::keys;
     if !LOG_LEVELS.contains(&settings.log_level.as_str()) {
         return Err(CmdError::from("unknown log level"));
     }
@@ -488,13 +477,27 @@ pub async fn set_diagnostics_settings(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
 
+    /// Settings read back from a store holding `pairs` (written through the
+    /// generic typed path, like `set_setting`).
     fn from_map(pairs: &[(&str, Value)]) -> NotificationSettings {
-        let map: HashMap<String, Value> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        settings_from(|k| map.get(k).cloned())
+        let store = Store::open_in_memory().unwrap();
+        for (k, v) in pairs {
+            if let Some(key) = keys::find(k) {
+                store.set_json(key, v.clone()).unwrap();
+            } else if let Some(kind) =
+                k.strip_prefix("notifications.").and_then(|k| k.strip_suffix(".enabled"))
+            {
+                store.set(&keys::notification_enabled(kind), &v.as_bool().unwrap()).unwrap();
+            }
+        }
+        settings_from(&store)
+    }
+
+    #[test]
+    fn notification_kinds_match_the_registry() {
+        assert_eq!(NotificationKind::KEYS, keys::NOTIFICATION_KINDS);
     }
 
     #[test]
@@ -506,7 +509,6 @@ mod tests {
             ("notifications.sync_done.enabled", json!(true)),
             ("notifications.bogus.enabled", json!(false)),
             ("notifications.show_text", json!(true)),
-            ("notifications.respect_quiet", json!("nope")),
             ("notifications.dictation_banners", json!(true)),
             ("notifications.quiet_hours", json!({"startMinute": 1320, "endMinute": 420})),
         ]);

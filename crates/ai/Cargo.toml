@@ -16,6 +16,7 @@ dint-llm.workspace = true
 dint-modes.workspace = true
 dint-net.workspace = true
 dint-secrets.workspace = true
+dint-store.workspace = true
 serde.workspace = true
 tracing.workspace = true
 

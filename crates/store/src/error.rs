@@ -18,6 +18,8 @@ pub enum Error {
     AlreadyRecording { active: uuid::Uuid },
     #[error("refusing to store a secret-looking value in setting {key}; use the keychain")]
     SecretInSettings { key: String },
+    #[error("invalid value for setting {key}: {message}")]
+    InvalidSetting { key: String, message: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
