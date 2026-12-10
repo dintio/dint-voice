@@ -13,22 +13,37 @@ import { VocabularyPage } from "./pages/Vocabulary";
 import { ModesPage } from "./pages/Modes";
 import { SettingsPage } from "./pages/Settings";
 import { followTheme } from "./api/shell";
+import { Brand } from "./components/Brand";
+import { Icon } from "./components/Icon";
+import "./styles/brand.css";
 
 export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "plugins" | "settings";
 
-const PAGES: { id: Page; label: string; icon: string }[] = [
-  { id: "dictations", label: "Dictations", icon: "M4 6h16M4 12h16M4 18h10" },
-  { id: "meetings", label: "Meetings", icon: "M5 5h14v14H5zM5 9h14M9 3v4M15 3v4" },
-  { id: "recordings", label: "Recordings", icon: "M3 6h13v12H3zM16 10l5-3v10l-5-3" },
-  { id: "vocabulary", label: "Vocabulary", icon: "M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11" },
-  { id: "modes", label: "Voice modes", icon: "M4 7h10M4 12h16M4 17h7M17 4v6M14 7h6" },
-  { id: "plugins", label: "Plugins", icon: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" },
+type NavItem = { id: Page; label: string };
+
+// Sidebar groups: daily capture first, then customisation; settings sits in the footer.
+const NAV_GROUPS: { id: string; label: string; items: NavItem[] }[] = [
   {
-    id: "settings",
-    label: "Settings",
-    icon: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1",
+    id: "capture",
+    label: "Capture",
+    items: [
+      { id: "dictations", label: "Dictations" },
+      { id: "meetings", label: "Meetings" },
+      { id: "recordings", label: "Recordings" },
+    ],
+  },
+  {
+    id: "customize",
+    label: "Customize",
+    items: [
+      { id: "vocabulary", label: "Vocabulary" },
+      { id: "modes", label: "Voice modes" },
+      { id: "plugins", label: "Plugins" },
+    ],
   },
 ];
+const SETTINGS_ITEM: NavItem = { id: "settings", label: "Settings" };
+const PAGES: NavItem[] = [...NAV_GROUPS.flatMap((g) => g.items), SETTINGS_ITEM];
 
 export function App({ initialPage = "dictations", standalone = false }: { initialPage?: Page; standalone?: boolean }) {
   const [page, setPage] = useState<Page>(initialPage);
@@ -76,28 +91,41 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
   return (
     <OnboardingGate>
     <div className="app">
-      <nav className="sidebar">
-        <div className="brand">
-          <svg viewBox="0 0 24 24" className="brand-icon" aria-hidden>
-            <rect x="9" y="3" width="6" height="11" rx="3" />
-            <path d="M5 11a7 7 0 0 0 14 0M12 18v3" fill="none" />
-          </svg>
-          <span>Dint Voice</span>
+      <nav className="sidebar" aria-label="Main">
+        <div className="brand brand-lockup">
+          <Brand variant="logo" size={22} title={null} className="brand-lockup-logo" />
+          <span className="brand-lockup-product" aria-hidden>
+            Voice
+          </span>
+          <span className="sr-only">Dint Voice</span>
         </div>
-        <ul>
-          {PAGES.map((p) => (
-            <li key={p.id}>
-              <button className={page === p.id ? "nav active" : "nav"} onClick={() => setPage(p.id)}>
-                <svg viewBox="0 0 24 24" aria-hidden>
-                  <path d={p.icon} />
-                </svg>
-                {p.label}
-                {p.id === "settings" && updater.state.phase === "available" && <span className="dot" />}
-              </button>
-            </li>
+        <div className="nav-groups">
+          {NAV_GROUPS.map((g) => (
+            <div key={g.id} className="nav-group">
+              <div className="nav-group-label" id={`nav-group-${g.id}`}>
+                {g.label}
+              </div>
+              <ul aria-labelledby={`nav-group-${g.id}`}>
+                {g.items.map((p) => (
+                  <li key={p.id}>
+                    <NavButton item={p} active={page === p.id} onSelect={setPage} />
+                  </li>
+                ))}
+              </ul>
+            </div>
           ))}
-        </ul>
+        </div>
         <div className="sidebar-footer">
+          <ul className="nav-footer-list">
+            <li>
+              <NavButton
+                item={SETTINGS_ITEM}
+                active={page === "settings"}
+                onSelect={setPage}
+                badge={updater.state.phase === "available" ? "Update available" : undefined}
+              />
+            </li>
+          </ul>
           <StatusPill />
           <div className="version">{info ? `v${info.version}` : ""}</div>
         </div>
@@ -114,5 +142,35 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
       </main>
     </div>
     </OnboardingGate>
+  );
+}
+
+function NavButton({
+  item,
+  active,
+  onSelect,
+  badge,
+}: {
+  item: NavItem;
+  active: boolean;
+  onSelect: (p: Page) => void;
+  /** Accessible text for the attention dot; the dot is shown when set. */
+  badge?: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={active ? "nav active" : "nav"}
+      aria-current={active ? "page" : undefined}
+      onClick={() => onSelect(item.id)}
+    >
+      <Icon name={item.id} />
+      {item.label}
+      {badge && (
+        <span className="dot">
+          <span className="sr-only">{badge}</span>
+        </span>
+      )}
+    </button>
   );
 }

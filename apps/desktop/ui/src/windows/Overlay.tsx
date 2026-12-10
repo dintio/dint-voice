@@ -60,11 +60,11 @@ export function OverlayWindow() {
   const balloon = view?.balloon;
 
   return (
-    <div className={`overlay-root ${visible ? "shown" : ""}`}>
+    <div className={`overlay-root ${visible ? "shown" : ""} ${balloon ? "has-balloon" : ""}`}>
       <div className={`overlay-pill state-${state}`} role="status" aria-live="polite">
         <span className={`overlay-icon icon-${view?.icon ?? "none"}`} aria-hidden />
         {showMeter ? (
-          <div className="overlay-meter" aria-label="Input level">
+          <div className="overlay-meter" role="img" aria-label="Input level">
             {levels.map((l, i) => (
               <span key={i} style={{ transform: `scaleY(${Math.max(0.08, l)})` }} />
             ))}
@@ -77,8 +77,16 @@ export function OverlayWindow() {
         {buttons.length > 0 && (
           <div className="overlay-buttons">
             {state === "listening" && (
-              <button className="overlay-btn" title="Cancel (Esc)" onClick={() => act("cancel")}>
-                ✕
+              <button
+                type="button"
+                className="overlay-btn icon"
+                title="Cancel (Esc)"
+                aria-label="Cancel"
+                onClick={() => act("cancel")}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden focusable="false">
+                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                </svg>
               </button>
             )}
             {buttons
@@ -86,6 +94,7 @@ export function OverlayWindow() {
               .map((b) => (
                 <button
                   key={b}
+                  type="button"
                   className={`overlay-btn ${b === "stop" || b === "stop_meeting" ? "stop" : ""}`}
                   onClick={() => act(b)}
                   title={BUTTON_LABEL[b]}
@@ -98,10 +107,11 @@ export function OverlayWindow() {
         )}
       </div>
       {balloon && (
-        <div className={`overlay-balloon style-${balloon.style}`}>
-          {balloon.original && <s className="muted">{balloon.original}</s>} <span>{balloon.text}</span>
+        <div className={`overlay-balloon style-${balloon.style}`} role="status" aria-live="polite">
+          {balloon.original && <s className="overlay-balloon-original">{balloon.original}</s>}
+          <span className="overlay-balloon-text">{balloon.text}</span>
           {balloon.buttons.map((b) => (
-            <button key={b} className="overlay-btn" onClick={() => act(b)}>
+            <button key={b} type="button" className="overlay-btn" onClick={() => act(b)}>
               {BUTTON_LABEL[b]}
             </button>
           ))}

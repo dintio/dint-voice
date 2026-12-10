@@ -1,4 +1,6 @@
-/* First-run setup wizard (onboarding/Onboarding.tsx). */
+/* First-run setup wizard (onboarding/Onboarding.tsx).
+ * Quiet, premium: ivory / charcoal surfaces, emerald-teal accent, 12px cards,
+ * one centred column with generous spacing. Tokens come from styles.css. */
 
 .onb-loading {
   height: 100%;
@@ -6,29 +8,41 @@
 }
 
 .onb {
+  --onb-col: 600px;
+  --onb-ink: var(--accent-ink, var(--accent));
+  --onb-r: var(--radius-lg, 12px);
+  --onb-ease: var(--ease, cubic-bezier(0.2, 0, 0, 1));
   height: 100%;
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--bg);
+  color: var(--fg);
 }
 
+/* --- header / footer --------------------------------------------------- */
 .onb-head,
 .onb-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 14px 24px;
+  padding: 14px 28px;
+  min-width: 0;
 }
 .onb-head {
-  border-bottom: 1px solid var(--border);
   -webkit-app-region: drag;
+  border-bottom: 1px solid var(--border);
 }
 .onb-head button {
   -webkit-app-region: no-drag;
 }
 .onb-foot {
   border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+.onb-foot .btn {
+  min-height: 34px;
+  padding-inline: 16px;
 }
 .onb-foot-right {
   display: flex;
@@ -38,118 +52,299 @@
 .onb-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  min-width: 150px;
   font-weight: 600;
-  min-width: 140px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 .onb-logo {
-  color: var(--accent);
-  font-size: 18px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--active);
+}
+.onb-logo .brand-svg {
+  /* Brand (components/Brand) sets its own size and --brand-mark colour. */
+  display: block;
 }
 
+/* Step dots */
 .onb-dots {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 .onb-dot {
-  width: 10px;
-  height: 10px;
+  display: block;
+  width: 8px;
+  height: 8px;
   padding: 0;
-  border-radius: 50%;
-  border: 1px solid var(--border);
-  background: var(--border);
+  border-radius: 999px;
+  border: 0;
+  background: var(--border-strong, var(--border));
   cursor: pointer;
   transition:
-    width 0.2s,
-    background 0.2s;
+    width var(--dur, 180ms) var(--onb-ease),
+    background var(--dur, 180ms) var(--onb-ease);
+}
+/* Larger invisible hit target without changing the visual size. */
+.onb-dots li {
+  display: grid;
+  place-items: center;
+  min-height: 20px;
+}
+.onb-dot:hover:not(:disabled) {
+  background: var(--muted);
 }
 .onb-dot.done {
   background: var(--accent);
-  border-color: var(--accent);
-  opacity: 0.55;
 }
 .onb-dot.current {
-  width: 26px;
-  border-radius: 5px;
+  width: 22px;
   background: var(--accent);
-  border-color: var(--accent);
 }
 .onb-dot:disabled {
   cursor: default;
+  opacity: 0.6;
+}
+.onb-dot:focus-visible {
+  outline: 2px solid var(--onb-ink);
+  outline-offset: 3px;
 }
 
+/* --- body -------------------------------------------------------------- */
 .onb-body {
   overflow-y: auto;
-  padding: 28px 24px 24px;
-  animation: onb-in 0.18s ease-out;
+  padding: 40px 28px 40px;
+  scrollbar-gutter: stable both-edges;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .onb-body {
+    animation: onb-in var(--dur, 180ms) var(--onb-ease);
+  }
 }
 @keyframes onb-in {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(6px);
   }
 }
+
+.onb-step-label {
+  max-width: var(--onb-col);
+  margin: 0 auto 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.onb-step-name {
+  color: var(--onb-ink);
+}
+.onb-progress {
+  max-width: var(--onb-col);
+  height: 2px;
+  margin: 0 auto 28px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.onb-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transition: width 280ms var(--onb-ease);
+}
+
 .onb-step {
-  max-width: 640px;
+  max-width: var(--onb-col);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-.onb-step-label {
-  max-width: 640px;
-  margin: 0 auto 6px;
-  color: var(--muted);
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  gap: 18px;
 }
 .onb-step h1 {
   margin: 0;
-  font-size: 24px;
+  font-size: 26px;
   font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 .onb-lead {
-  margin: 0;
+  margin: -6px 0 4px;
   color: var(--muted);
   font-size: 15px;
+  line-height: 1.55;
+  max-width: 54ch;
+}
+.onb-pending {
+  max-width: var(--onb-col);
+  margin: 0 auto;
+}
+.onb-error {
+  max-width: var(--onb-col);
+  margin: 12px auto 0;
+  padding: 8px 12px;
+  border-radius: var(--radius, 8px);
+  background: var(--danger-soft, transparent);
+  overflow-wrap: anywhere;
+}
+.onb-step .onb-error {
+  margin: 0;
 }
 
+/* Cards inside the wizard use the larger radius and more air. */
+.onb .card {
+  border-radius: var(--onb-r);
+  padding: 16px 18px;
+  gap: 12px;
+}
+.onb-settings {
+  gap: 0;
+  padding-block: 4px;
+}
+.onb-settings > .onb-row {
+  padding-block: 12px;
+}
+.onb-settings > .onb-row + .onb-row,
+.onb-settings > .onb-row + .small + .onb-row {
+  border-top: 1px solid var(--border);
+}
+.onb-settings > .btn-row {
+  padding-block: 4px 12px;
+}
+.onb-settings > .small {
+  padding-bottom: 10px;
+}
+.onb-row {
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.onb-row > :first-child {
+  min-width: 0;
+}
+.onb-row select,
+.onb-row input:not([type="checkbox"]) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Icons */
+.onb-icon {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* --- welcome ----------------------------------------------------------- */
 .onb-features {
+  list-style: none;
   margin: 0;
-  padding-left: 20px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.onb-features li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  line-height: 1.5;
+}
+.onb-feature-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-top: -1px;
+  border-radius: 50%;
+  background: var(--active);
+  color: var(--onb-ink);
+}
+.onb-feature-icon .onb-icon {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.4;
+}
+.onb .onb-privacy {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 14px;
+  border-color: var(--accent);
+  background: var(--card);
+}
+.onb-privacy > div {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
-.onb-privacy {
-  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+.onb-privacy p {
+  color: var(--muted);
+}
+.onb-privacy-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--active);
+  color: var(--onb-ink);
 }
 
 /* Segmented control */
 .onb-seg {
   display: inline-flex;
+  flex: none;
+  padding: 3px;
+  gap: 2px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow: hidden;
+  border-radius: 10px;
+  background: var(--surface-sunken, var(--hover));
 }
 .onb-seg button {
   border: 0;
+  border-radius: 7px;
   background: transparent;
-  color: var(--fg);
-  padding: 5px 12px;
+  color: var(--muted);
+  padding: 5px 14px;
   font: inherit;
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--dur-fast, 120ms) var(--onb-ease),
+    color var(--dur-fast, 120ms) var(--onb-ease);
 }
-.onb-seg button + button {
-  border-left: 1px solid var(--border);
+.onb-seg button:hover:not(.on) {
+  color: var(--fg);
 }
 .onb-seg button.on {
-  background: var(--accent);
-  color: var(--accent-fg);
+  background: var(--card);
+  color: var(--fg);
+  box-shadow:
+    var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.08)),
+    0 0 0 1px var(--border);
 }
 
 /* App language: device languages as quick buttons + a picker with every language */
@@ -164,42 +359,68 @@
   gap: 8px;
 }
 
-/* Permissions */
+/* --- permissions ------------------------------------------------------- */
 .onb-perms {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
-.onb-perm {
+.onb .onb-perm {
   flex-direction: row;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
 }
-.onb-perm.granted {
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+.onb .onb-perm.granted {
+  border-color: var(--ok);
 }
 .onb-perm-icon {
-  font-size: 22px;
-  width: 32px;
-  text-align: center;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface-sunken, var(--hover));
+  color: var(--muted);
+}
+.onb-perm.granted .onb-perm-icon {
+  background: var(--ok-soft, var(--hover));
+  color: var(--ok);
 }
 .onb-perm-text {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .onb-perm-actions {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
+  gap: 8px;
+  flex: none;
 }
 .onb-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
+.onb-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
 .onb-state.granted {
   color: var(--ok);
+}
+.onb-state.granted::before {
+  display: none;
 }
 .onb-state.denied {
   color: var(--danger);
@@ -210,11 +431,15 @@
 .onb-state.unsupported {
   color: var(--muted);
 }
-.onb-note.warn {
+.onb .onb-note p {
+  color: var(--muted);
+}
+.onb .onb-note.warn {
   border-color: var(--warn);
+  background: var(--warn-soft);
 }
 
-/* Language chips */
+/* --- languages --------------------------------------------------------- */
 .onb-chips {
   display: flex;
   flex-wrap: wrap;
@@ -225,29 +450,45 @@
   background: var(--card);
   color: var(--fg);
   border-radius: 999px;
-  padding: 6px 14px;
+  padding: 7px 16px;
   font: inherit;
+  font-size: 13.5px;
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) var(--onb-ease),
+    border-color var(--dur-fast, 120ms) var(--onb-ease);
 }
 .onb-chip:hover {
   background: var(--hover);
+  border-color: var(--border-strong, var(--border));
 }
 .onb-chip.on {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
 }
+.onb-chip.on:hover {
+  background: var(--accent-hover, var(--accent));
+}
 .onb-chip.more {
   border-style: dashed;
   color: var(--muted);
+  background: transparent;
 }
 
-/* Models */
-.onb-model.recommended {
+/* --- models ------------------------------------------------------------ */
+.onb .onb-model.recommended {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--active);
+}
+.onb-model .card-head > div:first-child {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 .onb-model.dim {
-  opacity: 0.7;
+  opacity: 0.72;
 }
 .onb-model-actions {
   flex-shrink: 0;
@@ -264,69 +505,91 @@
   flex-shrink: 0;
 }
 .onb-others summary {
-  cursor: pointer;
   color: var(--muted);
-  margin-bottom: 8px;
+  margin-bottom: 10px;
+  padding: 4px 0;
+}
+.onb-others summary:hover {
+  color: var(--fg);
 }
 .onb-model-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .link {
   border: 0;
   background: none;
   padding: 0;
-  color: var(--accent);
+  color: var(--onb-ink, var(--accent-ink, var(--accent)));
   font: inherit;
   cursor: pointer;
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .ok-text {
   color: var(--ok);
 }
 
-/* AI options */
+/* --- AI ---------------------------------------------------------------- */
 .onb-options {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }
-.onb-option {
+.onb .onb-option {
   text-align: left;
   font: inherit;
   color: var(--fg);
   cursor: pointer;
+  gap: 4px;
+  transition:
+    border-color var(--dur-fast, 120ms) var(--onb-ease),
+    background var(--dur-fast, 120ms) var(--onb-ease);
 }
-.onb-option.on {
+.onb .onb-option:hover {
+  border-color: var(--border-strong, var(--border));
+}
+.onb .onb-option.on {
   border-color: var(--accent);
   background: var(--active);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
-/* Done */
+/* --- done -------------------------------------------------------------- */
 .onb-test {
   width: 100%;
+  min-height: 110px;
   resize: vertical;
-  padding: 10px 12px;
+  padding: 14px 16px;
   font: inherit;
   font-size: 15px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  line-height: 1.55;
+  border: 1px solid var(--control-border, var(--border-strong, var(--border)));
+  border-radius: var(--onb-r);
   background: var(--card);
   color: var(--fg);
+  box-shadow: var(--shadow-sm, none);
+}
+.onb-test::placeholder {
+  color: var(--faint, var(--muted));
 }
 .onb-test:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus, var(--active));
 }
 .onb-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  position: relative;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
 }
 .onb-status .dot {
+  flex: none;
+  margin: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -334,7 +597,11 @@
 }
 .onb-status.recording .dot {
   background: var(--danger);
-  animation: onb-pulse 1s infinite;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .onb-status.recording .dot {
+    animation: onb-pulse 1.2s ease-in-out infinite;
+  }
 }
 .onb-status.transcribing .dot {
   background: var(--warn);
@@ -351,7 +618,7 @@
   max-width: 80px;
   border-radius: 2px;
   background: var(--accent);
-  transition: width 0.1s;
+  transition: width 0.1s linear;
 }
 @keyframes onb-pulse {
   50% {
@@ -361,13 +628,79 @@
 .onb-tips {
   margin: 0;
   padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
 }
 
+/* --- small windows ----------------------------------------------------- */
 @media (max-width: 620px) {
+  .onb-head,
+  .onb-foot {
+    padding-inline: 18px;
+  }
+  .onb-body {
+    padding: 28px 18px;
+  }
   .onb-options {
     grid-template-columns: 1fr;
   }
   .onb-brand {
     min-width: 0;
+  }
+  .onb-brand-name {
+    display: none;
+  }
+  .onb .onb-perm {
+    flex-wrap: wrap;
+  }
+  .onb-perm-actions {
+    align-items: flex-start;
+    width: 100%;
+    padding-left: 52px;
+  }
+}
+
+/* --- softer tints where color-mix() is supported ------------------------
+ * color-mix() needs Safari 16.2+ (macOS 13 ships 16.0). A var()-based color-mix() fails at
+ * computed-value time and would reset the property (border -> currentColor), so the solid
+ * values above are the fallbacks and the mixes are gated here. Keep order: after the base rules. */
+@supports (color: color-mix(in srgb, red 50%, blue)) {
+  .onb-foot {
+    background: color-mix(in srgb, var(--bg) 70%, var(--card));
+  }
+  .onb-dot.done {
+    background: color-mix(in srgb, var(--accent) 50%, var(--border));
+  }
+  .onb .onb-privacy {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+    background: color-mix(in srgb, var(--accent) 5%, var(--card));
+  }
+  .onb .onb-perm.granted {
+    border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
+  }
+  .onb .onb-note.warn {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+    background: color-mix(in srgb, var(--warn) 6%, var(--card));
+  }
+  .onb .onb-model.recommended {
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .onb .onb-option.on {
+    background: color-mix(in srgb, var(--accent) 7%, var(--card));
+  }
+}
+
+/* --- reduced motion ---------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .onb-dot,
+  .onb-progress span,
+  .onb-seg button,
+  .onb-chip,
+  .onb .onb-option,
+  .onb-level {
+    transition: none;
   }
 }

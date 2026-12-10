@@ -24,6 +24,8 @@ import {
   WelcomeStep,
   type StepProps,
 } from "./Steps";
+import { Brand } from "../components/Brand";
+import "../styles/brand.css";
 import "../styles/onboarding.css";
 
 interface StepDef {
@@ -131,9 +133,9 @@ function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: Onb
         <header className="onb-head">
           <div className="onb-brand">
             <span className="onb-logo" aria-hidden>
-              ◉
+              <Brand size={20} title={null} />
             </span>
-            {t("appName")}
+            <span className="onb-brand-name">{t("appName")}</span>
           </div>
           <ol className="onb-dots" aria-label={t("stepOf", { n: step + 1, total: STEPS.length })}>
             {STEPS.map((s, i) => (
@@ -158,14 +160,23 @@ function Wizard({ initial, onDone }: { initial: OnboardingState; onDone: (s: Onb
 
         <main className="onb-body" key={step}>
           <div className="onb-step-label">
-            {t("stepOf", { n: step + 1, total: STEPS.length })} · {t(def.key)}
+            <span>{t("stepOf", { n: step + 1, total: STEPS.length })}</span>
+            <span aria-hidden>·</span>
+            <span className="onb-step-name">{t(def.key)}</span>
+          </div>
+          <div className="onb-progress" aria-hidden>
+            <span style={{ width: `${((step + 1) / STEPS.length) * 100}%` }} />
           </div>
           <def.Component {...props} />
-          {error && <div className="error-text">{error}</div>}
+          {error && (
+            <div className="onb-error error-text" role="alert">
+              {error}
+            </div>
+          )}
         </main>
 
         <footer className="onb-foot">
-          <button type="button" className="btn" disabled={step === 0} onClick={() => go(step - 1)}>
+          <button type="button" className="btn onb-back" disabled={step === 0} onClick={() => go(step - 1)}>
             {t("back")}
           </button>
           {def.Component !== ModelsStep && <BackgroundDownload />}

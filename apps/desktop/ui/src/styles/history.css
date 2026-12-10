@@ -1,35 +1,54 @@
 /* dictation history */
 .history-filters {
   display: flex;
-  gap: 8px;
+  gap: var(--space-2);
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  align-items: center;
 }
 .history-filters select,
 .history-filters input[type="date"] {
   font: inherit;
+  font-size: 13px;
+  min-height: 30px;
+}
+.history-filters select {
+  max-width: 180px;
 }
 .history-edit {
   font: inherit;
   width: 100%;
   box-sizing: border-box;
-  min-height: 80px;
+  min-height: 88px;
   resize: vertical;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
-  background: transparent;
-  color: inherit;
+  padding: 8px 12px;
+  line-height: 1.55;
+  border-radius: var(--radius);
+  border: 1px solid var(--control-border, var(--border-strong));
+  background: var(--card);
+  color: var(--fg);
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+.history-edit:focus-visible {
+  outline: none;
+  border-color: var(--accent-ink);
+  box-shadow: 0 0 0 3px var(--focus);
 }
 .history-versions {
-  margin-top: 6px;
+  margin-top: var(--space-2);
+  padding: 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-sunken);
+  border-radius: 0 var(--radius) var(--radius) 0;
 }
 .history-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 8px;
+  gap: var(--space-3);
+  padding-top: 2px;
 }
