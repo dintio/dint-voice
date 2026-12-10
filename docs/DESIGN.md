@@ -2,13 +2,12 @@
 
 ## The mark
 
-The Dint mark is a **sound stamp**: a soft scalloped badge (10 lobes) with a geometric lowercase **d** knocked out of it. The d's bowl carries a **three-bar voice waveform**, left in the stamp colour.
+The Dint mark is a **sound stamp**: a soft scalloped badge (10 lobes) with a **three-bar voice waveform** knocked out of it.
 
-- **Why a d:** the name is short and the letter is distinctive; a monogram stays legible at 16 px (tray, favicon) where a full wordmark cannot.
-- **Why a waveform:** it says "voice" without the generic microphone every dictation app uses. The d is negative space and the bars stay in the stamp colour, so the mark is a single solid shape and works in one colour.
-- **Why a stamp:** a closed, friendly silhouette reads as an app badge at every size and gives the small d a solid ground.
-- **Construction (48-unit grid):** stamp outline `r = 20.2 · (1 + 0.055 · cos 10θ)` around `(24, 24)`, smoothed through 40 samples; the d below is drawn on its own 48 grid and placed at 60 % scale centred on the stamp. d: bowl circle `r=14` centred at `(22.5, 28)`; stem `8 × 36` with fully rounded ends at `x=30.75`; three cut-out bars `3` wide with `1.5` radius, heights `7 / 14 / 9` (an asymmetric, speech-like rhythm, not an equaliser).
-- **Wordmark:** "int" is drawn as rounded `8`-unit strokes on the same grid, so letters and mark share stroke weight and terminals. The tittle of the i is forest green and echoes the mark. The product name ("Voice") is set in the system UI font next to the logo, never drawn into it.
+- **Why a waveform:** it says "voice" without the generic microphone every dictation app uses. The bars are negative space, so the mark is a single solid shape and works in one colour.
+- **Why a stamp:** a closed, friendly silhouette reads as an app badge at every size and gives the small bars a solid ground.
+- **Construction (48-unit grid):** stamp outline `r = 20.2 · (1 + 0.055 · cos 10θ)` around `(24, 24)`, smoothed through 40 samples. Three cut-out bars `3.2` wide with fully rounded ends (`1.6` radius), left edges at `x = 16 / 22.4 / 28.8` (group centred on `x = 24`); heights `9 / 16 / 7.6`, vertically centred on `y = 24` (an asymmetric, speech-like rhythm, not an equaliser).
+- **Wordmark:** "dint" is drawn as rounded `8`-unit strokes on the same grid (logo viewBox `152 × 48`), so letters and mark share stroke weight and terminals. The tittle of the i is forest green and echoes the mark. The product name ("Voice") is set in the system UI font next to the logo, never drawn into it.
 
 ## Palette
 
@@ -45,13 +44,13 @@ pnpm tauri icon apps/desktop/ui/public/brand/dint-app-icon.svg -o /tmp/dint-icon
 
 Only the existing desktop files are replaced; `tauri.conf.json` is unchanged.
 
-Tray: on macOS the tray uses `icons/tray-template.png`, a transparent 44×44 (22 pt @2x) render of the monochrome mark, as a template image (alpha only, tinted by the menu bar), so it shows the stamp with the "d" knocked out instead of a rounded square. Windows and Linux use the full-colour `icons/32x32.png`. Regenerate the template with:
+Tray: on macOS the tray uses `icons/tray-template.png`, a transparent 44×44 (22 pt @2x) render of the monochrome mark, as a template image (alpha only, tinted by the menu bar), so it shows the stamp with the waveform knocked out instead of a rounded square. Windows and Linux use the full-colour `icons/32x32.png`. Regenerate the template with:
 
 ```sh
 rsvg-convert -w 44 -h 44 apps/desktop/ui/public/brand/dint-mark-mono.svg -o apps/desktop/icons/tray-template.png
 ```
 
-A unit test in `apps/desktop/src/tray.rs` checks it stays transparent, with the stamp, the knocked-out d and the waveform bar in place.
+A unit test in `apps/desktop/src/tray.rs` checks it stays transparent, with the stamp and the three knocked-out waveform bars in place.
 
 ## In code
 
@@ -61,6 +60,6 @@ A unit test in `apps/desktop/src/tray.rs` checks it stays transparent, with the 
 
 ## Don'ts
 
-- Don't add a microphone, outline, or drop shadow to the mark; don't recolour the waveform bars or the knocked-out d.
+- Don't add a microphone, outline, or drop shadow to the mark; don't recolour or fill in the knocked-out waveform bars.
 - Don't set "dint" in a font: use the SVG / `Brand` component.
 - Keep clear space of at least the stem width (8 units) around the mark.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <title>Dint app icon</title>
-  <defs><mask id="dint-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48"><rect width="48" height="48" fill="#fff"/><g transform="translate(24 24) scale(0.6) translate(-23.6 -24)"><g fill="#000"><circle cx="22.5" cy="28" r="14"/><rect x="30.75" y="6" width="8" height="36" rx="4"/></g><g fill="#fff"><rect x="15" y="24.5" width="3" height="7" rx="1.5"/><rect x="21" y="21" width="3" height="14" rx="1.5"/><rect x="27" y="23.5" width="3" height="9" rx="1.5"/></g></g></mask></defs>
+  <defs><mask id="dint-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="48" height="48"><rect width="48" height="48" fill="#fff"/><g fill="#000"><rect x="16" y="19.5" width="3.2" height="9" rx="1.6"/><rect x="22.4" y="16" width="3.2" height="16" rx="1.6"/><rect x="28.8" y="20.2" width="3.2" height="7.6" rx="1.6"/></g></mask></defs>
   <rect x="100" y="100" width="824" height="824" rx="185" fill="#f7f4ec"/>
   <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#1b1d1c" stroke-opacity="0.08"/>
   <g transform="translate(512 512) scale(14) translate(-24 -24)">

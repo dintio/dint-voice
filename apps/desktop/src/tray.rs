@@ -74,7 +74,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Monochrome Dint "d" (public/brand/dint-mark-mono.svg rendered to 44x44,
+/// Monochrome Dint stamp (public/brand/dint-mark-mono.svg rendered to 44x44,
 /// i.e. 22 pt @2x). Only the alpha channel matters: macOS draws template
 /// images in the menu-bar colour.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -327,7 +327,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_template_is_transparent_d_silhouette() {
+    fn tray_template_is_transparent_stamp_silhouette() {
         let img = tauri::image::Image::from_bytes(TRAY_TEMPLATE_PNG).expect("tray template decodes");
         let (w, h) = (img.width() as usize, img.height() as usize);
         assert_eq!((w, h), (44, 44));
@@ -342,13 +342,13 @@ mod tests {
         for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
             assert_eq!(rgba[(y * w + x) * 4 + 3], 0, "corner ({x},{y}) must be transparent");
         }
-        // The stamp: opaque scalloped disc with the d knocked out (the d sits at 60%
-        // scale around the centre); the waveform bars stay opaque inside the d.
+        // The stamp: opaque scalloped disc with three waveform bars knocked out.
         assert!(alpha(24.0, 6.0) > 200, "stamp top");
-        assert!(alpha(12.0, 12.0) > 200, "stamp body, above the bowl");
-        assert_eq!(alpha(16.5, 26.5), 0, "bowl is knocked out");
-        assert_eq!(alpha(30.7, 16.0), 0, "stem is knocked out");
-        assert!(alpha(23.4, 26.4) > 200, "middle waveform bar stays");
+        assert!(alpha(12.0, 12.0) > 200, "stamp body");
+        assert!(alpha(21.0, 24.0) > 200, "stamp between the bars");
+        assert!(alpha(17.6, 24.0) < 60, "left bar is knocked out");
+        assert!(alpha(24.0, 24.0) < 60, "middle bar is knocked out");
+        assert!(alpha(30.4, 24.0) < 60, "right bar is knocked out");
         // A meaningful silhouette: neither almost empty nor a near-solid block.
         let opaque = rgba.iter().skip(3).step_by(4).filter(|&&a| a > 128).count();
         let share = opaque as f32 / (w * h) as f32;
