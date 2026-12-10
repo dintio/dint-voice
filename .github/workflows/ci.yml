@@ -2,11 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, development]
   pull_request:
+  merge_group:
 
 # Pull requests: a new push cancels the previous run for that PR.
-# Pushes to main: one group per commit, so they are never cancelled.
+# Pushes to main/development: one group per commit, so they are never cancelled.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -71,4 +72,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
+
+  # The single required status check for branch protection: green only when
+  # every OS job passed, so the matrix can change without touching the rules.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All CI jobs passed
+        run: test "${{ needs.check.result }}" = success

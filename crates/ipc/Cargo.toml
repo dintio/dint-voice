@@ -27,6 +27,8 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+# CancelIoEx: deadlines on named pipes, which have no I/O timeouts.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO"] }
 
 [features]
 # Exposes `dint_ipc::api::fake::FakeApi` for tests in other crates.

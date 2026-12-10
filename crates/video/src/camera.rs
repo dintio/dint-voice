@@ -601,7 +601,8 @@ impl TrackWriter for CameraTrackWriter {
         self.clock.now_ns().saturating_sub(self.started_ns)
     }
     fn sync(&mut self) -> io::Result<()> {
-        match std::fs::File::open(&self.part) {
+        // Write access: Windows cannot flush a read-only handle.
+        match std::fs::OpenOptions::new().write(true).open(&self.part) {
             Ok(f) => f.sync_all(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
