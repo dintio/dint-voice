@@ -275,15 +275,6 @@ pub fn stop(app: &AppHandle) -> Result<(), String> {
         .map_err(crate::recording::message)
 }
 
-/// Stop a running camera recording at shutdown; no-op when idle.
-pub fn stop_if_recording(app: &AppHandle) {
-    if let Err(e) = crate::recording::controller(app).stop(Some(Kind::Camera), StopReason::Shutdown)
-        && e.kind != dint_recording::ErrorKind::NotActive
-    {
-        tracing::warn!("stopping camera recording at shutdown: {e}");
-    }
-}
-
 /// Open the macOS camera privacy pane.
 pub fn open_permission(app: &AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt as _;

@@ -624,7 +624,8 @@ fn session_end_classifies() {
     let mut cfg = SessionConfig::new("r", rig.dir.path().join("a"), rig.dir.path().join("lock"));
     cfg.sample_rate = 1000;
     let tracks = vec![TrackSpec::new(CoreTrack::Microphone, "mic", Arc::new(rig.mic.clone()))];
-    let mut s = RecordingSession::new(cfg, tracks, Arc::new(rig.clock.clone())).unwrap();
+    let mut s = RecordingSession::new(cfg.clone(), tracks.clone(), Arc::new(rig.clock.clone())).unwrap();
+    assert!(matches!(session_end(&s), SessionEnd::Aborted { code: "E_STATE", .. }), "idle = ended");
     s.start().unwrap();
     assert_eq!(session_end(&s), SessionEnd::Running);
     rig.clock.advance_ms(10);

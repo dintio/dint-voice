@@ -76,6 +76,22 @@ pub fn is_active_recording(app: &AppHandle, id: &str) -> bool {
         .is_some_and(|r| r.to_string() == id)
 }
 
+/// Upper bound for the shutdown wait on mux / video rows.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Shutdown participant: stop whatever records with `StopReason::Shutdown`
+/// and wait (bounded) for its post-processing.
+pub fn shutdown(app: &AppHandle) {
+    let Some(r) = app.try_state::<Recordings>() else { return };
+    let report = r.0.shutdown(SHUTDOWN_WAIT);
+    if report.stopped.is_some() || !report.drained {
+        tracing::info!(?report, "recordings stopped at shutdown");
+    }
+    if !report.drained {
+        tracing::warn!("recording post-processing did not finish within {SHUTDOWN_WAIT:?}");
+    }
+}
+
 /// Command error text for a controller error.
 pub fn message(e: RecordingError) -> String {
     e.message

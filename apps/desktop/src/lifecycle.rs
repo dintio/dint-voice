@@ -44,8 +44,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app = app.clone();
-        coordinator.register(FnParticipant::new("screen", order::RECORDING, move |_| {
-            crate::meetings::screen::stop_if_recording(&app);
+        coordinator.register(FnParticipant::new("recording", order::RECORDING, move |_| {
+            crate::recording::shutdown(&app);
             Ok(())
         }));
     }
