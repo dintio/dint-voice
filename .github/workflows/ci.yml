@@ -72,7 +72,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   # The single required status check for branch protection: green only when
   # every OS job passed, so the matrix can change without touching the rules.
