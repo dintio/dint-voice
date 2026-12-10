@@ -567,6 +567,59 @@ fn start_finishing_after_shutdown_is_cancelled() {
     c3.abort(None).unwrap();
 }
 
+/// `view()` (start guard, notify, tray) must answer while the session lock
+/// is held, e.g. by the status thread inside a slow kind poll.
+#[test]
+fn view_never_waits_on_the_session_lock() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    c.start(rig.kind(Kind::Camera, &Journal::default())).unwrap();
+    let session = {
+        let st = lock(&c.inner.state);
+        match st.entry.as_ref() {
+            Some(Entry { slot: Slot::Active(l), .. }) => l.session.clone(),
+            _ => panic!("not active"),
+        }
+    };
+    let held = lock(&session);
+    let (tx, rx) = mpsc::channel();
+    let c2 = c.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send((c2.view().map(|v| v.kind), c2.is_active(), c2.active_kind()));
+    });
+    let got = rx.recv_timeout(Duration::from_secs(2)).expect("view() blocked on the session lock");
+    assert_eq!(got, (Some(Kind::Camera), true, Some(Kind::Camera)));
+    drop(held);
+    c.abort(None).unwrap();
+}
+
+/// The sink may read the controller (like the app's `notify`) while a
+/// recording is aborted: no controller lock is held across emits.
+#[test]
+fn sink_can_query_the_controller_during_abort() {
+    let rig = Rig::new();
+    let c = rig.controller();
+    let seen = Arc::new(AtomicUsize::new(0));
+    {
+        let (c2, seen) = (c.clone(), seen.clone());
+        c.set_sink(Arc::new(move |e| {
+            if matches!(e, SessionEvent::Status { .. } | SessionEvent::Changed { .. }) {
+                let _ = c2.view();
+                let _ = c2.status(Kind::Camera);
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    c.start(rig.kind(Kind::Camera, &Journal::default())).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let c3 = c.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(c3.abort(None));
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect("abort deadlocked").unwrap();
+    assert!(seen.load(Ordering::SeqCst) > 0);
+}
+
 #[test]
 fn shutdown_wait_is_bounded() {
     let rig = Rig::new();

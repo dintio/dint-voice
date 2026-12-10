@@ -15,7 +15,11 @@
 //!   transcription).
 //!
 //! Lock order: slot → (released) → adapter → session. The slot mutex is
-//! never held across slow work or while a session/adapter lock is taken.
+//! never held across slow work or while a session/adapter lock is taken,
+//! and no lock is held while events go to the sink. [`RecordingController::view`]
+//! (start guard, `RecordingControl::notify` from the dictation audio
+//! thread, tray) only takes the slot mutex, so it never waits on the status
+//! thread, which holds the adapter and session locks while it polls.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -906,15 +910,19 @@ impl RecordingController {
     fn stop_generation(&self, generation: u64, reason: StopReason) -> Result<Kind, RecordingError> {
         let inner = &*self.inner;
         // An arming session that already gave up is aborted, not stopped.
-        let aborted = {
+        // Clone the session out of the slot first: the state lock is never
+        // held while a session lock is taken (the status thread holds the
+        // session lock while it calls into the kind).
+        let session = {
             let st = lock(&inner.state);
             match st.entry.as_ref() {
                 Some(Entry { slot: Slot::Active(l), .. }) if l.generation == generation => {
-                    lock(&l.session).aborted().map(|a| (a.code, a.message.clone()))
+                    Some(l.session.clone())
                 }
                 _ => None,
             }
         };
+        let aborted = session.and_then(|s| lock(&s).aborted().map(|a| (a.code, a.message.clone())));
         if let Some((code, message)) = aborted {
             self.abort_generation(generation, code, &message);
             return Err(RecordingError::failed(message));
@@ -1021,7 +1029,9 @@ impl RecordingController {
         tracing::warn!(kind = kind.as_str(), recording = %live.recording, code, "recording aborted: {message}");
         inner.fail_row(live.recording, code);
         inner.changed.notify_all();
-        if let Some(active) = lock(&live.active).take() {
+        // Take the kind out first: no lock is held across the sink or `fail`.
+        let active = lock(&live.active).take();
+        if let Some(active) = active {
             inner.emit(SessionEvent::Status {
                 kind,
                 payload: active.phase_status(Phase::Idle, Some(message)),
