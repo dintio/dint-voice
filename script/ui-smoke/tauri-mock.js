@@ -211,7 +211,7 @@
     set_plugin_enabled: () => handlers.list_plugins(),
     local_models: () => ({
       supported: true, runtimeInstalled: true, runtimeVersion: "b13132", runtimeSizeBytes: 17266103, running: false,
-      downloading: null, ramGb: 8, modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
+      downloading: null, ramGb: 8, suggested: "qwen3.5-2b", modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
       tasks: [
         { task: "cleanup", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "autocorrect", provider: "dint-local", model: "qwen3.5-2b" },

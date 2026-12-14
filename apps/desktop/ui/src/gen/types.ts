@@ -312,7 +312,11 @@ downloading: string | null,
 /**
  * Memory of this computer (GB), to flag models that are too big.
  */
-ramGb: number, modelsDir: string, 
+ramGb: number, 
+/**
+ * Model that fits this computer's memory (onboarding suggestion).
+ */
+suggested: string, modelsDir: string, 
 /**
  * Task → provider/model it uses now (`provider` empty = no AI).
  */

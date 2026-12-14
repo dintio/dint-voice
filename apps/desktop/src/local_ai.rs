@@ -110,6 +110,8 @@ pub struct LocalModelsDto {
     pub downloading: Option<String>,
     /// Memory of this computer (GB), to flag models that are too big.
     pub ram_gb: f64,
+    /// Model that fits this computer's memory (onboarding suggestion).
+    pub suggested: &'static str,
     pub models_dir: String,
     /// Task → provider/model it uses now (`provider` empty = no AI).
     pub tasks: Vec<TaskUseDto>,
@@ -158,6 +160,7 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
         })
         .collect();
     let ai = &m.ai;
+    let ram = ram_gb(m);
     LocalModelsDto {
         supported: ai.supported(),
         runtime_installed: ai.runtime_installed(),
@@ -187,7 +190,8 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
             })
             .collect(),
         downloading: lock(&m.download).as_ref().map(|(id, _)| id.clone()),
-        ram_gb: ram_gb(m),
+        ram_gb: ram,
+        suggested: dint_localai::suggested_for_ram(ram),
         models_dir: ai.models_dir().display().to_string(),
         tasks,
     }

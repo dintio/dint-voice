@@ -17,6 +17,6 @@ pub mod provider;
 pub mod runtime;
 pub mod server;
 
-pub use catalog::{LocalModel, catalog, find, recommended_id};
+pub use catalog::{LocalModel, catalog, find, recommended_id, suggested_for_ram};
 pub use provider::{DISPLAY_NAME, LocalProvider, PROVIDER_ID};
 pub use server::{Endpoint, LocalAi, global, set_global};
