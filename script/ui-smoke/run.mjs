@@ -473,6 +473,30 @@ async function suiteSettingsWindow(browser, url) {
     const file = await shot(page, `settings-window-${theme}-720x480`);
     record(`settings window ${theme} 720x480`, file, checks, logs, page, { unmocked: await unmocked(page) });
     await ctx.close();
+
+    // Dint local models: a ranked list to download/use instead of a model-id field.
+    const local = await newPage(browser, { width: 720, height: 480, theme, config: { aiProvider: "dint-local" } }, url + "#/settings");
+    await local.page.locator(".local-picker-list").waitFor({ timeout: 4000 }).catch(() => {});
+    await local.page.locator(".local-picker-list").scrollIntoViewIfNeeded().catch(() => {});
+    const p = await local.page.evaluate(() => ({
+      rows: document.querySelectorAll(".local-picker-list .local-pick").length,
+      recommended: document.querySelectorAll(".local-picker-list .local-pick.recommended").length,
+      inUse: document.querySelectorAll(".local-picker-list .local-pick.active").length,
+      modelIdInput: !!document.querySelector('input[placeholder="Model id"]'),
+      rank1: document.querySelector(".local-picker-list .local-rank")?.textContent,
+      status: document.querySelector(".local-picker-head")?.textContent ?? "",
+    }));
+    const problems = [];
+    if (p.rows < 2) problems.push(`expected the local model list, got ${p.rows} rows`);
+    if (p.recommended !== 1) problems.push(`expected 1 recommended local model, got ${p.recommended}`);
+    if (p.inUse !== 1) problems.push(`expected the model in use to be marked, got ${p.inUse}`);
+    if (p.modelIdInput) problems.push("free-text model id shown for Dint local models");
+    if (p.rank1 !== "#1") problems.push(`first row rank ${p.rank1}, expected #1`);
+    if (!p.status.includes("Hugging Face")) problems.push(`list status missing: ${p.status}`);
+    const lchecks = await local.page.evaluate(layoutProbe);
+    const lfile = await shot(local.page, `settings-window-${theme}-720x480-local-models`);
+    record(`settings window ${theme} 720x480 local models`, lfile, lchecks, local.logs, local.page, { problems, unmocked: await unmocked(local.page) });
+    await local.ctx.close();
   }
 }
 

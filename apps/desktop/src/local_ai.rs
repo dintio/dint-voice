@@ -21,10 +21,15 @@ module_commands!(
     local_model_use,
     local_models_found,
     local_model_use_found,
+    local_models_refresh,
 );
 
 /// Download progress of a local model (`phase`: `runtime` or `model`).
 pub const DOWNLOAD_EVENT: &str = "local-model-download";
+/// The online model list changed (no payload): reload `local_models`.
+pub const LIST_EVENT: &str = "local-models-changed";
+/// How often the background thread checks whether the online list is stale.
+const REFRESH_CHECK: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Shared local-AI state (managed by Tauri).
 pub struct LocalModels {
@@ -35,6 +40,14 @@ pub struct LocalModels {
     found: Mutex<Option<FoundModelsDto>>,
     /// A scan is running; [`found`] waits for it instead of starting another.
     scanning: (Mutex<bool>, std::sync::Condvar),
+    /// Online list: last refresh error, and whether one runs now.
+    refresh: Mutex<RefreshState>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RefreshState {
+    running: bool,
+    error: Option<String>,
 }
 
 pub fn root(data: &Path) -> std::path::PathBuf {
@@ -58,6 +71,52 @@ impl LocalModels {
             ram_gb: Mutex::new(None),
             found: Mutex::new(None),
             scanning: (Mutex::new(false), std::sync::Condvar::new()),
+            refresh: Mutex::new(RefreshState::default()),
+        }
+    }
+}
+
+/// Keep the top-models list from Hugging Face up to date: now (when the
+/// cached one is older than a day) and then every hour check again. Skipped
+/// while "Local only" is on; the Refresh button still works.
+pub fn refresh_in_background(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = std::thread::Builder::new().name("dint-local-model-list".into()).spawn(move || {
+        loop {
+            if !handle.state::<AppState>().ai.config().settings.local_only {
+                let m = handle.state::<LocalModels>();
+                let before = m.ai.online().map(|l| l.fetched_at);
+                refresh(&m, false);
+                if m.ai.online().map(|l| l.fetched_at) != before {
+                    let _ = handle.emit(LIST_EVENT, ());
+                }
+            }
+            std::thread::sleep(REFRESH_CHECK);
+        }
+    });
+}
+
+/// Refresh the online list (`force`: even when fresh); remembers the error.
+/// Concurrent callers skip instead of fetching twice.
+fn refresh(m: &LocalModels, force: bool) {
+    {
+        let mut r = lock(&m.refresh);
+        if r.running {
+            return;
+        }
+        r.running = true;
+    }
+    let result = m.ai.refresh_online(dint_localai::online::HF_URL, ram_gb(m), force);
+    let mut r = lock(&m.refresh);
+    r.running = false;
+    match result {
+        Ok(l) => {
+            tracing::info!(models = l.top.len(), "local model list up to date");
+            r.error = None;
+        }
+        Err(e) => {
+            tracing::warn!(%e, "refreshing the local model list failed");
+            r.error = Some(e.to_string());
         }
     }
 }
@@ -147,17 +206,23 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(ts_rs::TS)]
 #[ts(rename = "LocalModel")]
 pub struct LocalModelDto {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub family: &'static str,
-    pub description: &'static str,
-    pub license: &'static str,
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    pub description: String,
+    pub license: String,
     pub size_bytes: u64,
     pub min_ram_gb: u32,
     pub context_tokens: u32,
     /// Tasks it is good at (`cleanup`, `autocorrect`, `summary`), best first.
-    pub good_for: Vec<&'static str>,
+    pub good_for: Vec<String>,
     pub recommended: bool,
+    /// Place in the top list for this computer (1 = most popular); `null`
+    /// for built-in or downloaded models outside the online list.
+    pub rank: Option<u32>,
+    /// Hugging Face downloads (last 30 days, all publishers), when known.
+    #[ts(type = "number | null")]
+    pub downloads: Option<u64>,
     pub installed: bool,
     /// Bytes of an interrupted download that will be resumed.
     pub partial_bytes: Option<u64>,
@@ -183,10 +248,29 @@ pub struct LocalModelsDto {
     /// Memory of this computer (GB), to flag models that are too big.
     pub ram_gb: f64,
     /// Model that fits this computer's memory (onboarding suggestion).
-    pub suggested: &'static str,
+    pub suggested: String,
     pub models_dir: String,
+    /// Where the list comes from and how fresh it is.
+    pub list: ModelListDto,
     /// Task → provider/model it uses now (`provider` empty = no AI).
     pub tasks: Vec<TaskUseDto>,
+}
+
+/// The top-models list for this computer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "LocalModelList")]
+pub struct ModelListDto {
+    /// `online` (top models from Hugging Face) or `builtin` (not fetched yet).
+    #[ts(type = "\"online\" | \"builtin\"")]
+    pub source: &'static str,
+    /// Unix seconds of the last successful fetch.
+    #[ts(type = "number | null")]
+    pub fetched_at: Option<u64>,
+    pub refreshing: bool,
+    /// Last refresh failed (the cached or built-in list is shown).
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -289,34 +373,101 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
         runtime_version: dint_localai::runtime::VERSION,
         runtime_size_bytes: ai.release().map(|r| r.archive_size).unwrap_or(0),
         running: ai.is_running(),
-        models: dint_localai::catalog()
+        models: listed(ai, ram)
             .into_iter()
-            .map(|c| LocalModelDto {
-                used_for: tasks
-                    .iter()
-                    .filter(|t| t.provider == PROVIDER_ID && t.model == c.id)
-                    .map(|t| t.task.to_owned())
-                    .collect(),
-                installed: ai.is_installed(c.id),
-                partial_bytes: ai.partial_bytes(&c),
-                recommended: c.id == dint_localai::recommended_id(),
-                id: c.id,
-                name: c.name,
-                family: c.family,
-                description: c.description,
-                license: c.license,
-                size_bytes: c.size_bytes,
-                min_ram_gb: c.min_ram_gb,
-                context_tokens: c.ctx,
-                good_for: c.good_for.to_vec(),
+            .map(|e| {
+                let c = e.model;
+                LocalModelDto {
+                    used_for: tasks
+                        .iter()
+                        .filter(|t| t.provider == PROVIDER_ID && t.model == c.id)
+                        .map(|t| t.task.to_owned())
+                        .collect(),
+                    installed: ai.is_installed(&c.id),
+                    partial_bytes: ai.partial_bytes(&c),
+                    recommended: e.recommended,
+                    rank: e.rank,
+                    downloads: e.downloads,
+                    id: c.id,
+                    name: c.name,
+                    family: c.family,
+                    description: c.description,
+                    license: c.license,
+                    size_bytes: c.size_bytes,
+                    min_ram_gb: c.min_ram_gb,
+                    context_tokens: c.ctx,
+                    good_for: c.good_for,
+                }
             })
             .collect(),
         downloading: lock(&m.download).as_ref().map(|(id, _)| id.clone()),
         ram_gb: ram,
-        suggested: dint_localai::suggested_for_ram(ram),
+        suggested: suggested(ai, ram),
         models_dir: ai.models_dir().display().to_string(),
+        list: {
+            let online = ai.online();
+            let r = lock(&m.refresh).clone();
+            ModelListDto {
+                source: if online.as_ref().is_some_and(|l| !l.top.is_empty()) { "online" } else { "builtin" },
+                fetched_at: online.map(|l| l.fetched_at),
+                refreshing: r.running,
+                error: r.error,
+            }
+        },
         tasks,
     }
+}
+
+/// One row of the model list.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    model: dint_localai::LocalModel,
+    rank: Option<u32>,
+    downloads: Option<u64>,
+    recommended: bool,
+}
+
+/// The online top list (most popular first), or the built-in list when none
+/// was fetched yet; then downloaded models that are not in it, so they can
+/// still be used and deleted. Exactly one row is recommended.
+fn listed(ai: &LocalAi, ram: f64) -> Vec<Listed> {
+    let online = ai.online().filter(|l| !l.top.is_empty());
+    let mut rows: Vec<Listed> = match &online {
+        Some(l) => l
+            .top
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                Some(Listed {
+                    model: l.find(id)?.clone(),
+                    rank: Some(i as u32 + 1),
+                    downloads: l.downloads.get(id).copied(),
+                    recommended: false,
+                })
+            })
+            .collect(),
+        None => dint_localai::catalog()
+            .into_iter()
+            .map(|model| Listed { model, rank: None, downloads: None, recommended: false })
+            .collect(),
+    };
+    for model in ai.installed() {
+        if !rows.iter().any(|r| r.model.id == model.id) {
+            rows.push(Listed { model, rank: None, downloads: None, recommended: false });
+        }
+    }
+    let pick = suggested(ai, ram);
+    if let Some(r) = rows.iter_mut().find(|r| r.model.id == pick) {
+        r.recommended = true;
+    } else if let Some(r) = rows.first_mut() {
+        r.recommended = true;
+    }
+    rows
+}
+
+/// The model to suggest: the online list's pick, else by memory.
+fn suggested(ai: &LocalAi, ram: f64) -> String {
+    ai.online().and_then(|l| l.recommended).unwrap_or_else(|| dint_localai::suggested_for_ram(ram).to_owned())
 }
 
 #[tauri::command]
@@ -339,7 +490,7 @@ pub async fn local_model_download(
     model: String,
     use_for: Option<Vec<String>>,
 ) -> CmdResult<()> {
-    if dint_localai::find(&model).is_none() {
+    if app.state::<LocalModels>().ai.find(&model).is_none() {
         return Err(CmdError::from(format!("unknown local model '{model}'")));
     }
     let m = app.state::<LocalModels>();
@@ -460,6 +611,20 @@ pub async fn local_models_found(app: AppHandle, rescan: Option<bool>) -> CmdResu
     tauri::async_runtime::spawn_blocking(move || {
         let m = app.state::<LocalModels>();
         found(&m, rescan.unwrap_or(false))
+    })
+    .await
+    .map_err(CmdError::from)
+}
+
+/// Fetch the top-models list from Hugging Face now (the Refresh button).
+/// A failure is reported in `list.error`; the previous list stays.
+#[tauri::command]
+pub async fn local_models_refresh(app: AppHandle) -> CmdResult<LocalModelsDto> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let m = app.state::<LocalModels>();
+        refresh(&m, true);
+        let _ = app.emit(LIST_EVENT, ());
+        dto(&app.state::<AppState>(), &m)
     })
     .await
     .map_err(CmdError::from)
@@ -617,6 +782,82 @@ mod tests {
         assert!(r.is_err());
         let d = found_with(&m, false, |_| dint_localai::discover::Discovery::default());
         assert_eq!(d.best, None);
+    }
+
+    fn online_list(dir: &Path, ids: &[&str], recommended: &str) -> dint_localai::online::OnlineList {
+        let mut l = dint_localai::online::OnlineList { fetched_at: 7, ram_gb: 128.0, ..Default::default() };
+        for (i, id) in ids.iter().enumerate() {
+            let base = dint_localai::find("qwen3.5-9b").unwrap();
+            l.models.push(dint_localai::LocalModel {
+                id: (*id).into(),
+                file: format!("{id}-Q4_K_M.gguf"),
+                url: format!("https://huggingface.co/o/r/resolve/x/{id}-Q4_K_M.gguf"),
+                ..base
+            });
+            l.top.push((*id).into());
+            l.downloads.insert((*id).into(), 1000 - i as u64);
+        }
+        l.recommended = Some(recommended.into());
+        dint_localai::online::save(dir, &l).unwrap();
+        l
+    }
+
+    #[test]
+    fn without_an_online_list_the_builtin_models_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ai = LocalAi::with_release(dir.path(), None);
+        let rows = listed(&ai, 8.0);
+        assert_eq!(rows.len(), dint_localai::catalog().len());
+        assert!(rows.iter().all(|r| r.rank.is_none()));
+        let rec: Vec<_> = rows.iter().filter(|r| r.recommended).map(|r| r.model.id.as_str()).collect();
+        assert_eq!(rec, vec![dint_localai::suggested_for_ram(8.0)]);
+    }
+
+    #[test]
+    fn the_online_top_list_is_ranked_and_keeps_downloaded_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (1..=10).map(|i| format!("top-{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        online_list(dir.path(), &ids, "top-3");
+        let ai = LocalAi::with_release(dir.path(), None);
+        // A built-in model downloaded earlier, not in the top list.
+        let old = dint_localai::find("gemma-3-1b").unwrap();
+        std::fs::create_dir_all(ai.models_dir()).unwrap();
+        std::fs::File::create(ai.model_path(&old)).unwrap().set_len(old.size_bytes).unwrap();
+
+        let rows = listed(&ai, 128.0);
+        let got: Vec<_> = rows.iter().map(|r| (r.model.id.as_str(), r.rank)).collect();
+        let mut want: Vec<_> = ids.iter().enumerate().map(|(i, id)| (*id, Some(i as u32 + 1))).collect();
+        want.push(("gemma-3-1b", None));
+        assert_eq!(got, want);
+        assert_eq!(rows.iter().filter(|r| r.recommended).count(), 1);
+        assert!(rows[2].recommended);
+        assert_eq!(rows[0].downloads, Some(1000));
+        // Models from the list can be downloaded / used like built-in ones.
+        assert!(ai.find("top-5").is_some());
+        assert!(!ai.is_installed("top-5"));
+        assert_eq!(suggested(&ai, 128.0), "top-3");
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_cached_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = online_list(dir.path(), &["top-1"], "top-1");
+        let ai = LocalAi::with_release(dir.path(), None);
+        let srv = dint_net::testing::MockServer::start(vec![dint_net::testing::Reply::new(503, "down")]);
+        assert!(ai.refresh_online(&srv.base(), 128.0, true).is_err());
+        assert_eq!(ai.online(), Some(cached.clone()));
+        // Fresh enough: no request at all.
+        let before = srv.requests().len();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        dint_localai::online::save(
+            dir.path(),
+            &dint_localai::online::OnlineList { fetched_at: now, ..cached },
+        )
+        .unwrap();
+        let ai = LocalAi::with_release(dir.path(), None);
+        assert!(ai.refresh_online(&srv.base(), 128.0, false).is_ok());
+        assert_eq!(srv.requests().len(), before);
     }
 
     #[test]

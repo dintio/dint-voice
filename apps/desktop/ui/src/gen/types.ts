@@ -313,7 +313,16 @@ export type LocalModel = { id: string, name: string, family: string, description
 /**
  * Tasks it is good at (`cleanup`, `autocorrect`, `summary`), best first.
  */
-goodFor: Array<string>, recommended: boolean, installed: boolean, 
+goodFor: Array<string>, recommended: boolean, 
+/**
+ * Place in the top list for this computer (1 = most popular); `null`
+ * for built-in or downloaded models outside the online list.
+ */
+rank: number | null, 
+/**
+ * Hugging Face downloads (last 30 days, all publishers), when known.
+ */
+downloads: number | null, installed: boolean, 
 /**
  * Bytes of an interrupted download that will be resumed.
  */
@@ -322,6 +331,23 @@ partialBytes: number | null,
  * Tasks currently set to this model.
  */
 usedFor: Array<string>, };
+
+/**
+ * The top-models list for this computer.
+ */
+export type LocalModelList = { 
+/**
+ * `online` (top models from Hugging Face) or `builtin` (not fetched yet).
+ */
+source: "online" | "builtin", 
+/**
+ * Unix seconds of the last successful fetch.
+ */
+fetchedAt: number | null, refreshing: boolean, 
+/**
+ * Last refresh failed (the cached or built-in list is shown).
+ */
+error: string | null, };
 
 export type LocalModels = { 
 /**
@@ -344,6 +370,10 @@ ramGb: number,
  * Model that fits this computer's memory (onboarding suggestion).
  */
 suggested: string, modelsDir: string, 
+/**
+ * Where the list comes from and how fresh it is.
+ */
+list: LocalModelList, 
 /**
  * Task → provider/model it uses now (`provider` empty = no AI).
  */

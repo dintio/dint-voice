@@ -10,6 +10,7 @@ export const EVENTS = {
   dictationsChanged: "dictations-changed",
   importStatus: "import-status",
   localModelDownload: "local-model-download",
+  localModelsChanged: "local-models-changed",
   meetingFinished: "meeting-finished",
   meetingStatus: "meeting-status",
   meetingTranscript: "meeting-transcript",
@@ -38,6 +39,7 @@ export type EventPayloads = {
   "dictations-changed": null;
   "import-status": ImportStatus;
   "local-model-download": LocalDownloadProgress;
+  "local-models-changed": null;
   "meeting-finished": FinishedPayload;
   "meeting-status": MeetingStatus;
   "meeting-transcript": LiveTranscriptEvent;

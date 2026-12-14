@@ -7,7 +7,6 @@ use dint_llm::{OpenAiCompatible, Preset};
 use dint_net::NetConfig;
 use dint_plugin::{CompletionRequest, CompletionResponse, LlmProvider, ModelInfo, PluginError, Result};
 
-use crate::catalog;
 use crate::server::{Endpoint, LocalAi};
 
 /// Provider id in settings (`llm.provider`, task overrides, voice modes).
@@ -64,7 +63,7 @@ impl LlmProvider for LocalProvider {
     }
 
     fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
-        if catalog::find(&req.model).is_none() {
+        if self.ai.find(&req.model).is_none() {
             return Err(PluginError::Failed(format!(
                 "'{}' is not a Dint local model; pick one on the Models page",
                 req.model

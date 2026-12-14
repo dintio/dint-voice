@@ -49,7 +49,7 @@ macro_rules! events {
 }
 
 /// Every event Rust emits to the webview, with its payload type.
-/// `ai-changed`, `notifications-changed`, `dictations-changed` and `quick-shown` carry no payload (`null`);
+/// `ai-changed`, `notifications-changed`, `dictations-changed`, `quick-shown` and `local-models-changed` carry no payload (`null`);
 /// `pair-request` / `oauth-callback` carry ad-hoc JSON (no UI listener yet).
 pub const EVENTS: &[EventSpec] = events![
     crate::dictation::STATUS_EVENT => crate::dictation::DictationStatus,
@@ -74,6 +74,7 @@ pub const EVENTS: &[EventSpec] = events![
     crate::sync::STATUS_EVENT => crate::sync::SyncStatusDto,
     crate::onboarding::RESET_EVENT => crate::onboarding::OnboardingState,
     crate::local_ai::DOWNLOAD_EVENT => crate::local_ai::LocalDownloadProgress,
+    crate::local_ai::LIST_EVENT => (),
 ];
 
 /// Collects the declarations of a set of root types and all their dependencies.
