@@ -155,7 +155,7 @@ fn types_ts() -> String {
         meetings::screen::TargetDto, meetings::screen::RegionArg, meetings::screen::ScreenStatusDto,
         meetings::screen::RecordingDto, meetings::screen::PickedRegionDto,
         meetings::screen::camera::CameraStatusDto,
-        local_ai::LocalModelsDto, local_ai::LocalDownloadProgress,
+        local_ai::LocalModelsDto, local_ai::LocalDownloadProgress, local_ai::FoundModelsDto,
     );
     let mut s = String::from(HEADER);
     for decl in d.out.values() {

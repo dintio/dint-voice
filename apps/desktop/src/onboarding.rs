@@ -50,6 +50,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // First run (or an unfinished wizard): show the window even when started at login.
     if show {
         crate::windows::show_main(app);
+        // Ready by the time the wizard reaches the AI step.
+        crate::local_ai::scan_in_background(app);
     }
     Ok(())
 }

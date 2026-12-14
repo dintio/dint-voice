@@ -323,9 +323,10 @@ async function suiteOnboarding(browser, url) {
           const shown = await page.locator(".onb-model.recommended").waitFor({ timeout: 3000 }).then(() => true, () => false);
           const recommendedCount = await page.locator(".onb-model.recommended").count();
           const visibleCount = await page.locator(".onb-model:visible").count();
+          const recommendedFound = await page.locator(".onb-found.recommended").count();
           const localChecks = await page.evaluate(layoutProbe);
           const localFile = await shot(page, `onboarding-${theme}-${w}x${h}-${step}-ai-local`);
-          record(`onboarding ${theme} ${w}x${h} step ${step} ai local`, localFile, localChecks, logs, page, { problems: [...(shown ? [] : ["local model picker not shown"]), ...(recommendedCount === 1 ? [] : [`expected 1 recommended local model, got ${recommendedCount}`]), ...(visibleCount > 1 ? [] : [`expected multiple local model options, got ${visibleCount}`])], unmocked: await unmocked(page) });
+          record(`onboarding ${theme} ${w}x${h} step ${step} ai local`, localFile, localChecks, logs, page, { problems: [...(shown ? [] : ["local model picker not shown"]), ...(recommendedCount === 1 ? [] : [`expected 1 recommended local model, got ${recommendedCount}`]), ...(visibleCount > 1 ? [] : [`expected multiple local model options, got ${visibleCount}`]), ...(recommendedFound === 1 ? [] : ["a model already on the computer should be the recommendation"])], unmocked: await unmocked(page) });
           logs.length = 0;
           await page.locator(".onb-option").nth(0).click();
         }

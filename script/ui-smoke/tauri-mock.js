@@ -229,6 +229,14 @@
     local_model_cancel: () => null,
     local_model_delete: () => handlers.local_models(),
     local_model_use: () => handlers.local_models(),
+    local_models_found: () => ({
+      found: [
+        { provider: "ollama", model: "llama3.2:latest", name: "llama3.2:latest", sizeBytes: 2019393189, ready: true, fits: true },
+        { provider: "lmstudio", model: "lmstudio-community/Qwen2.5-7B-Instruct-GGUF", name: "lmstudio-community/Qwen2.5-7B-Instruct-GGUF", sizeBytes: 4683073536, ready: false, fits: true },
+      ],
+      best: 0,
+    }),
+    local_model_use_found: () => null,
     ai_settings_get: () => ({ settings: aiSettings, providers, sttProviders: ["openai", "groq"], keys: { "llm.openai": true }, errors: {}, secretBackend: "keychain" }),
     ai_settings_set: (a) => ({ ...handlers.ai_settings_get(), settings: a.settings }),
     cliproxy_accounts: () => [],

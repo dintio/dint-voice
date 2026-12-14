@@ -1,8 +1,8 @@
 // Typed wrappers for the free local AI models (apps/desktop/src/local_ai.rs).
-import type { LocalDownloadProgress, LocalModel, LocalModels, TaskUse } from "../gen/types";
+import type { FoundModel, FoundModels, LocalDownloadProgress, LocalModel, LocalModels, TaskUse } from "../gen/types";
 import { invoke } from "../ipc";
 
-export type { LocalDownloadProgress, LocalModel, LocalModels, TaskUse };
+export type { FoundModel, FoundModels, LocalDownloadProgress, LocalModel, LocalModels, TaskUse };
 
 /** Provider id of the built-in local models in AI settings. */
 export const LOCAL_PROVIDER = "dint-local";
@@ -37,6 +37,10 @@ export const localAiApi = {
   cancel: () => invoke<void>("local_model_cancel"),
   remove: (model: string) => invoke<LocalModels>("local_model_delete", { model }),
   use: (model: string, tasks: LlmTask[]) => invoke<LocalModels>("local_model_use", { model, tasks }),
+  /** Models already on this computer (scan started at first launch). */
+  found: (rescan = false) => invoke<FoundModels>("local_models_found", { rescan }),
+  /** Use a found model for every AI task. */
+  useFound: (provider: string, model: string) => invoke<void>("local_model_use_found", { provider, model }),
 };
 
 /** "1.3 GB" / "530 MB". */

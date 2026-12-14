@@ -13,7 +13,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::commands::{CmdError, CmdResult};
 use crate::state::AppState;
 
-module_commands!(local_models, local_model_download, local_model_cancel, local_model_delete, local_model_use);
+module_commands!(
+    local_models,
+    local_model_download,
+    local_model_cancel,
+    local_model_delete,
+    local_model_use,
+    local_models_found,
+    local_model_use_found,
+);
 
 /// Download progress of a local model (`phase`: `runtime` or `model`).
 pub const DOWNLOAD_EVENT: &str = "local-model-download";
@@ -23,6 +31,10 @@ pub struct LocalModels {
     pub ai: Arc<LocalAi>,
     download: Mutex<Option<(String, Arc<AtomicBool>)>>,
     ram_gb: Mutex<Option<f64>>,
+    /// Models already on this computer; `None` until the first scan finished.
+    found: Mutex<Option<FoundModelsDto>>,
+    /// A scan is running; [`found`] waits for it instead of starting another.
+    scanning: (Mutex<bool>, std::sync::Condvar),
 }
 
 pub fn root(data: &Path) -> std::path::PathBuf {
@@ -34,8 +46,55 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let dir = root(app.state::<AppState>().dirs.root());
     let ai = Arc::new(LocalAi::new(dir));
     dint_localai::set_global(ai.clone());
-    app.manage(LocalModels { ai, download: Mutex::new(None), ram_gb: Mutex::new(None) });
+    app.manage(LocalModels {
+        ai,
+        download: Mutex::new(None),
+        ram_gb: Mutex::new(None),
+        found: Mutex::new(None),
+        scanning: (Mutex::new(false), std::sync::Condvar::new()),
+    });
     Ok(())
+}
+
+/// First start (onboarding not finished): look for models already on this
+/// computer in the background, so the AI step can offer one right away.
+pub fn scan_in_background(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = std::thread::Builder::new().name("dint-local-model-scan".into()).spawn(move || {
+        let m = handle.state::<LocalModels>();
+        let r = found(&m, false);
+        tracing::info!(found = r.found.len(), best = ?r.best, "local model scan finished");
+    });
+}
+
+/// The cached scan, or a new one (`rescan`, or none yet). Concurrent callers
+/// share one running scan.
+fn found(m: &LocalModels, rescan: bool) -> FoundModelsDto {
+    let (lock_scan, cv) = &m.scanning;
+    let mut running = lock(lock_scan);
+    while *running {
+        running = cv.wait(running).unwrap_or_else(|e| e.into_inner());
+        if !rescan && let Some(f) = lock(&m.found).clone() {
+            return f;
+        }
+    }
+    if !rescan && let Some(f) = lock(&m.found).clone() {
+        return f;
+    }
+    *running = true;
+    drop(running);
+    struct Done<'a>(&'a LocalModels);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            *lock(&self.0.scanning.0) = false;
+            self.0.scanning.1.notify_all();
+        }
+    }
+    let _done = Done(m);
+    let d = dint_localai::discover::scan(&m.ai, ram_gb(m));
+    let dto = FoundModelsDto::from(d);
+    *lock(&m.found) = Some(dto.clone());
+    dto
 }
 
 /// Stop the server (app quit).
@@ -125,6 +184,56 @@ pub struct TaskUseDto {
     pub task: &'static str,
     pub provider: String,
     pub model: String,
+}
+
+/// A chat model already on this computer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "FoundModel")]
+pub struct FoundModelDto {
+    /// AI provider that runs it: `dint-local`, `ollama` or `lmstudio`.
+    pub provider: String,
+    pub model: String,
+    pub name: String,
+    #[ts(type = "number | null")]
+    pub size_bytes: Option<u64>,
+    /// Usable now: Dint's own model, or the app's server answered.
+    /// Otherwise the app has to be started first.
+    pub ready: bool,
+    /// Fits this computer's memory.
+    pub fits: bool,
+}
+
+/// Models already on this computer, best usable first-choice in `best`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "FoundModels")]
+pub struct FoundModelsDto {
+    pub found: Vec<FoundModelDto>,
+    /// Index into `found` of the suggested model, if any is usable.
+    pub best: Option<u32>,
+}
+
+impl From<dint_localai::discover::Discovery> for FoundModelsDto {
+    fn from(d: dint_localai::discover::Discovery) -> Self {
+        Self {
+            found: d
+                .found
+                .into_iter()
+                .map(|f| FoundModelDto {
+                    provider: f.provider,
+                    model: f.model,
+                    name: f.name,
+                    size_bytes: f.size_bytes,
+                    ready: f.ready,
+                    fits: f.fits,
+                })
+                .collect(),
+            best: d.best,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,6 +440,55 @@ pub async fn local_model_use(app: AppHandle, model: String, tasks: Vec<String>) 
     .map_err(CmdError::from)
 }
 
+/// Models already on this computer (Dint's own, Ollama, LM Studio). Uses the
+/// scan started at launch; `rescan` looks again (e.g. after starting Ollama).
+#[tauri::command]
+pub async fn local_models_found(app: AppHandle, rescan: Option<bool>) -> CmdResult<FoundModelsDto> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let m = app.state::<LocalModels>();
+        found(&m, rescan.unwrap_or(false))
+    })
+    .await
+    .map_err(CmdError::from)
+}
+
+/// Use a model that is already on this computer for every AI task.
+#[tauri::command]
+pub async fn local_model_use_found(app: AppHandle, provider: String, model: String) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let state = app.state::<AppState>();
+        if provider == PROVIDER_ID {
+            let m = app.state::<LocalModels>();
+            if !m.ai.is_installed(&model) {
+                return Err(format!("Download '{model}' first"));
+            }
+            let all: Vec<String> = dint_ai::TASKS.iter().map(|t| (*t).to_owned()).collect();
+            return set_tasks(&state, &model, &all);
+        }
+        use_external(&state, &provider, &model)
+    })
+    .await
+    .map_err(CmdError::from)?
+    .map_err(CmdError::from)
+}
+
+/// Make Ollama / LM Studio the provider for all tasks (no per-task overrides).
+fn use_external(state: &AppState, provider: &str, model: &str) -> Result<(), String> {
+    if !["ollama", "lmstudio"].contains(&provider) {
+        return Err(format!("'{provider}' is not a local app"));
+    }
+    if model.trim().is_empty() {
+        return Err("No model given".into());
+    }
+    let store = state.store();
+    let mut s = dint_ai::AiSettings::load(&store);
+    s.provider = provider.to_owned();
+    s.base_url.clear();
+    s.model = model.to_owned();
+    s.tasks.clear();
+    s.save(&store)
+}
+
 /// Make `model` serve exactly `tasks` (unchecked tasks stop using it).
 /// Only per-task choices change; the global provider becomes `dint-local`
 /// when all tasks are chosen, or when no AI was set up at all and the first
@@ -409,6 +567,20 @@ mod tests {
 
     fn settings(s: &AppState) -> dint_ai::AiSettings {
         dint_ai::AiSettings::load(&s.store())
+    }
+
+    #[test]
+    fn a_found_ollama_model_serves_every_task() {
+        let s = state();
+        set_tasks(&s, "gemma-3-4b", &["summary".into()]).unwrap();
+        use_external(&s, "ollama", "llama3.2:latest").unwrap();
+        let a = settings(&s);
+        assert!(a.tasks.is_empty(), "{:?}", a.tasks);
+        for t in dint_ai::TASKS {
+            assert_eq!(a.task_choice(t), ("ollama".to_owned(), "llama3.2:latest".to_owned()));
+        }
+        assert!(use_external(&s, "openai", "gpt-4o").is_err());
+        assert!(use_external(&s, "lmstudio", " ").is_err());
     }
 
     #[test]

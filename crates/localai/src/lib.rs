@@ -7,12 +7,15 @@
 //! * [`LocalAi`]: models on disk plus the server process: started on first
 //!   use, bound to 127.0.0.1 with a random key, one model in memory at a
 //!   time (unloaded after [`server::IDLE_UNLOAD_SECS`] idle), killed on quit.
+//! * [`discover`]: chat models already on this computer (Dint's own,
+//!   Ollama, LM Studio), so onboarding can skip a download.
 //! * [`LocalProvider`]: the `dint-local` LLM provider on top of it.
 //!
 //! llama.cpp runs as a separate process on purpose: linking it into the app
 //! would clash with the `ggml` copy inside the speech engine.
 
 pub mod catalog;
+pub mod discover;
 pub mod provider;
 pub mod runtime;
 pub mod server;
