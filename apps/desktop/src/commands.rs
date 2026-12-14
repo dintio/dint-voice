@@ -1398,6 +1398,7 @@ mod tests {
             "retention.video_days",
             "shortcuts.meeting",
             "shortcuts.quick",
+            "shortcuts.system_audio",
             "stt.base_url",
             "stt.cloud",
             "stt.cloud_consent",

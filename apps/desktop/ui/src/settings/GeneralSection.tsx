@@ -204,6 +204,16 @@ export function GeneralSection() {
               onSaved={reload}
             />
 
+            <ShortcutRow
+              settingKey="shortcuts.system_audio"
+              title="System audio shortcut"
+              description="Records only what this computer plays (a video, a call you listen to) and transcribes it as a meeting; press it again to stop. During a dictation it discards the dictation and switches to system audio."
+              value={s.systemAudioShortcut}
+              suggested={s.systemAudioShortcutDefault}
+              serverError={s.systemAudioShortcutError}
+              onSaved={reload}
+            />
+
             {document.documentElement.dataset.window !== "settings" && (
               <div className="setting-row">
                 <div>
@@ -236,7 +246,7 @@ function ShortcutRow({
   serverError,
   onSaved,
 }: {
-  settingKey: "shortcuts.quick" | "shortcuts.meeting";
+  settingKey: "shortcuts.quick" | "shortcuts.meeting" | "shortcuts.system_audio";
   title: string;
   description: string;
   value: string | null;

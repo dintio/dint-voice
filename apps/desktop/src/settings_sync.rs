@@ -11,7 +11,7 @@
 //! | `notifications.*` | the running notifier |
 //! | `llm.*`, `stt.*`, `privacy.local_only` | AI providers + `ai-changed` event (the only path: `ai_settings_set` just writes) |
 //!
-//! `shortcuts.quick` / `shortcuts.meeting` have their own watcher in `windows`.
+//! `shortcuts.quick` / `shortcuts.meeting` / `shortcuts.system_audio` have their own watcher in `windows`.
 
 use std::collections::BTreeSet;
 use std::time::Duration;

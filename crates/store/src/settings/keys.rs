@@ -159,6 +159,11 @@ pub static SHORTCUTS_COMMAND: SettingKey<Option<String>> = SettingKey::device("s
 pub static SHORTCUTS_FIX: SettingKey<Option<String>> = SettingKey::device("shortcuts.fix", none);
 /// Starts or stops a meeting. Missing or `""` = off (no default, to avoid clashes).
 pub static SHORTCUTS_MEETING: SettingKey<Option<String>> = SettingKey::device("shortcuts.meeting", none);
+/// Starts or stops a system-audio-only recording (no microphone); during a
+/// dictation it discards the dictation and switches to system audio.
+/// Missing or `""` = off (no default, to avoid clashes).
+pub static SHORTCUTS_SYSTEM_AUDIO: SettingKey<Option<String>> =
+    SettingKey::device("shortcuts.system_audio", none);
 /// Opens the quick-action popup; `""` = off.
 pub static SHORTCUTS_QUICK: SettingKey<String> =
     SettingKey::device("shortcuts.quick", || s(QUICK_SHORTCUT_DEFAULT));
@@ -441,6 +446,7 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &SHORTCUTS_COMMAND,
     &SHORTCUTS_FIX,
     &SHORTCUTS_MEETING,
+    &SHORTCUTS_SYSTEM_AUDIO,
     &SHORTCUTS_QUICK,
     &SHORTCUTS_MODE_CYCLE,
     &SHORTCUTS_LANGUAGE_CYCLE,
@@ -646,6 +652,7 @@ mod tests {
         assert_eq!(LLM_PROVIDER.default_value(), "none");
         assert_eq!(SHORTCUTS_QUICK.default_value(), QUICK_SHORTCUT_DEFAULT);
         assert_eq!(SHORTCUTS_MEETING.default_value(), None);
+        assert_eq!(SHORTCUTS_SYSTEM_AUDIO.default_value(), None);
         assert_eq!(DICTATION_SHORTCUT.default_value(), dint_core::DEFAULT_DICTATION_SHORTCUT);
         assert_eq!(DICTATION_SHORTCUT_MODE.default_json(), serde_json::json!("hold"));
         assert_eq!(VIDEO_CODEC.default_value(), "h264");

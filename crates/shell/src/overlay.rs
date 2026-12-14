@@ -195,6 +195,8 @@ pub enum OverlayButton {
     Copy,
     /// Open the dictation history.
     OpenHistory,
+    /// Discard the dictation and record the system audio instead.
+    SystemAudio,
 }
 
 /// Icon in the pill.
@@ -560,9 +562,9 @@ impl OverlayModel {
                     // Ghost text must never intercept clicks.
                 } else {
                     v.buttons = if self.locked {
-                        vec![OverlayButton::Stop]
+                        vec![OverlayButton::SystemAudio, OverlayButton::Stop]
                     } else {
-                        vec![OverlayButton::Stop, OverlayButton::Lock]
+                        vec![OverlayButton::SystemAudio, OverlayButton::Stop, OverlayButton::Lock]
                     };
                 }
             }
@@ -691,7 +693,7 @@ mod tests {
         m.apply(E::Tick { now_ms: 1_000 });
         let v = start(&mut m);
         assert_eq!(v.state, OverlayState::Listening);
-        assert_eq!(v.buttons, [OverlayButton::Stop, OverlayButton::Lock]);
+        assert_eq!(v.buttons, [OverlayButton::SystemAudio, OverlayButton::Stop, OverlayButton::Lock]);
         assert!(v.clickable);
         assert_eq!(v.target_app.as_deref(), Some("TextEdit"));
 
@@ -733,7 +735,7 @@ mod tests {
         let mut m = OverlayModel::default();
         start(&mut m);
         let v = m.apply(E::LockChanged { locked: true });
-        assert_eq!(v.buttons, [OverlayButton::Stop]);
+        assert_eq!(v.buttons, [OverlayButton::SystemAudio, OverlayButton::Stop]);
     }
 
     #[test]
