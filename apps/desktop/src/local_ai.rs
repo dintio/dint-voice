@@ -591,19 +591,30 @@ mod tests {
         let scans = AtomicUsize::new(0);
         let scan = |_: &LocalModels| {
             scans.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(150));
             dint_localai::discover::Discovery::default()
         };
+        // The first scan holds until the second caller is waiting on it.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (m, scan) = (&m, &scan);
         std::thread::scope(|s| {
-            let a = s.spawn(|| found_with(&m, false, scan));
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            let b = s.spawn(|| found_with(&m, false, |_| unreachable!("second scan while one runs")));
+            let a = s.spawn(move || {
+                found_with(m, false, |m| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    scan(m)
+                })
+            });
+            started_rx.recv().unwrap();
+            let b = s.spawn(move || found_with(m, false, |_| unreachable!("second scan while one runs")));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            release_tx.send(()).unwrap();
             assert!(a.join().unwrap().found.is_empty());
             assert!(b.join().unwrap().found.is_empty());
         });
         assert_eq!(scans.load(Ordering::SeqCst), 1);
-        found_with(&m, false, |_| unreachable!("cached"));
-        found_with(&m, true, scan);
+        found_with(m, false, |_| unreachable!("cached"));
+        found_with(m, true, scan);
         assert_eq!(scans.load(Ordering::SeqCst), 2, "rescan looks again");
     }
 
