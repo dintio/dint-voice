@@ -91,6 +91,7 @@ export const IDLE_MEETING: MeetingStatus = {
   paused: false,
   warnings: [],
   micOnly: false,
+  systemOnly: false,
   liveTranscript: false,
 };
 

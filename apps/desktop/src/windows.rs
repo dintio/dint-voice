@@ -13,7 +13,9 @@
 //!   hidden on blur/Escape; actions run through `quick_action`. A global
 //!   shortcut (`shortcuts.quick`, default `ctrl+alt+d`, empty = off) opens it.
 //!   A second global shortcut (`shortcuts.meeting`, off by default) starts
-//!   or stops a meeting recording directly.
+//!   or stops a meeting recording directly; a third (`shortcuts.system_audio`,
+//!   off by default) records only the system audio, switching over from a
+//!   running dictation (also from the overlay and the quick popup).
 //!
 //! On macOS both the overlay and the quick popup are converted to a
 //! non-activating `NSPanel` (see [`panel_config`]): they float above
@@ -68,6 +70,8 @@ pub const QUICK_SHOWN_EVENT: &str = "quick-shown";
 pub use dint_store::keys::QUICK_SHORTCUT_DEFAULT;
 /// Suggested value for `shortcuts.meeting` (the "Default" button).
 pub const MEETING_SHORTCUT_SUGGESTED: &str = "ctrl+alt+m";
+/// Suggested value for `shortcuts.system_audio`.
+pub const SYSTEM_AUDIO_SHORTCUT_SUGGESTED: &str = "ctrl+alt+s";
 
 /// Pill size in logical pixels.
 const OVERLAY_SIZE: Size = Size::new(300.0, 56.0);
@@ -91,6 +95,7 @@ pub struct Windows {
     saver: Mutex<Option<mpsc::Sender<String>>>,
     quick_shortcut: Mutex<GlobalShortcut>,
     meeting_shortcut: Mutex<GlobalShortcut>,
+    system_audio_shortcut: Mutex<GlobalShortcut>,
 }
 
 /// A running global shortcut listener (quick actions, meeting) and its last error.
@@ -126,6 +131,7 @@ impl Windows {
             saver: Mutex::new(None),
             quick_shortcut: Mutex::new(GlobalShortcut::default()),
             meeting_shortcut: Mutex::new(GlobalShortcut::default()),
+            system_audio_shortcut: Mutex::new(GlobalShortcut::default()),
         }
     }
 
@@ -137,6 +143,7 @@ impl Windows {
         let m = match which {
             ShellShortcut::Quick => &self.quick_shortcut,
             ShellShortcut::Meeting => &self.meeting_shortcut,
+            ShellShortcut::SystemAudio => &self.system_audio_shortcut,
         };
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -201,6 +208,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     panels::install(app);
     apply_quick_shortcut(app);
     apply_shell_shortcut(app, ShellShortcut::Meeting);
+    apply_shell_shortcut(app, ShellShortcut::SystemAudio);
     watch_quick_shortcut(app);
     Ok(())
 }
@@ -839,6 +847,11 @@ pub struct ShellSettings {
     pub meeting_shortcut_default: String,
     /// Why the meeting shortcut is not working.
     pub meeting_shortcut_error: Option<String>,
+    /// Shortcut that starts/stops a system-audio-only recording; `None` = off.
+    pub system_audio_shortcut: Option<String>,
+    pub system_audio_shortcut_default: String,
+    /// Why the system-audio shortcut is not working.
+    pub system_audio_shortcut_error: Option<String>,
 }
 
 #[tauri::command]
@@ -846,7 +859,7 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
     let (autostart, autostart_supported) = crate::lifecycle::autostart_state();
     // The Accessibility permission may have been granted since the last
     // attempt: retry so the shortcut starts working without a restart.
-    for which in [ShellShortcut::Quick, ShellShortcut::Meeting] {
+    for which in ShellShortcut::ALL {
         let failed = app.state::<Windows>().shortcut(which).error.is_some();
         if failed && dint_shortcuts::has_permission() {
             let handle = app.clone();
@@ -866,17 +879,27 @@ async fn shell_settings(app: AppHandle) -> CmdResult<ShellSettings> {
         meeting_shortcut: meeting_shortcut_from_setting(read_shortcut(&app, ShellShortcut::Meeting).as_ref()),
         meeting_shortcut_default: MEETING_SHORTCUT_SUGGESTED.to_owned(),
         meeting_shortcut_error: app.state::<Windows>().shortcut(ShellShortcut::Meeting).error.clone(),
+        system_audio_shortcut: meeting_shortcut_from_setting(
+            read_shortcut(&app, ShellShortcut::SystemAudio).as_ref(),
+        ),
+        system_audio_shortcut_default: SYSTEM_AUDIO_SHORTCUT_SUGGESTED.to_owned(),
+        system_audio_shortcut_error: app
+            .state::<Windows>()
+            .shortcut(ShellShortcut::SystemAudio)
+            .error
+            .clone(),
     })
 }
 
 /// Settings written through [`set_shell_setting`] (not the generic `set_setting`).
-pub const SHELL_SETTINGS: [&str; 6] = [
+pub const SHELL_SETTINGS: [&str; 7] = [
     "ui.theme",
     "overlay.anchor",
     "overlay.enabled",
     "app.keep_running_in_tray",
     "shortcuts.quick",
     "shortcuts.meeting",
+    "shortcuts.system_audio",
 ];
 
 /// Validate a shell setting value; returns the normalized JSON to store.
@@ -905,10 +928,11 @@ pub fn validate_shell_setting(key: &str, value: &serde_json::Value) -> Result<se
 async fn set_shell_setting(app: AppHandle, key: String, value: serde_json::Value) -> CmdResult<()> {
     let value = validate_shell_setting(&key, &value).map_err(CmdError::from)?;
     if let Some(which) = ShellShortcut::for_key(&key) {
-        let other = which.other();
-        let other_stored = read_shortcut(&app, other);
-        if let Some(e) = shortcut_conflict(value.as_str().unwrap_or(""), other, other_stored.as_ref()) {
-            return Err(CmdError::from(e));
+        for other in which.others() {
+            let other_stored = read_shortcut(&app, other);
+            if let Some(e) = shortcut_conflict(value.as_str().unwrap_or(""), other, other_stored.as_ref()) {
+                return Err(CmdError::from(e));
+            }
         }
     }
     let setting = keys::find(&key).ok_or_else(|| CmdError::from(format!("{key} is not a shell setting")))?;
@@ -1174,6 +1198,20 @@ async fn overlay_action(app: AppHandle, action: String) -> CmdResult<()> {
             control.pause(meeting, action == "pause_meeting").map_err(|e| CmdError::from(e.message))?
         }
         "stop_meeting" => control.stop(meeting).map_err(|e| CmdError::from(e.message))?,
+        // Discard the dictation and record what the computer plays instead.
+        "system_audio" => {
+            let handle = app.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || toggle_system_audio(&handle))
+                .await
+                .map_err(CmdError::from)?;
+            if let Err(e) = result {
+                apply_overlay_event(
+                    &app,
+                    OverlayEvent::Error { kind: OverlayErrorKind::Other, message: Some(e.clone()) },
+                );
+                return Err(CmdError::from(e));
+            }
+        }
         "fix" => {
             apply_overlay_event(&app, OverlayEvent::ErrorDismissed);
             open_page(&app, "settings");
@@ -1263,18 +1301,27 @@ pub enum ShellShortcut {
     Quick,
     /// Starts or stops a meeting recording.
     Meeting,
+    /// Starts or stops a system-audio-only recording (switching over from a
+    /// running dictation).
+    SystemAudio,
 }
 
 impl ShellShortcut {
+    /// Every shell shortcut, in priority order: a later one never shadows
+    /// an earlier one (see [`apply_shell_shortcut`]).
+    pub const ALL: [Self; 3] = [Self::Quick, Self::Meeting, Self::SystemAudio];
+
     pub fn for_key(key: &str) -> Option<Self> {
-        [Self::Quick, Self::Meeting].into_iter().find(|s| s.key() == key)
+        Self::ALL.into_iter().find(|s| s.key() == key)
     }
 
-    /// `shortcuts.quick` (default [`QUICK_SHORTCUT_DEFAULT`]) or `shortcuts.meeting` (default off).
+    /// `shortcuts.quick` (default [`QUICK_SHORTCUT_DEFAULT`]), `shortcuts.meeting`
+    /// or `shortcuts.system_audio` (both default off).
     pub fn setting(self) -> &'static dyn dint_store::AnySettingKey {
         match self {
             Self::Quick => &keys::SHORTCUTS_QUICK,
             Self::Meeting => &keys::SHORTCUTS_MEETING,
+            Self::SystemAudio => &keys::SHORTCUTS_SYSTEM_AUDIO,
         }
     }
 
@@ -1282,17 +1329,21 @@ impl ShellShortcut {
         self.setting().key()
     }
 
-    pub fn other(self) -> Self {
-        match self {
-            Self::Quick => Self::Meeting,
-            Self::Meeting => Self::Quick,
-        }
+    /// The other shell shortcuts (a binding may not repeat one of them).
+    pub fn others(self) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |s| *s != self)
+    }
+
+    /// The shortcuts that win over this one when the bindings clash.
+    fn higher(self) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().take_while(move |s| *s != self)
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Quick => "quick actions",
             Self::Meeting => "meeting",
+            Self::SystemAudio => "system audio",
         }
     }
 
@@ -1300,7 +1351,7 @@ impl ShellShortcut {
     pub fn wanted(self, stored: Option<&serde_json::Value>) -> Option<String> {
         match self {
             Self::Quick => quick_shortcut_from_setting(stored),
-            Self::Meeting => meeting_shortcut_from_setting(stored),
+            Self::Meeting | Self::SystemAudio => meeting_shortcut_from_setting(stored),
         }
     }
 
@@ -1314,6 +1365,19 @@ impl ShellShortcut {
                 let _ = std::thread::Builder::new().name("meeting-shortcut".into()).spawn(move || {
                     if let Err(e) = toggle_meeting(&app) {
                         tracing::warn!(error = %e, "meeting shortcut failed");
+                        apply_overlay_event(
+                            &app,
+                            OverlayEvent::Error { kind: OverlayErrorKind::Other, message: Some(e) },
+                        );
+                    }
+                });
+            }
+            Self::SystemAudio => {
+                // May wait for a dictation to close and for the permission prompt.
+                let app = app.clone();
+                let _ = std::thread::Builder::new().name("system-audio-shortcut".into()).spawn(move || {
+                    if let Err(e) = toggle_system_audio(&app) {
+                        tracing::warn!(error = %e, "system audio shortcut failed");
                         apply_overlay_event(
                             &app,
                             OverlayEvent::Error { kind: OverlayErrorKind::Other, message: Some(e) },
@@ -1338,7 +1402,7 @@ pub fn shortcut_conflict(
 }
 
 /// Error when the dictation shortcut `binding` is the same shortcut as the
-/// quick-action or meeting shortcut (`stored`: their stored setting values,
+/// quick-action, meeting or system-audio shortcut (`stored`: their stored setting values,
 /// as for [`shortcut_conflict`]). Compared as parsed bindings, so the order
 /// of modifiers does not matter.
 pub fn dictation_shortcut_conflict(
@@ -1346,7 +1410,7 @@ pub fn dictation_shortcut_conflict(
     stored: impl Fn(ShellShortcut) -> Option<serde_json::Value>,
 ) -> Option<String> {
     let mine = dint_shortcuts::parse_binding(binding.trim()).ok()?;
-    [ShellShortcut::Quick, ShellShortcut::Meeting].into_iter().find_map(|other| {
+    ShellShortcut::ALL.into_iter().find_map(|other| {
         let theirs = other.wanted(stored(other).as_ref())?;
         let theirs = dint_shortcuts::parse_binding(&theirs).ok()?;
         (theirs == mine).then(|| format!("{mine} is already the {} shortcut", other.label()))
@@ -1360,6 +1424,75 @@ pub fn toggle_meeting(app: &AppHandle) -> Result<String, String> {
     match crate::recording::control(app).toggle(target).map_err(crate::recording::message)? {
         (_, Some(id)) => Ok(id),
         _ => Ok("stopped".into()),
+    }
+}
+
+/// What the system-audio toggle does (pure; tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemAudioAction {
+    /// Start a system-audio-only recording.
+    Start,
+    /// Discard the running dictation, then start recording system audio.
+    SwitchFromDictation,
+    /// Stop the system-audio recording that is running.
+    Stop,
+    /// Something else runs; the message says what.
+    Busy(String),
+}
+
+/// Decide the system-audio toggle for `snap`; `system_only` = the running
+/// meeting records only the system audio.
+pub fn system_audio_action(snap: &dint_recording::ControlSnapshot, system_only: bool) -> SystemAudioAction {
+    use dint_recording::{DictationPhase, Kind, Phase};
+    match snap.recording {
+        Some(_) if snap.phase == Some(Phase::Starting) => {
+            SystemAudioAction::Busy("A recording is starting; try again in a moment".into())
+        }
+        Some(Kind::Meeting) if system_only => SystemAudioAction::Stop,
+        Some(k) => SystemAudioAction::Busy(k.busy_message(Kind::Meeting)),
+        None => match snap.dictation {
+            DictationPhase::Starting | DictationPhase::Recording => SystemAudioAction::SwitchFromDictation,
+            DictationPhase::Processing => {
+                SystemAudioAction::Busy("A dictation is still finishing; try again in a moment".into())
+            }
+            DictationPhase::Idle => SystemAudioAction::Start,
+        },
+    }
+}
+
+/// The running meeting records only the system audio.
+fn system_only_running(app: &AppHandle) -> bool {
+    matches!(
+        crate::recording::controller(app).status(dint_recording::Kind::Meeting),
+        Ok(Some(p)) if p.clone().meeting().is_some_and(|m| m.system_only)
+    )
+}
+
+/// Start recording the system audio (discarding a running dictation), or
+/// stop the system-audio recording. Returns the new meeting id or
+/// `"stopped"`. Blocking: may wait for the dictation to close and for the
+/// permission prompt.
+pub fn toggle_system_audio(app: &AppHandle) -> Result<String, String> {
+    let control = crate::recording::control(app);
+    match system_audio_action(&control.snapshot(), system_only_running(app)) {
+        SystemAudioAction::Stop => {
+            control.stop(Some(dint_recording::Kind::Meeting)).map_err(crate::recording::message)?;
+            Ok("stopped".into())
+        }
+        SystemAudioAction::Busy(msg) => Err(msg),
+        SystemAudioAction::Start => crate::meetings::start_system_audio_blocking(app),
+        SystemAudioAction::SwitchFromDictation => {
+            control.cancel_dictation();
+            // The dictation closes its microphone on its own thread.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while control.snapshot().dictation != dint_recording::DictationPhase::Idle {
+                if Instant::now() > deadline {
+                    return Err("The dictation did not stop in time; try again".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            crate::meetings::start_system_audio_blocking(app)
+        }
     }
 }
 
@@ -1415,15 +1548,10 @@ pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
     });
     use dint_plugin::ShortcutSource as _;
     // Settings written outside the settings page (sync, control API) skip
-    // the duplicate check: never let the meeting shortcut shadow quick actions.
-    let conflict = match which {
-        ShellShortcut::Meeting => shortcut_conflict(
-            &binding,
-            ShellShortcut::Quick,
-            read_shortcut(app, ShellShortcut::Quick).as_ref(),
-        ),
-        ShellShortcut::Quick => None,
-    };
+    // the duplicate check: never let a shortcut shadow a higher one (quick
+    // actions, then meeting).
+    let conflict =
+        which.higher().find_map(|h| shortcut_conflict(&binding, h, read_shortcut(app, h).as_ref()));
     let result = match conflict {
         Some(e) => Err(e),
         None => validate_quick_shortcut(&binding)
@@ -1441,22 +1569,24 @@ pub fn apply_shell_shortcut(app: &AppHandle, which: ShellShortcut) {
     }
 }
 
-/// Re-apply the shell shortcuts whenever `shortcuts.quick` or
-/// `shortcuts.meeting` changes, whoever wrote it (settings page, sync, control API).
+/// Re-apply the shell shortcuts whenever `shortcuts.quick`,
+/// `shortcuts.meeting` or `shortcuts.system_audio` changes, whoever wrote
+/// it (settings page, sync, control API).
 fn watch_quick_shortcut(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
     let rx = state.store().subscribe_settings();
     let app = app.clone();
     let _ = std::thread::Builder::new().name("quick-shortcut-watch".into()).spawn(move || {
         while let Ok(changed) = rx.recv() {
-            // The meeting shortcut depends on the quick one (conflict check):
-            // re-apply it whenever either changes.
+            // The meeting and system-audio shortcuts depend on the higher
+            // ones (conflict check): re-apply them whenever any changes.
             let quick = ShellShortcut::Quick.key();
             if changed.keys.iter().any(|k| k == quick) {
                 apply_shell_shortcut(&app, ShellShortcut::Quick);
             }
             if changed.keys.iter().any(|k| ShellShortcut::for_key(k).is_some()) {
                 apply_shell_shortcut(&app, ShellShortcut::Meeting);
+                apply_shell_shortcut(&app, ShellShortcut::SystemAudio);
             }
         }
     });
@@ -1495,6 +1625,8 @@ async fn open_settings_window(app: AppHandle) -> CmdResult<()> {
 pub struct QuickState {
     pub dictating: bool,
     pub meeting: bool,
+    /// The running meeting records only the system audio.
+    pub system_audio: bool,
     pub has_last_dictation: bool,
 }
 
@@ -1506,6 +1638,7 @@ async fn quick_state(app: AppHandle) -> CmdResult<QuickState> {
     Ok(QuickState {
         dictating: snap.dictation.holds_microphone(),
         meeting: snap.meeting(),
+        system_audio: snap.meeting() && system_only_running(&app),
         has_last_dictation,
     })
 }
@@ -1572,6 +1705,12 @@ fn run_quick_action(app: &AppHandle, action: &str) -> Result<String, String> {
                 let _ = w.hide();
             }
             toggle_meeting(app)
+        }
+        "toggle_system_audio" => {
+            if let Some(w) = app.get_webview_window(QUICK) {
+                let _ = w.hide();
+            }
+            toggle_system_audio(app)
         }
         "paste_last" => {
             release_focus(app);
@@ -1945,9 +2084,87 @@ mod tests {
         assert_eq!(ShellShortcut::for_key("shortcuts.meeting"), Some(ShellShortcut::Meeting));
         assert_eq!(ShellShortcut::for_key("shortcuts.quick"), Some(ShellShortcut::Quick));
         assert_eq!(ShellShortcut::for_key("ui.theme"), None);
-        assert_eq!(ShellShortcut::Meeting.other(), ShellShortcut::Quick);
+        assert_eq!(
+            ShellShortcut::Meeting.others().collect::<Vec<_>>(),
+            [ShellShortcut::Quick, ShellShortcut::SystemAudio]
+        );
         assert_eq!(ShellShortcut::Meeting.wanted(None), None);
         assert_eq!(ShellShortcut::Quick.wanted(None).as_deref(), Some(QUICK_SHORTCUT_DEFAULT));
+    }
+
+    #[test]
+    fn system_audio_shortcut_is_off_by_default_and_validated() {
+        use serde_json::json;
+        assert_eq!(ShellShortcut::for_key("shortcuts.system_audio"), Some(ShellShortcut::SystemAudio));
+        assert!(SHELL_SETTINGS.contains(&"shortcuts.system_audio"));
+        assert_eq!(ShellShortcut::SystemAudio.wanted(None), None);
+        assert_eq!(ShellShortcut::SystemAudio.wanted(Some(&json!(""))), None);
+        assert_eq!(
+            ShellShortcut::SystemAudio.wanted(Some(&json!(" ctrl+alt+s "))).as_deref(),
+            Some("ctrl+alt+s")
+        );
+        assert_eq!(
+            validate_shell_setting("shortcuts.system_audio", &json!("alt+ctrl+s")).unwrap(),
+            json!("ctrl+alt+s")
+        );
+        assert!(validate_shell_setting("shortcuts.system_audio", &json!("s")).is_err());
+        assert_eq!(
+            validate_quick_shortcut(SYSTEM_AUDIO_SHORTCUT_SUGGESTED).unwrap(),
+            SYSTEM_AUDIO_SHORTCUT_SUGGESTED
+        );
+        // Priority: quick actions, then meeting, then system audio.
+        assert_eq!(
+            ShellShortcut::SystemAudio.higher().collect::<Vec<_>>(),
+            [ShellShortcut::Quick, ShellShortcut::Meeting]
+        );
+        assert_eq!(ShellShortcut::Meeting.higher().collect::<Vec<_>>(), [ShellShortcut::Quick]);
+        assert_eq!(ShellShortcut::Quick.higher().count(), 0);
+        // Clashes with the meeting shortcut and the dictation shortcut.
+        assert!(
+            shortcut_conflict("ctrl+alt+s", ShellShortcut::SystemAudio, Some(&json!("alt+ctrl+s")))
+                .unwrap()
+                .contains("system audio")
+        );
+        let stored = |w: ShellShortcut| (w == ShellShortcut::SystemAudio).then(|| json!("ctrl+alt+s"));
+        assert!(dictation_shortcut_conflict("alt+ctrl+s", stored).unwrap().contains("system audio"));
+    }
+
+    #[test]
+    fn system_audio_toggle_decisions() {
+        use dint_recording::{ControlSnapshot, DictationPhase as D, Kind, Phase};
+        let snap = |dictation, recording: Option<Kind>, phase: Option<Phase>| ControlSnapshot {
+            dictation,
+            recording,
+            phase,
+            paused: false,
+        };
+        let idle = snap(D::Idle, None, None);
+        assert_eq!(system_audio_action(&idle, false), SystemAudioAction::Start);
+        // From the default dictation shortcut: switch over.
+        assert_eq!(
+            system_audio_action(&snap(D::Recording, None, None), false),
+            SystemAudioAction::SwitchFromDictation
+        );
+        assert_eq!(
+            system_audio_action(&snap(D::Starting, None, None), false),
+            SystemAudioAction::SwitchFromDictation
+        );
+        assert!(matches!(
+            system_audio_action(&snap(D::Processing, None, None), false),
+            SystemAudioAction::Busy(_)
+        ));
+        // A second press stops the system-audio recording, never a normal meeting.
+        let meeting = snap(D::Idle, Some(Kind::Meeting), Some(Phase::Recording));
+        assert_eq!(system_audio_action(&meeting, true), SystemAudioAction::Stop);
+        assert!(
+            matches!(system_audio_action(&meeting, false), SystemAudioAction::Busy(m) if m.contains("meeting"))
+        );
+        let starting = snap(D::Idle, Some(Kind::Meeting), Some(Phase::Starting));
+        assert!(matches!(system_audio_action(&starting, true), SystemAudioAction::Busy(_)));
+        let screen = snap(D::Idle, Some(Kind::Screen), Some(Phase::Recording));
+        assert!(
+            matches!(system_audio_action(&screen, false), SystemAudioAction::Busy(m) if m.contains("screen"))
+        );
     }
 
     #[test]
@@ -1958,7 +2175,7 @@ mod tests {
         // The dictation shortcut against both shell shortcuts.
         let stored = |meeting: &'static str| {
             move |w: ShellShortcut| match w {
-                ShellShortcut::Quick => None,
+                ShellShortcut::Quick | ShellShortcut::SystemAudio => None,
                 ShellShortcut::Meeting => Some(json!(meeting)),
             }
         };

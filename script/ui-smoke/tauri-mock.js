@@ -122,6 +122,8 @@
     shell_settings: () => ({
       theme: cfg.theme, overlayEnabled: true, overlayAnchor: "bottom_center", keepRunningInTray: true, autostart: false,
       autostartSupported: true, quickShortcut: "ctrl+alt+space", quickShortcutDefault: "ctrl+alt+space", quickShortcutError: null,
+      meetingShortcut: null, meetingShortcutDefault: "ctrl+alt+m", meetingShortcutError: null,
+      systemAudioShortcut: null, systemAudioShortcutDefault: "ctrl+alt+s", systemAudioShortcutError: null,
     }),
     set_shell_setting: () => null,
     validate_shortcut: (a) => a.binding,
@@ -267,7 +269,7 @@
     recommended_setup: () => ({ tier: "medium", ramGb: 16, live: "whisper-small", accurate: "parakeet-v3", alternatives: ["whisper-large-v3-turbo"], languages: ["nl", "en"] }),
     overlay_view: () => cfg.overlay || { state: "idle", visible: false, icon: null, text: "", level: null, timer: null, target_app: null, buttons: [], balloon: null, clickable: false, fix_tab: null },
     overlay_action: () => null,
-    quick_state: () => cfg.quick || { dictating: false, meeting: false, hasLastDictation: true },
+    quick_state: () => cfg.quick || { dictating: false, meeting: false, systemAudio: false, hasLastDictation: true },
     quick_action: () => "ok",
     show_quick: () => null,
     hide_quick: () => null,

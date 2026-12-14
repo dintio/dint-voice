@@ -16,6 +16,7 @@ const BUTTON_LABEL: Record<OverlayButton, string> = {
   fix: "Fix",
   copy: "Copy",
   open_history: "Open",
+  system_audio: "System audio",
 };
 
 /** Recording overlay: a compact pill with level bars, state, timer and buttons. Never takes focus. */

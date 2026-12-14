@@ -349,6 +349,10 @@ levels: Array<TrackLevel>, paused: boolean, warnings: Array<string>,
  */
 micOnly: boolean, 
 /**
+ * Recording only the system audio (no microphone track).
+ */
+systemOnly: boolean, 
+/**
  * Live draft transcript is running.
  */
 liveTranscript: boolean, 
@@ -417,7 +421,7 @@ export type OsVersion = { major: number, minor: number, patch: number, };
 /**
  * Buttons the overlay can show.
  */
-export type OverlayButton = "stop" | "lock" | "apply" | "ignore" | "undo" | "pause_meeting" | "resume_meeting" | "stop_meeting" | "fix" | "copy" | "open_history";
+export type OverlayButton = "stop" | "lock" | "apply" | "ignore" | "undo" | "pause_meeting" | "resume_meeting" | "stop_meeting" | "fix" | "copy" | "open_history" | "system_audio";
 
 /**
  * Overlay state (table "Toestanden").
@@ -508,7 +512,11 @@ export type Provider = { id: string, name: string, defaultBaseUrl: string, needs
 /**
  * State shown in the quick popup.
  */
-export type QuickState = { dictating: boolean, meeting: boolean, hasLastDictation: boolean, };
+export type QuickState = { dictating: boolean, meeting: boolean, 
+/**
+ * The running meeting records only the system audio.
+ */
+systemAudio: boolean, hasLastDictation: boolean, };
 
 /**
  * `notifications.quiet_hours`: minutes after midnight (local time), both `< 1440`.
@@ -593,7 +601,15 @@ meetingShortcut: string | null, meetingShortcutDefault: string,
 /**
  * Why the meeting shortcut is not working.
  */
-meetingShortcutError: string | null, };
+meetingShortcutError: string | null, 
+/**
+ * Shortcut that starts/stops a system-audio-only recording; `None` = off.
+ */
+systemAudioShortcut: string | null, systemAudioShortcutDefault: string, 
+/**
+ * Why the system-audio shortcut is not working.
+ */
+systemAudioShortcutError: string | null, };
 
 export type SkippedPlugin = { path: string, id: string | null, name: string, version: string | null, description: string, permissions: Array<string>, reason: string, 
 /**

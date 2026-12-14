@@ -8,7 +8,14 @@ export type OverlayAnchor = ShellSettings["overlayAnchor"];
 
 export type OverlayAction = OverlayButton | "cancel" | "dismiss";
 
-export type QuickAction = "toggle_dictation" | "toggle_meeting" | "paste_last" | "history" | "settings" | "main";
+export type QuickAction =
+  | "toggle_dictation"
+  | "toggle_meeting"
+  | "toggle_system_audio"
+  | "paste_last"
+  | "history"
+  | "settings"
+  | "main";
 
 
 export const shellApi = {
@@ -20,7 +27,8 @@ export const shellApi = {
       | "overlay.anchor"
       | "app.keep_running_in_tray"
       | "shortcuts.quick"
-      | "shortcuts.meeting",
+      | "shortcuts.meeting"
+      | "shortcuts.system_audio",
     value: unknown,
   ) => invoke<void>("set_shell_setting", { key, value }),
   /** Validate a shortcut; resolves to the normalized binding ("" = off). */

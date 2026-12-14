@@ -58,6 +58,8 @@ pub struct MeetingStatusDto {
     pub warnings: Vec<String>,
     /// No system-audio track is recording.
     pub mic_only: bool,
+    /// Recording only the system audio (no microphone track).
+    pub system_only: bool,
     /// Live draft transcript is running.
     pub live_transcript: bool,
     /// `[done, total]` transcription chunks while processing (only then).
@@ -85,6 +87,7 @@ fn status_dto(
     meeting: Id<Meeting>,
     warnings: &BTreeMap<&'static str, String>,
     live: bool,
+    system_only: bool,
 ) -> MeetingStatusDto {
     let st = s.state();
     let levels: Vec<TrackLevelDto> = s
@@ -100,6 +103,7 @@ fn status_dto(
         elapsed_ms: s.active_duration().as_millis() as u64,
         level,
         mic_only: !system_recording(s.track_status(CoreTrack::System)),
+        system_only,
         levels,
         paused: st == CoreState::Paused,
         warnings: warnings.values().cloned().collect(),
@@ -470,7 +474,13 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
     }
 
     fn status(&self, s: &RecordingSession) -> StatusPayload {
-        StatusPayload::Meeting(status_dto(s, self.meeting.id, &self.warnings, self.live.is_some()))
+        StatusPayload::Meeting(status_dto(
+            s,
+            self.meeting.id,
+            &self.warnings,
+            self.live.is_some(),
+            self.system_only,
+        ))
     }
 
     fn phase_status(&self, phase: Phase, _error: Option<&str>) -> StatusPayload {
@@ -479,6 +489,7 @@ impl ActiveKind<StatusPayload> for ActiveMeeting {
             _ => MeetingStatusDto {
                 state: phase.as_str().into(),
                 mic_only: !self.system_only && self.tracks.len() < 2,
+                system_only: self.system_only,
                 ..Default::default()
             },
         })
@@ -924,16 +935,30 @@ async fn meeting_start(app: AppHandle) -> CmdResult<String> {
 #[tauri::command]
 async fn system_audio_start(app: AppHandle) -> CmdResult<String> {
     if !ask_system_audio_first().await? {
-        return Err(CmdError::from(
-            "Dint Voice is not allowed to record system audio. Allow it under System Settings > Privacy & \
-             Security > Screen & System Audio Recording > System Audio Recording Only."
-                .to_owned(),
-        ));
+        return Err(CmdError::from(SYSTEM_AUDIO_DENIED.to_owned()));
     }
+    start_system_audio_only(&app).map_err(CmdError::from)
+}
+
+/// Shown when the OS denies System Audio Recording.
+pub const SYSTEM_AUDIO_DENIED: &str = "Dint Voice is not allowed to record system audio. Allow it under System \
+     Settings > Privacy & Security > Screen & System Audio Recording > System Audio Recording Only.";
+
+/// Start a system-audio-only recording (no microphone); returns the
+/// meeting id. Blocking: asks for the permission first when it was never
+/// asked. Used by the shortcut, the overlay and the quick popup.
+pub fn start_system_audio_blocking(app: &AppHandle) -> Result<String, String> {
+    if dint_capture::system_audio_needs_prompt() && !dint_capture::request_system_audio_permission() {
+        return Err(SYSTEM_AUDIO_DENIED.to_owned());
+    }
+    start_system_audio_only(app)
+}
+
+fn start_system_audio_only(app: &AppHandle) -> Result<String, String> {
     let handle = app.clone();
-    crate::recording::control(&app)
+    crate::recording::control(app)
         .start_recording(Kind::Meeting, |precheck| start_with_sources(&handle, precheck, Sources::SystemOnly))
-        .map_err(|e| CmdError::from(e.message))
+        .map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -1425,6 +1450,7 @@ mod tests {
             paused: false,
             warnings: vec![],
             mic_only: false,
+            system_only: false,
             live_transcript: true,
             progress: None,
         };
@@ -1432,6 +1458,7 @@ mod tests {
         assert_eq!(v["levels"][1]["track"], "system");
         assert_eq!(v["levels"][1]["level"], 0.25);
         assert_eq!(v["micOnly"], false);
+        assert_eq!(v["systemOnly"], false);
         assert_eq!(v["liveTranscript"], true);
         assert!(v.get("progress").is_none(), "progress only while transcribing");
         let p =

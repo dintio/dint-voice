@@ -45,7 +45,17 @@ export function QuickWindow() {
 
   const items: Item[] = [
     { action: "toggle_dictation", label: state?.dictating ? "Stop dictation" : "Start dictation" },
-    { action: "toggle_meeting", label: state?.meeting ? "Stop meeting" : "Start meeting" },
+    {
+      action: "toggle_meeting",
+      label: state?.meeting && !state.systemAudio ? "Stop meeting" : "Start meeting",
+      disabled: state ? state.systemAudio : false,
+    },
+    {
+      action: "toggle_system_audio",
+      label: state?.systemAudio ? "Stop system audio" : "Record system audio",
+      hint: state?.dictating ? "Discards this dictation" : "Only what this computer plays, transcribed",
+      disabled: state ? state.meeting && !state.systemAudio : false,
+    },
     {
       action: "paste_last",
       label: "Paste last dictation",
