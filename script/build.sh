@@ -10,6 +10,7 @@
 #
 # Updater signing: uses $TAURI_SIGNING_PRIVATE_KEY, else ~/.tauri/dint-voice.key (see docs/RELEASING.md).
 # Without a key the build still works, but skips the signed updater artifacts.
+# TAURI_SIGNING_KEY_FILE overrides the key file path.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -66,8 +67,9 @@ else
   ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
 fi
 
-echo "==> pnpm tauri build ${ARGS[*]} ${EXTRA[*]:-}"
-pnpm tauri build "${ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"}
+# `${X[@]+...}` keeps empty arrays safe under `set -u` on macOS's bash 3.2.
+echo "==> pnpm tauri build ${ARGS[*]:-} ${EXTRA[*]:-}"
+pnpm tauri build ${ARGS[@]+"${ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}
 
 BUNDLE_DIR="$ROOT/target/$PROFILE/bundle"
 echo
@@ -76,6 +78,10 @@ find "$BUNDLE_DIR" -maxdepth 2 -mindepth 2 \( -name '*.app' -o -name '*.dmg' -o 
   -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.sig' \) -print 2>/dev/null | sed "s|^$ROOT/|  |"
 
 APP="$BUNDLE_DIR/macos/Dint Voice.app"
+if [[ ($INSTALL -eq 1 || $RUN -eq 1) && "$(uname -s)" == "Darwin" && ! -d "$APP" ]]; then
+  echo "No app bundle at $APP (was the 'app' bundle skipped?)" >&2
+  exit 1
+fi
 if [[ $INSTALL -eq 1 ]]; then
   # A fixed location keeps macOS permission grants (Accessibility, Microphone) across rebuilds.
   echo "==> Installing to /Applications/Dint Voice.app"
@@ -86,6 +92,7 @@ if [[ $INSTALL -eq 1 ]]; then
 elif [[ $RUN -eq 1 ]]; then
   case "$(uname -s)" in
     Darwin) open "$APP" ;;
+    MINGW*|MSYS*|CYGWIN*) exec "$ROOT/target/$PROFILE/dint-voice.exe" ;;
     *) exec "$ROOT/target/$PROFILE/dint-voice" ;;
   esac
 fi

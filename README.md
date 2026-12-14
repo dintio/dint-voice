@@ -44,7 +44,7 @@ cargo build -p dint-ipc --bin dint   # the `dint` command-line tool
 cargo test --workspace               # Rust tests (run `pnpm --dir apps/desktop/ui build` once first)
 ```
 
-Or use the start scripts, which check the requirements and install the JS deps first:
+Or use the start scripts (bash: macOS, Linux, Git Bash on Windows), which check the requirements and install the JS deps first:
 
 ```sh
 script/dev.sh                # development build: `pnpm tauri dev` (--data-dir DIR, --seed for sample data in /tmp/dv)

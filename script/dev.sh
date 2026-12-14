@@ -4,7 +4,7 @@
 # Usage:
 #   script/dev.sh                     # run on your normal data directory
 #   script/dev.sh --data-dir /tmp/dv  # run on a separate data directory (coexists with the normal app)
-#   script/dev.sh --seed              # same, but on /tmp/dv filled with sample data
+#   script/dev.sh --seed              # same, but on /tmp/dv filled with sample data (seeds once)
 #   script/dev.sh -- --release        # extra args after `--` go to `pnpm tauri dev`
 #
 # Env: DINT_LOG (or RUST_LOG) sets the log level, default `info,dint=debug`.
@@ -44,10 +44,14 @@ fi
 
 if [[ $SEED -eq 1 ]]; then
   DATA_DIR="${DATA_DIR:-/tmp/dv}"
-  echo "==> Seeding sample data into $DATA_DIR"
-  # `generate_context!` embeds ui/dist, so cargo needs a UI build first.
-  [[ -d apps/desktop/ui/dist ]] || pnpm --dir apps/desktop/ui build
-  DINT_VOICE_DATA_DIR="$DATA_DIR" cargo run -p dint-store --example seed
+  if [[ -f "$DATA_DIR/voice.db" ]]; then
+    echo "==> $DATA_DIR/voice.db exists, not seeding again (delete $DATA_DIR to reseed)"
+  else
+    echo "==> Seeding sample data into $DATA_DIR"
+    # `generate_context!` embeds ui/dist, so cargo needs a UI build first.
+    [[ -d apps/desktop/ui/dist ]] || pnpm --dir apps/desktop/ui build
+    DINT_VOICE_DATA_DIR="$DATA_DIR" cargo run -p dint-store --example seed
+  fi
 fi
 
 if [[ -n "$DATA_DIR" ]]; then
