@@ -83,32 +83,55 @@ pub fn refresh_in_background(app: &AppHandle) {
     let handle = app.clone();
     let _ = std::thread::Builder::new().name("dint-local-model-list".into()).spawn(move || {
         loop {
-            if !handle.state::<AppState>().ai.config().settings.local_only {
-                let m = handle.state::<LocalModels>();
-                let before = m.ai.online().map(|l| l.fetched_at);
-                refresh(&m, false);
-                if m.ai.online().map(|l| l.fetched_at) != before {
-                    let _ = handle.emit(LIST_EVENT, ());
-                }
+            let local_only = handle.state::<AppState>().ai.config().settings.local_only;
+            let m = handle.state::<LocalModels>();
+            if should_auto_refresh(local_only, m.ai.online().as_ref(), unix_secs(), ram_gb(&m))
+                && refresh(&m, false)
+            {
+                let _ = handle.emit(LIST_EVENT, ());
             }
             std::thread::sleep(REFRESH_CHECK);
         }
     });
 }
 
+/// Fetch automatically only when "Local only" is off and the cached list is
+/// missing or stale (older than a day, or made for another amount of memory).
+fn should_auto_refresh(
+    local_only: bool,
+    list: Option<&dint_localai::online::OnlineList>,
+    now: u64,
+    ram_gb: f64,
+) -> bool {
+    !local_only && list.is_none_or(|l| l.is_stale(now, ram_gb))
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// Refresh the online list (`force`: even when fresh); remembers the error.
-/// Concurrent callers skip instead of fetching twice.
-fn refresh(m: &LocalModels, force: bool) {
+/// Concurrent callers skip instead of fetching twice. Returns whether this
+/// call ran the refresh (the caller then tells the UI, success or failure).
+fn refresh(m: &LocalModels, force: bool) -> bool {
     {
         let mut r = lock(&m.refresh);
         if r.running {
-            return;
+            return false;
         }
         r.running = true;
     }
+    // Clears `running` even if the refresh panics.
+    struct Running<'a>(&'a LocalModels);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.refresh).running = false;
+        }
+    }
+    let running = Running(m);
     let result = m.ai.refresh_online(dint_localai::online::HF_URL, ram_gb(m), force);
+    drop(running);
     let mut r = lock(&m.refresh);
-    r.running = false;
     match result {
         Ok(l) => {
             tracing::info!(models = l.top.len(), "local model list up to date");
@@ -119,6 +142,7 @@ fn refresh(m: &LocalModels, force: bool) {
             r.error = Some(e.to_string());
         }
     }
+    true
 }
 
 /// First start (onboarding not finished): look for models already on this
@@ -622,8 +646,10 @@ pub async fn local_models_found(app: AppHandle, rescan: Option<bool>) -> CmdResu
 pub async fn local_models_refresh(app: AppHandle) -> CmdResult<LocalModelsDto> {
     tauri::async_runtime::spawn_blocking(move || {
         let m = app.state::<LocalModels>();
-        refresh(&m, true);
-        let _ = app.emit(LIST_EVENT, ());
+        // When the background refresh is running, it emits the event when done.
+        if refresh(&m, true) {
+            let _ = app.emit(LIST_EVENT, ());
+        }
         dto(&app.state::<AppState>(), &m)
     })
     .await
@@ -791,7 +817,10 @@ mod tests {
             l.models.push(dint_localai::LocalModel {
                 id: (*id).into(),
                 file: format!("{id}-Q4_K_M.gguf"),
-                url: format!("https://huggingface.co/o/r/resolve/x/{id}-Q4_K_M.gguf"),
+                url: format!(
+                    "https://huggingface.co/unsloth/{id}-GGUF/resolve/{}/{id}-Q4_K_M.gguf",
+                    "a".repeat(40)
+                ),
                 ..base
             });
             l.top.push((*id).into());
@@ -800,6 +829,28 @@ mod tests {
         l.recommended = Some(recommended.into());
         dint_localai::online::save(dir, &l).unwrap();
         l
+    }
+
+    #[test]
+    fn the_list_refreshes_by_itself_only_when_stale_and_not_local_only() {
+        let l = dint_localai::online::OnlineList { fetched_at: 1_000, ram_gb: 16.0, ..Default::default() };
+        let day = dint_localai::online::MAX_AGE_SECS;
+        assert!(should_auto_refresh(false, None, 1_000, 16.0), "nothing cached yet");
+        assert!(!should_auto_refresh(false, Some(&l), 1_000 + day - 1, 16.0), "fresh");
+        assert!(should_auto_refresh(false, Some(&l), 1_000 + day, 16.0), "a day old");
+        assert!(should_auto_refresh(false, Some(&l), 1_000, 64.0), "more memory");
+        // Local only: never by itself (the Refresh button still works).
+        assert!(!should_auto_refresh(true, None, 1_000, 16.0));
+        assert!(!should_auto_refresh(true, Some(&l), 1_000 + day, 16.0));
+    }
+
+    #[test]
+    fn a_refresh_already_running_is_not_started_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = LocalModels::new(Arc::new(LocalAi::with_release(dir.path(), None)));
+        lock(&m.refresh).running = true;
+        assert!(!refresh(&m, true));
+        assert!(lock(&m.refresh).running);
     }
 
     #[test]
