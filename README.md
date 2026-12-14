@@ -44,6 +44,15 @@ cargo build -p dint-ipc --bin dint   # the `dint` command-line tool
 cargo test --workspace               # Rust tests (run `pnpm --dir apps/desktop/ui build` once first)
 ```
 
+Or use the start scripts, which check the requirements and install the JS deps first:
+
+```sh
+script/dev.sh                # development build: `pnpm tauri dev` (--data-dir DIR, --seed for sample data in /tmp/dv)
+script/build.sh              # production build: installers in target/release/bundle/ (--run, --install, --debug)
+```
+
+`pnpm start:dev` / `pnpm start:prod` do the same. `script/build.sh` signs the updater bundles with `~/.tauri/dint-voice.key` (or `$TAURI_SIGNING_PRIVATE_KEY`) and skips the updater artifacts when there is no key. On macOS, `script/build.sh --install` copies the app to `/Applications` so Accessibility and Microphone permissions stay granted across rebuilds.
+
 The Tauri CLI comes from the pnpm workspace (`@tauri-apps/cli`), so use `pnpm tauri dev` / `pnpm tauri build` (or `pnpm dev` / `pnpm build`); `cargo tauri` works too if you installed `tauri-cli` with cargo. Plain `cargo build` of the app needs `apps/desktop/ui/dist`, so build the UI first.
 
 More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#development). Releases and auto-update: [docs/RELEASING.md](docs/RELEASING.md).
