@@ -65,8 +65,7 @@ export function useDictationShortcut(): { binding: string; mode: "hold" | "toggl
 
 /**
  * Start / stop a dictation from the main window. Dictations started here are
- * not typed into Dint Voice itself; the backend saves them to the history only
- * (`history_only_for_own_window` in apps/desktop/src/ai/mod.rs).
+ * saved to the history without typing (`start_dictation` with `historyOnly`).
  */
 export function DictationButton({
   shortcut,
@@ -96,7 +95,7 @@ export function DictationButton({
     setError(null);
     try {
       if (recording) await api.stopDictation();
-      else await api.startDictation();
+      else await api.startDictation(true);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -104,7 +103,7 @@ export function DictationButton({
     }
   };
 
-  // Hold mode: the shortcut cannot stop a dictation started here, so only show it on Start.
+  // Hold mode: "hold to talk" does not describe stopping, so only show it on Start.
   const showKeys = !transcribing && (!recording || shortcut?.mode === "toggle");
   const hint = shortcut
     ? shortcut.mode === "hold"

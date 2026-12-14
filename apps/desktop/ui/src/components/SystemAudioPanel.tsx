@@ -21,7 +21,10 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
   /** Id of the recording this panel started (other meetings are not shown here). */
   const [mine, setMine] = useState<string | null>(null);
   const { busy, run } = useAction({ onError: (e) => setError(errorText(e)), onSuccess: () => setError(null) });
-  const shortcut = useShellShortcuts()?.systemAudioShortcut;
+  const shortcuts = useShellShortcuts();
+  const shortcut = shortcuts?.systemAudioShortcut;
+  // Only system-only recordings show here; the meeting shortcut stops those too.
+  const stopShortcut = shortcut || shortcuts?.meetingShortcut;
 
   const refresh = useCallback(() => {
     meetingsApi.systemAudioStatus().then(setSys).catch(() => {});
@@ -92,9 +95,9 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
           <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
             {status.paused ? "Resume" : "Pause"}
           </button>
-          <button className="btn primary" disabled={busy} aria-keyshortcuts={shortcutAria(shortcut)} onClick={stop}>
+          <button className="btn primary" disabled={busy} aria-keyshortcuts={shortcutAria(stopShortcut)} onClick={stop}>
             Stop
-            <ShortcutKeys binding={shortcut} />
+            <ShortcutKeys binding={stopShortcut} />
           </button>
         </div>
       ) : (

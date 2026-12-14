@@ -152,21 +152,25 @@ pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
             let reg = state.registry();
             modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
         }
-        history_only_for_own_window(cfg, target);
+        let requested =
+            handle.try_state::<crate::dictation::Runtime>().is_some_and(|r| r.take_history_only());
+        history_only_session(cfg, target, requested);
         tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
         crate::local_ai::warm_for_dictation(&handle, &mode);
         cfg.voice_mode = Some(mode);
     })));
 }
 
-/// A dictation started while Dint Voice itself has focus (the Start dictation
-/// button) has nowhere to type: insertion refuses our own windows. Keep it in
-/// the history only, so it finishes as a normal dictation instead of "not inserted".
-fn history_only_for_own_window(
+/// Keep the dictation in the history only (no typing) when the Start dictation
+/// button asked for it (`requested`; works on every OS) or when Dint Voice
+/// itself is focused (macOS: insertion refuses our own windows). It then ends
+/// as a normal saved dictation instead of "not inserted".
+fn history_only_session(
     cfg: &mut dint_dictation::DictationConfig,
     target: Option<&dint_plugin::TargetApp>,
+    requested: bool,
 ) {
-    if target.is_some_and(|t| t.id.starts_with("io.dint.voice")) {
+    if requested || target.is_some_and(|t| crate::dictation::is_own_app(&t.id)) {
         cfg.insert = false;
         cfg.live = false;
     }
@@ -982,15 +986,20 @@ mod tests {
     fn dictating_into_dint_voice_keeps_the_text_in_history() {
         // Started from the app's own window (Dictations page button): nothing to
         // type into, so save without inserting instead of failing as "not inserted".
+        let fresh = || dint_dictation::DictationConfig { insert: true, live: true, ..Default::default() };
         for own in ["io.dint.voice", "io.dint.voice.dev"] {
-            let mut cfg = dint_dictation::DictationConfig { insert: true, live: true, ..Default::default() };
-            history_only_for_own_window(&mut cfg, Some(&target(own)));
+            let mut cfg = fresh();
+            history_only_session(&mut cfg, Some(&target(own)), false);
             assert!(!cfg.insert && !cfg.live, "{own}");
         }
         for other in [Some(target("com.apple.mail")), Some(target("")), None] {
-            let mut cfg = dint_dictation::DictationConfig { insert: true, live: true, ..Default::default() };
-            history_only_for_own_window(&mut cfg, other.as_ref());
+            let mut cfg = fresh();
+            history_only_session(&mut cfg, other.as_ref(), false);
             assert!(cfg.insert && cfg.live, "{other:?}");
+            // Windows/Linux report no focused app: the button's explicit request still applies.
+            let mut cfg = fresh();
+            history_only_session(&mut cfg, other.as_ref(), true);
+            assert!(!cfg.insert && !cfg.live, "requested, {other:?}");
         }
     }
 

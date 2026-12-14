@@ -68,7 +68,7 @@ describe("DictationButton", () => {
     expect(caps(button)).toEqual(["Ctrl", "Alt", "Space"]);
     expect(button.getAttribute("aria-keyshortcuts")).toBe("Control+Alt+Space");
     fireEvent.click(button);
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_dictation", undefined));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_dictation", { historyOnly: true }));
   });
 
   it("turns into a stop button while recording", async () => {
