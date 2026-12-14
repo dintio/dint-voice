@@ -5,6 +5,7 @@ import { useModelDownload } from "../hooks";
 import { LANGUAGE_NAMES, LANGUAGES, modeName, modesApi, type ModesState } from "../api/ai";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "./UpdateBanner";
+import { SETUP_CHANGED } from "./SpeechModelBanner";
 import { errorText } from "../utils";
 
 const SHORTCUTS: { value: string; label: string }[] = [
@@ -57,6 +58,7 @@ export function DictationSettings() {
       setError(null);
       await api.setSetting(key, value);
       setSetup(await api.applyDictationSettings());
+      window.dispatchEvent(new Event(SETUP_CHANGED));
     } catch (e) {
       setError(errorText(e));
     }
