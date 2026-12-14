@@ -2,7 +2,9 @@
 // each is good for, download/delete and which AI task uses which model.
 import { useCallback, useEffect, useState } from "react";
 import {
+  formatCount,
   formatSize,
+  listStatus,
   LLM_TASKS,
   LOCAL_PROVIDER,
   localAiApi,
@@ -31,6 +33,7 @@ export function ModelsPage() {
   useEffect(load, [load]);
   // AI settings changed elsewhere (e.g. the AI section): refresh "used for".
   useTauriEvent("ai-changed", load);
+  useTauriEvent("local-models-changed", load);
   useTauriEvent("local-model-download", (p) => {
     if (p.done) {
       setProgress(null);
@@ -77,6 +80,16 @@ export function ModelsPage() {
       {data && (
         <>
           <TaskOverview data={data} />
+          <div className="local-picker-head">
+            <p className="small muted">{listStatus(data.list)}</p>
+            <button
+              className="btn small"
+              disabled={busy === "refresh" || data.list.refreshing}
+              onClick={() => run("refresh", () => localAiApi.refresh())}
+            >
+              {busy === "refresh" ? "Updating…" : "Refresh list"}
+            </button>
+          </div>
           {data.supported && !data.runtimeInstalled && (
             <p className="small muted">
               The first download also fetches the llama.cpp engine ({formatSize(data.runtimeSizeBytes)}, version{" "}
@@ -173,11 +186,13 @@ function ModelCard(props: {
       <div className="card-head">
         <div>
           <div className="card-title">
-            {m.name} {m.recommended && <span className="tag accent">Recommended</span>}
+            {m.rank ? <span className="tag">#{m.rank}</span> : null} {m.name}{" "}
+            {m.recommended && <span className="tag accent">Recommended</span>}
           </div>
           <div className="row-meta">
             {formatSize(m.sizeBytes)} · {m.minRamGb} GB+ memory · {Math.round(m.contextTokens / 1024)}k context ·{" "}
             {m.license}
+            {m.downloads ? ` · ${formatCount(m.downloads)} downloads/month` : ""}
           </div>
         </div>
         {m.installed && <span className="tag status-ready">Downloaded</span>}

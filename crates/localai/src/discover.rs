@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{LocalAi, PROVIDER_ID, catalog};
+use crate::{LocalAi, PROVIDER_ID};
 
 const OLLAMA: &str = "ollama";
 const LMSTUDIO: &str = "lmstudio";
@@ -87,13 +87,13 @@ fn home_dir() -> Option<PathBuf> {
 
 /// Scan this computer. Takes at most about two probe timeouts plus disk listing.
 pub fn scan(ai: &LocalAi, ram_gb: f64) -> Discovery {
-    let own: Vec<FoundModel> = catalog()
+    let own: Vec<FoundModel> = ai
+        .installed()
         .into_iter()
-        .filter(|m| ai.is_installed(m.id))
         .map(|m| FoundModel {
             provider: PROVIDER_ID.into(),
-            model: m.id.into(),
-            name: m.name.into(),
+            model: m.id,
+            name: m.name,
             size_bytes: Some(m.size_bytes),
             ready: true,
             fits: true,

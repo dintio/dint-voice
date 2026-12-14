@@ -5,7 +5,7 @@
 //   { theme: "light"|"dark", onboardingDone: bool, overlay: OverlayView|null, quick: QuickState|null }
 // Test hooks: window.__dintMock.emit(event, payload), window.__dintMock.unknown (unmocked commands).
 (() => {
-  const cfg = Object.assign({ theme: "light", onboardingDone: true, overlay: null, quick: null }, window.__DINT_SMOKE__ || {});
+  const cfg = Object.assign({ theme: "light", onboardingDone: true, overlay: null, quick: null, aiProvider: null }, window.__DINT_SMOKE__ || {});
   const NOW = Date.parse("2026-12-09T14:05:00Z");
   const iso = (minAgo) => new Date(NOW - minAgo * 60000).toISOString();
 
@@ -94,11 +94,12 @@
     { id: "lmstudio", name: "LM Studio", defaultBaseUrl: "http://localhost:1234", needsKey: false, local: true, experimental: false },
     { id: "openai", name: "OpenAI", defaultBaseUrl: "https://api.openai.com/v1", needsKey: true, local: false, experimental: false },
     { id: "anthropic", name: "Anthropic", defaultBaseUrl: "https://api.anthropic.com", needsKey: true, local: false, experimental: false },
+    { id: "dint-local", name: "Dint local models (free)", defaultBaseUrl: "", needsKey: false, local: true, experimental: false },
   ];
   const aiSettings = {
-    provider: "ollama",
+    provider: cfg.aiProvider || "ollama",
     baseUrl: "",
-    model: "llama3.2",
+    model: cfg.aiProvider === "dint-local" ? "qwen3.5-2b" : "llama3.2",
     tasks: {},
     sttEngine: "local",
     sttCloud: "openai",
@@ -214,15 +215,16 @@
     local_models: () => ({
       supported: true, runtimeInstalled: true, runtimeVersion: "b13132", runtimeSizeBytes: 17266103, running: false,
       downloading: null, ramGb: 8, suggested: "qwen3.5-2b", modelsDir: "/Users/demo/Library/Application Support/io.dint.voice/local-ai/models",
+      list: { source: "online", fetchedAt: Math.floor(Date.now() / 1000) - 7200, refreshing: false, error: null },
       tasks: [
         { task: "cleanup", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "autocorrect", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "summary", provider: "openai", model: "gpt-4o-mini" },
       ],
       models: [
-        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 32768, goodFor: ["cleanup", "autocorrect"], recommended: false, installed: false, partialBytes: null, usedFor: [] },
-        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 32768, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
-        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 16, contextTokens: 32768, goodFor: ["summary"], recommended: false, installed: false, partialBytes: 1200000000, usedFor: [] },
+        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 32768, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, rank: 1, downloads: 936545, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
+        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 16, contextTokens: 32768, goodFor: ["summary"], recommended: false, rank: 2, downloads: 650566, installed: false, partialBytes: 1200000000, usedFor: [] },
+        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 32768, goodFor: ["cleanup", "autocorrect"], recommended: false, rank: 3, downloads: 254215, installed: false, partialBytes: null, usedFor: [] },
       ],
     }),
     local_model_download: () => null,
@@ -237,6 +239,7 @@
       best: 0,
     }),
     local_model_use_found: () => null,
+    local_models_refresh: () => handlers.local_models(),
     ai_settings_get: () => ({ settings: aiSettings, providers, sttProviders: ["openai", "groq"], keys: { "llm.openai": true }, errors: {}, secretBackend: "keychain" }),
     ai_settings_set: (a) => ({ ...handlers.ai_settings_get(), settings: a.settings }),
     cliproxy_accounts: () => [],

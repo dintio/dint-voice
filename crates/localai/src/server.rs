@@ -7,13 +7,14 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dint_exec::{ApprovedTool, ManagedChild, SpawnOptions, ToolRegistry};
 use dint_plugin::{PluginError, Result};
 
 use crate::catalog::{self, LocalModel};
+use crate::online::{self, OnlineList};
 use crate::runtime::{self, Release};
 
 /// Tool id in the `dint-exec` allowlist.
@@ -52,6 +53,8 @@ pub struct LocalAi {
     /// Last warm-up (unix seconds), so dictation starts do not spam loads.
     last_warm: AtomicU64,
     stopped: AtomicBool,
+    /// Top models for this computer from Hugging Face (cached on disk).
+    online: RwLock<Option<OnlineList>>,
 }
 
 static GLOBAL: OnceLock<Arc<LocalAi>> = OnceLock::new();
@@ -72,8 +75,11 @@ impl LocalAi {
     }
 
     pub fn with_release(root: impl Into<PathBuf>, release: Option<Release>) -> Self {
+        let root = root.into();
+        let online = RwLock::new(online::load(&root));
         Self {
-            root: root.into(),
+            online,
+            root,
             release,
             key: random_key(),
             registry: ToolRegistry::new(),
@@ -106,18 +112,64 @@ impl LocalAi {
     }
 
     pub fn model_path(&self, m: &LocalModel) -> PathBuf {
-        self.models_dir().join(m.file)
+        self.models_dir().join(&m.file)
+    }
+
+    /// The online list (cached), if one was fetched.
+    pub fn online(&self) -> Option<OnlineList> {
+        self.online.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Every model Dint knows: built-in first, then the online list's.
+    pub fn known(&self) -> Vec<LocalModel> {
+        let mut all = catalog::catalog();
+        if let Some(l) = self.online.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            for m in &l.models {
+                if !all.iter().any(|b| b.id == m.id) {
+                    all.push(m.clone());
+                }
+            }
+        }
+        all
+    }
+
+    /// A known model (built-in or from the online list).
+    pub fn find(&self, id: &str) -> Option<LocalModel> {
+        catalog::find(id).or_else(|| {
+            self.online.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.find(id).cloned())
+        })
+    }
+
+    fn file_ok(&self, m: &LocalModel) -> bool {
+        fs::metadata(self.model_path(m)).is_ok_and(|md| md.is_file() && md.len() == m.size_bytes)
     }
 
     /// File present with the expected size (the digest is checked at download).
     pub fn is_installed(&self, id: &str) -> bool {
-        catalog::find(id).is_some_and(|m| {
-            fs::metadata(self.model_path(&m)).is_ok_and(|md| md.is_file() && md.len() == m.size_bytes)
-        })
+        self.find(id).is_some_and(|m| self.file_ok(&m))
     }
 
     pub fn installed(&self) -> Vec<LocalModel> {
-        catalog::catalog().into_iter().filter(|m| self.is_installed(m.id)).collect()
+        self.known().into_iter().filter(|m| self.file_ok(m)).collect()
+    }
+
+    /// Fetch the top models for `ram_gb` from `base_url` (normally
+    /// [`online::HF_URL`]) unless the cached list is fresh (`force` fetches
+    /// anyway). Downloaded models of an older list stay known. On failure the
+    /// cached list is kept.
+    pub fn refresh_online(&self, base_url: &str, ram_gb: f64, force: bool) -> Result<OnlineList> {
+        let now = unix_secs();
+        let prev = self.online();
+        if !force && let Some(l) = prev.as_ref().filter(|l| !l.is_stale(now, ram_gb)) {
+            return Ok(l.clone());
+        }
+        let fresh = online::fetch(base_url, ram_gb, now).map_err(failed)?;
+        let merged = online::merge(fresh, prev.as_ref(), &|m| self.file_ok(m));
+        if let Err(e) = online::save(&self.root, &merged) {
+            tracing::warn!(%e, "cannot cache the online model list");
+        }
+        *self.online.write().unwrap_or_else(|e| e.into_inner()) = Some(merged.clone());
+        Ok(merged)
     }
 
     /// Download the runtime (if needed) and then model `id`. `progress(phase, done, total)`
@@ -128,7 +180,7 @@ impl LocalAi {
         progress: &mut dyn FnMut(&str, u64, Option<u64>),
         cancel: &AtomicBool,
     ) -> Result<()> {
-        let model = catalog::find(id).ok_or_else(|| failed(format!("unknown local model '{id}'")))?;
+        let model = self.find(id).ok_or_else(|| failed(format!("unknown local model '{id}'")))?;
         let release = self.release.ok_or_else(|| failed("Local AI is not available on this computer"))?;
         if !runtime::is_installed(&self.root, &release) {
             runtime::install(&self.root, &release, &mut |d, t| progress("runtime", d, t), cancel)?;
@@ -136,9 +188,9 @@ impl LocalAi {
         if !self.is_installed(id) {
             dint_engine::fetch(
                 &self.model_path(&model),
-                model.url,
+                &model.url,
                 Some(model.size_bytes),
-                Some(model.sha256),
+                Some(&model.sha256),
                 &mut |d, t| progress("model", d, t),
                 cancel,
             )?;
@@ -149,7 +201,7 @@ impl LocalAi {
 
     /// Delete a downloaded model (and a half download). The server restarts.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let model = catalog::find(id).ok_or_else(|| failed(format!("unknown local model '{id}'")))?;
+        let model = self.find(id).ok_or_else(|| failed(format!("unknown local model '{id}'")))?;
         // Hold the start lock so no new server picks the file up meanwhile.
         let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         self.restart();
@@ -362,7 +414,7 @@ fn ini_safe(p: &Path) -> bool {
 pub fn preset_ini(models: &[LocalModel], dir: &Path) -> String {
     let mut s = format!("[*]\nreasoning = off\nsleep-idle-seconds = {IDLE_UNLOAD_SECS}\n");
     for m in models {
-        let path = dir.join(m.file);
+        let path = dir.join(&m.file);
         s.push_str(&format!("\n[{}]\nmodel = {}\nctx-size = {}\n", m.id, path.display(), m.ctx));
     }
     s
@@ -439,7 +491,7 @@ mod tests {
         assert!(ini.starts_with("[*]\nreasoning = off\n"));
         for m in &models {
             // `display()` keeps the platform separator (`\` on Windows).
-            let path = Path::new("/data/models").join(m.file);
+            let path = Path::new("/data/models").join(&m.file);
             assert!(ini.contains(&format!("[{}]\nmodel = {}\nctx-size = {}", m.id, path.display(), m.ctx)));
         }
     }
@@ -482,14 +534,14 @@ mod tests {
         let m = catalog::find("qwen3.5-0.8b").unwrap();
         fs::create_dir_all(ai.models_dir()).unwrap();
         fs::write(ai.model_path(&m), b"short").unwrap();
-        assert!(!ai.is_installed(m.id));
+        assert!(!ai.is_installed(&m.id));
         fs::File::create(ai.model_path(&m)).unwrap().set_len(m.size_bytes).unwrap();
-        assert!(ai.is_installed(m.id));
+        assert!(ai.is_installed(&m.id));
         assert_eq!(ai.installed().len(), 1);
         fs::write(part_path(&ai.model_path(&catalog::find("gemma-3-1b").unwrap())), b"abc").unwrap();
         assert_eq!(ai.partial_bytes(&catalog::find("gemma-3-1b").unwrap()), Some(3));
-        ai.delete(m.id).unwrap();
-        assert!(!ai.is_installed(m.id));
+        ai.delete(&m.id).unwrap();
+        assert!(!ai.is_installed(&m.id));
         ai.delete("gemma-3-1b").unwrap();
         assert_eq!(ai.partial_bytes(&catalog::find("gemma-3-1b").unwrap()), None);
         assert!(ai.delete("nope").is_err());

@@ -99,6 +99,7 @@ fn main() -> anyhow::Result<()> {
             media::setup(handle)?;
             meetings::setup(handle)?;
             onboarding::setup(handle)?;
+            local_ai::refresh_in_background(handle);
             sync::setup(handle)?;
             lifecycle::setup(handle)?;
             control::setup(handle, control_server)?;

@@ -9,6 +9,9 @@
 //!   time (unloaded after [`server::IDLE_UNLOAD_SECS`] idle), killed on quit.
 //! * [`discover`]: chat models already on this computer (Dint's own,
 //!   Ollama, LM Studio), so onboarding can skip a download.
+//! * [`online`]: the top models for this computer from Hugging Face,
+//!   cached and refreshed daily, pinned by revision and SHA-256 like the
+//!   built-in ones.
 //! * [`LocalProvider`]: the `dint-local` LLM provider on top of it.
 //!
 //! llama.cpp runs as a separate process on purpose: linking it into the app
@@ -16,6 +19,7 @@
 
 pub mod catalog;
 pub mod discover;
+pub mod online;
 pub mod provider;
 pub mod runtime;
 pub mod server;

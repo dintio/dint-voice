@@ -15,6 +15,7 @@ import {
 import { KeyField, keyStored, ProviderPicker } from "../components/AiConfig";
 import { EVENTS, subscribe } from "../ipc";
 import { CliProxyBlock } from "./CliProxyBlock";
+import { LocalModelPicker } from "./LocalModelPicker";
 import { Switch } from "../pages/Plugins";
 import { errorText } from "../utils";
 
@@ -169,27 +170,41 @@ export function AISection() {
               />
             )}
 
-            <div className="setting-row">
-              <div className="ai-field">
-                <div>Model</div>
-                <ModelInput
-                  value={draft.model}
-                  models={models}
-                  onChange={(model) => setDraft({ ...draft, model })}
-                  onCommit={(model) => model !== state.settings.model && save({ ...draft, model })}
-                />
+            {draft.provider === LOCAL_PROVIDER ? (
+              <div className="setting-row local-model-row">
+                <div className="ai-field">
+                  <div className="local-model-title">
+                    <span>Model</span>
+                    <button className="btn small primary" onClick={test} disabled={busy || !draft.model}>
+                      Test
+                    </button>
+                  </div>
+                  <LocalModelPicker current={draft.model} onUsed={load} />
+                </div>
               </div>
-              <div className="btn-row">
-                <button className="btn small" onClick={fetchModels} disabled={busy}>
-                  Load models
-                </button>
-                <button className="btn small primary" onClick={test} disabled={busy}>
-                  Test
-                </button>
+            ) : (
+              <div className="setting-row">
+                <div className="ai-field">
+                  <div>Model</div>
+                  <ModelInput
+                    value={draft.model}
+                    models={models}
+                    onChange={(model) => setDraft({ ...draft, model })}
+                    onCommit={(model) => model !== state.settings.model && save({ ...draft, model })}
+                  />
+                </div>
+                <div className="btn-row">
+                  <button className="btn small" onClick={fetchModels} disabled={busy}>
+                    Load models
+                  </button>
+                  <button className="btn small primary" onClick={test} disabled={busy}>
+                    Test
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
             {draft.provider === LOCAL_PROVIDER && (
-              <div className="small muted">Download and manage the free local models on the Models page.</div>
+              <div className="small muted">Choose which task uses which model on the Models page.</div>
             )}
             {state.errors.cleanup && <div className="small muted">Not ready: {state.errors.cleanup}</div>}
 

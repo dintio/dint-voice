@@ -211,3 +211,61 @@
   gap: 6px;
   font-size: 13px;
 }
+
+/* Settings → AI: top local models for this computer */
+.local-model-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.local-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.local-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.local-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+.local-pick {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 10px 14px;
+  min-width: 0;
+}
+.local-pick + .local-pick {
+  border-top: 1px solid var(--border);
+}
+.local-pick.active {
+  background: var(--hover);
+}
+.local-rank {
+  width: 2.2em;
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+.local-pick-main {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.local-pick-actions {
+  flex: none;
+}
