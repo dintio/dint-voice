@@ -30,6 +30,10 @@ pub const TOP: usize = 10;
 pub const MAX_AGE_SECS: u64 = 24 * 3600;
 /// Repos per publisher to look at (sorted by downloads).
 const PER_PUBLISHER: u32 = 100;
+/// At most this many file lookups per refresh (HF allows 500 requests / 5 min).
+const MAX_LOOKUPS: usize = 40;
+/// The recommendation (onboarding's suggested download) is at most this big.
+const RECOMMEND_MAX_BYTES: u64 = 10_000_000_000;
 const CACHE_FILE: &str = "online-models.json";
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Fraction of the memory a model file may take to still run comfortably
@@ -95,7 +99,8 @@ impl OnlineList {
 
     /// Fetched long enough ago, or for a different amount of memory.
     pub fn is_stale(&self, now: u64, ram_gb: f64) -> bool {
-        now.saturating_sub(self.fetched_at) >= MAX_AGE_SECS || (self.ram_gb - ram_gb).abs() > 1.0
+        // A time in the future (clock changed) counts as stale too.
+        self.fetched_at > now || now - self.fetched_at >= MAX_AGE_SECS || (self.ram_gb - ram_gb).abs() > 1.0
     }
 }
 
@@ -144,7 +149,7 @@ pub fn candidates(lists: &[Value]) -> Vec<Candidate> {
         let Some(repos) = list.as_array() else { continue };
         for r in repos {
             let Some(repo) = r.get("id").and_then(Value::as_str) else { continue };
-            if !is_chat_repo(r, repo) {
+            if !safe_repo(repo) || !is_chat_repo(r, repo) {
                 continue;
             }
             let downloads = r.get("downloads").and_then(Value::as_u64).unwrap_or(0);
@@ -360,9 +365,27 @@ fn safe_model(m: &LocalModel) -> bool {
         && safe_file(&m.file)
         && m.file.ends_with(".gguf")
         && is_hex(&m.sha256, 64)
-        && m.url.starts_with(&format!("{HF_URL}/"))
-        && m.url.ends_with(&format!("/{}", m.file))
+        && safe_url(&m.url, &m.file)
         && m.size_bytes > 0
+}
+
+/// `<publisher>/<name>` with a known publisher and a plain name.
+fn safe_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else { return false };
+    PUBLISHERS.contains(&owner)
+        && !name.is_empty()
+        && name.len() <= 120
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// `https://huggingface.co/<repo>/resolve/<40-hex revision>/<file>`.
+fn safe_url(url: &str, file: &str) -> bool {
+    let Some(rest) = url.strip_prefix(&format!("{HF_URL}/")) else { return false };
+    let Some(rest) = rest.strip_suffix(&format!("/{file}")) else { return false };
+    let Some((repo, rev)) = rest.split_once("/resolve/") else { return false };
+    safe_repo(repo) && is_hex(rev, 40)
 }
 
 /// Pick the list from the candidates: `size(candidate)` looks up the file
@@ -374,7 +397,7 @@ pub fn select(
     size: &mut dyn FnMut(&Candidate) -> Option<(u64, String)>,
 ) -> OnlineList {
     let mut list = OnlineList { fetched_at: now, ram_gb, ..Default::default() };
-    for c in candidates {
+    for c in candidates.iter().filter(|c| !c.file.is_empty()).take(MAX_LOOKUPS) {
         if list.top.len() >= TOP {
             break;
         }
@@ -383,24 +406,30 @@ pub fn select(
             continue;
         }
         let Some(m) = model_for(c, bytes, &sha) else { continue };
-        if list.find(&m.id).is_some() {
+        if list.models.iter().any(|o| o.id == m.id || o.file == m.file) {
             continue;
         }
         list.top.push(m.id.clone());
         list.downloads.insert(m.id.clone(), c.downloads);
         list.models.push(m);
     }
-    // Most popular model fast enough for every dictation; else the most popular.
-    list.recommended = list
-        .models
-        .iter()
-        .find(|m| m.good_for.first().is_some_and(|t| t == "cleanup"))
-        .or(list.models.first())
-        .map(|m| m.id.clone());
+    list.recommended = recommend(&list);
     list
 }
 
-/// Keep earlier models that are still downloaded, so they stay usable.
+/// Most popular model in `top` fast enough for every dictation and not a
+/// huge download; else the smallest.
+fn recommend(list: &OnlineList) -> Option<String> {
+    let top: Vec<&LocalModel> = list.top.iter().filter_map(|id| list.find(id)).collect();
+    top.iter()
+        .find(|m| m.good_for.first().is_some_and(|t| t == "cleanup") && m.size_bytes <= RECOMMEND_MAX_BYTES)
+        .or_else(|| top.iter().min_by_key(|m| m.size_bytes))
+        .map(|m| m.id.clone())
+}
+
+/// Keep earlier models that are still downloaded, so they stay usable:
+/// a downloaded model keeps its file, size and checksum even when the new
+/// list has a newer upload (or another publisher) under the same id.
 pub fn merge(
     new: OnlineList,
     prev: Option<&OnlineList>,
@@ -408,10 +437,17 @@ pub fn merge(
 ) -> OnlineList {
     let mut out = new;
     if let Some(prev) = prev {
-        for m in &prev.models {
-            if out.find(&m.id).is_none() && installed(m) {
-                out.models.push(m.clone());
+        for m in prev.models.iter().filter(|m| installed(m)) {
+            // Another entry may now use the same file name; the downloaded one wins.
+            out.models.retain(|o| o.id == m.id || o.file != m.file);
+            match out.models.iter_mut().find(|o| o.id == m.id) {
+                Some(o) => *o = m.clone(),
+                None => out.models.push(m.clone()),
             }
+        }
+        out.top.retain(|id| out.models.iter().any(|o| o.id == *id));
+        if out.recommended.as_ref().is_none_or(|r| !out.top.contains(r)) {
+            out.recommended = recommend(&out);
         }
     }
     out
@@ -421,6 +457,7 @@ fn get_json(url: &str) -> Result<Value, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(TIMEOUT))
+        .user_agent(concat!("dint-voice/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     let mut resp = agent.get(url).header("Accept", "application/json").call().map_err(|e| format!("{e}"))?;
@@ -607,11 +644,13 @@ mod tests {
         assert_eq!(g.good_for[0], "summary");
         assert_eq!(*l.downloads.get("gemma-4-12b-it").unwrap(), 3_500_000);
 
-        // 128 GB: everything fits; the MoE reads ~1.8 GB per token, so it is fast and recommended.
+        // 128 GB: everything fits; the MoE reads ~1.8 GB per token, so it is fast
+        // and ranked first, but a 21 GB download is not the suggestion.
         let l = select(&c, 128.0, 100, &mut |c| sizes(c));
         assert_eq!(l.top.len(), 5);
         assert_eq!(l.top[0], "qwen4-35b-a3b");
-        assert_eq!(l.recommended.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(l.find("qwen4-35b-a3b").unwrap().good_for[0], "cleanup");
+        assert_eq!(l.recommended.as_deref(), Some("phi-5-mini"));
         assert_eq!(l.find("huge-70b-instruct").unwrap().good_for, vec!["summary"]);
         assert!(l.find("huge-70b-instruct").unwrap().min_ram_gb >= 70);
 
@@ -691,8 +730,82 @@ mod tests {
         assert_eq!(merged.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
 
         assert!(old.is_stale(1 + MAX_AGE_SECS, 16.0));
+        assert!(old.is_stale(0, 16.0), "fetched in the future: clock changed");
         assert!(!old.is_stale(1 + MAX_AGE_SECS - 1, 16.0));
         assert!(old.is_stale(2, 32.0), "new memory, new list");
+    }
+
+    #[test]
+    fn a_downloaded_model_keeps_its_file_when_the_upload_changes() {
+        let base = catalog::find("qwen3.5-9b").unwrap();
+        let installed = LocalModel { id: "m".into(), ..base.clone() };
+        let old = OnlineList { top: vec!["m".into()], models: vec![installed.clone()], ..Default::default() };
+        // Same id, re-uploaded with another size / checksum / file name.
+        let reupload = LocalModel {
+            id: "m".into(),
+            file: "Other-Q4_K_M.gguf".into(),
+            size_bytes: base.size_bytes + 1,
+            sha256: "1".repeat(64),
+            ..base.clone()
+        };
+        let new = OnlineList { top: vec!["m".into()], models: vec![reupload], ..Default::default() };
+        let merged = merge(new.clone(), Some(&old), &|m| *m == installed);
+        assert_eq!(merged.top, vec!["m".to_owned()]);
+        assert_eq!(merged.find("m"), Some(&installed));
+        // Not downloaded: the newer upload is used.
+        let merged = merge(new.clone(), Some(&old), &|_| false);
+        assert_eq!(merged.find("m"), new.find("m"));
+        // A new entry with the downloaded model's file name gives way; the
+        // recommendation moves to a model still in the list.
+        let clash = LocalModel { id: "x".into(), ..base.clone() };
+        let small = catalog::find("qwen3.5-2b").unwrap();
+        let new = OnlineList {
+            top: vec!["x".into(), small.id.clone()],
+            models: vec![clash.clone(), small.clone()],
+            recommended: Some("x".into()),
+            ..Default::default()
+        };
+        let merged = merge(new, Some(&old), &|m| *m == installed);
+        assert_eq!(merged.top, vec![small.id.clone()]);
+        assert_eq!(merged.models, vec![small.clone(), installed.clone()]);
+        assert_eq!(merged.recommended, Some(small.id.clone()));
+        // Same id re-uploaded under a new file while another entry takes the old
+        // file name: no two entries share a file.
+        let moved = LocalModel { file: "Other-Q4_K_M.gguf".into(), ..installed.clone() };
+        let new = OnlineList {
+            top: vec!["m".into(), "x".into()],
+            models: vec![moved, clash],
+            recommended: Some("m".into()),
+            ..Default::default()
+        };
+        let merged = merge(new, Some(&old), &|m| *m == installed);
+        assert_eq!(merged.top, vec!["m".to_owned()]);
+        assert_eq!(merged.models, vec![installed]);
+        assert_eq!(merged.recommended.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn repo_ids_and_urls_from_the_network_are_checked() {
+        assert!(safe_repo("unsloth/Qwen3.5-9B-GGUF"));
+        assert!(safe_repo("bartowski/Qwen_Qwen3-4B-GGUF"));
+        for bad in [
+            "evil/Qwen-GGUF",
+            "unsloth/../x",
+            "unsloth/a?b",
+            "unsloth/",
+            "unsloth",
+            "unsloth/.hidden",
+            "unsloth/a/b",
+        ] {
+            assert!(!safe_repo(bad), "{bad}");
+        }
+        let rev = "a".repeat(40);
+        assert!(safe_url(&format!("{HF_URL}/unsloth/R-GGUF/resolve/{rev}/f.gguf"), "f.gguf"));
+        assert!(!safe_url(&format!("{HF_URL}/unsloth/R-GGUF/resolve/main/f.gguf"), "f.gguf"));
+        assert!(!safe_url(&format!("{HF_URL}/unsloth/../x/resolve/{rev}/f.gguf"), "f.gguf"));
+        assert!(!safe_url(&format!("https://example.com/unsloth/R/resolve/{rev}/f.gguf"), "f.gguf"));
+        let lists = [json!([{ "id": "unsloth/../evil-GGUF", "downloads": 9, "siblings": [] }])];
+        assert!(candidates(&lists).is_empty());
     }
 
     #[test]

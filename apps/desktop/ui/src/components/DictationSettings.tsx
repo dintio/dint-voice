@@ -5,6 +5,7 @@ import { useModelDownload } from "../hooks";
 import { LANGUAGE_NAMES, LANGUAGES, modeName, modesApi, type ModesState } from "../api/ai";
 import { Switch } from "../pages/Plugins";
 import { UpdateProgress } from "./UpdateBanner";
+import { SETUP_CHANGED } from "./SpeechModelBanner";
 import { errorText } from "../utils";
 
 const SHORTCUTS: { value: string; label: string }[] = [
@@ -39,10 +40,15 @@ export function DictationSettings() {
   }, []);
   useEffect(reload, [reload]);
 
-  // Re-check permission when the window regains focus (user returns from System Settings).
+  // Re-check permission when the window regains focus (user returns from System Settings),
+  // and the model when the speech-model banner picked one.
   useEffect(() => {
     window.addEventListener("focus", reload);
-    return () => window.removeEventListener("focus", reload);
+    window.addEventListener(SETUP_CHANGED, reload);
+    return () => {
+      window.removeEventListener("focus", reload);
+      window.removeEventListener(SETUP_CHANGED, reload);
+    };
   }, [reload]);
 
   const { progress, start } = useModelDownload({
@@ -57,6 +63,7 @@ export function DictationSettings() {
       setError(null);
       await api.setSetting(key, value);
       setSetup(await api.applyDictationSettings());
+      window.dispatchEvent(new Event(SETUP_CHANGED));
     } catch (e) {
       setError(errorText(e));
     }

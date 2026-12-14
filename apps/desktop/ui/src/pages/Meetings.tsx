@@ -13,6 +13,7 @@ import {
   type MeetingStatus,
   type Speaker,
 } from "../api/meetings";
+import { afterMeetingFinished } from "../api/speechModel";
 import { LevelMeter } from "../components/LevelMeter";
 import { ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
 import { Player, type PlayerHandle } from "../components/Player";
@@ -49,7 +50,12 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
       return next;
     }),
   );
-  useTauriEvent("meeting-finished", reload);
+  // A finished meeting ends the "Transcribing…" banner; a failure says why.
+  useTauriEvent("meeting-finished", (p) => {
+    setStatus((prev) => afterMeetingFinished(prev, p));
+    if (p.error) setError(`Transcription failed: ${p.error}`);
+    reload();
+  });
   useTauriEvent("meeting-transcript", (e) => setLive((prev) => mergeLive(prev, e)));
 
   const active = ACTIVE_STATES.includes(status.state);
@@ -159,16 +165,17 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
                   {m.endedAt && ` · ${timecode(Date.parse(m.endedAt) - Date.parse(m.startedAt))}`}
                 </div>
               </div>
-              {m.status === "interrupted" && (
+              {(m.status === "interrupted" || m.status === "failed") && (
                 <button
                   className="btn small"
                   disabled={busy}
+                  title={m.status === "failed" ? "Transcribe the saved audio again" : undefined}
                   onClick={(e) => {
                     e.stopPropagation();
                     run(() => meetingsApi.recover(m.id));
                   }}
                 >
-                  Recover
+                  {m.status === "failed" ? "Retry" : "Recover"}
                 </button>
               )}
               <span className={`tag status-${m.status}`}>{m.status}</span>
@@ -247,9 +254,9 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
           ← Meetings
         </button>
         <div className="spacer" />
-        {m?.status === "interrupted" && (
+        {(m?.status === "interrupted" || m?.status === "failed") && (
           <button className="btn" onClick={() => meetingsApi.recover(id).then(load, (e) => setError(errorText(e)))}>
-            Recover
+            {m.status === "failed" ? "Retry" : "Recover"}
           </button>
         )}
         <div className="menu-wrap">

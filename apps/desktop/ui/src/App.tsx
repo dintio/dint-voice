@@ -4,6 +4,7 @@ import { api, type AppInfo } from "./api";
 import { useUpdater } from "./updates";
 import { StatusPill } from "./components/StatusPill";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { SpeechModelBanner } from "./components/SpeechModelBanner";
 import { DictationsPage } from "./pages/Dictations";
 import { MeetingsPage } from "./pages/Meetings";
 import { PluginsPage } from "./pages/Plugins";
@@ -126,6 +127,7 @@ export function App({ initialPage = "dictations", standalone = false }: { initia
       </nav>
       <main className="content">
         <UpdateBanner updater={updater} onOpenSettings={() => setPage("settings")} />
+        <SpeechModelBanner onOpenSettings={() => setPage("settings")} />
         {page === "dictations" && <DictationsPage />}
         {page === "meetings" && <MeetingsPage openId={detail} />}
         {page === "recordings" && <RecordingsPage />}
