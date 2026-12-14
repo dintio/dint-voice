@@ -249,9 +249,9 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
           ← Meetings
         </button>
         <div className="spacer" />
-        {m?.status === "interrupted" && (
+        {(m?.status === "interrupted" || m?.status === "failed") && (
           <button className="btn" onClick={() => meetingsApi.recover(id).then(load, (e) => setError(errorText(e)))}>
-            Recover
+            {m.status === "failed" ? "Retry" : "Recover"}
           </button>
         )}
         <div className="menu-wrap">

@@ -63,6 +63,7 @@ export function SpeechModelBanner({ onOpenSettings }: { onOpenSettings: () => vo
       setError(null);
       await api.setSetting("dictation.model", notice.installed.id);
       setSetup(await api.applyDictationSettings());
+      window.dispatchEvent(new Event(SETUP_CHANGED));
     } catch (e) {
       setError(errorText(e));
     }
