@@ -59,9 +59,13 @@ fi
 echo "==> Variant: $VARIANT"
 
 # Vite needs a fixed port; 1420 is the Tauri default, so another Tauri app's dev server may hold it.
-port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
 PORT=1420
-while ! port_free "$PORT" || ! port_free "$((PORT + 1))"; do PORT=$((PORT + 2)); done
+if command -v lsof >/dev/null 2>&1; then
+  port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+  while ! port_free "$PORT" || ! port_free "$((PORT + 1))"; do PORT=$((PORT + 2)); done
+else
+  echo "==> lsof not found: not checking whether port $PORT is free"
+fi
 export DINT_DEV_PORT=$PORT
 CONFIG+=(--config "{\"build\":{\"devUrl\":\"http://localhost:$PORT\"}}")
 echo "==> UI dev server: http://localhost:$PORT"
