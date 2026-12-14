@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Start Dint Voice in development mode (debug build, hot-reloading UI via Vite).
 #
+# Runs the "Dint Voice Dev" variant (bundle id io.dint.voice.dev, own data dir, keychain service and
+# login item, no auto-update), so it never touches the installed "Dint Voice" app or its data.
+#
 # Usage:
-#   script/dev.sh                     # run on your normal data directory
+#   script/dev.sh                     # Dint Voice Dev on its own data directory
+#   script/dev.sh --prod              # the normal variant instead (shares data with the installed app)
 #   script/dev.sh --data-dir /tmp/dv  # run on a separate data directory (coexists with the normal app)
 #   script/dev.sh --seed              # same, but on /tmp/dv filled with sample data (seeds once)
 #   script/dev.sh -- --release        # extra args after `--` go to `pnpm tauri dev`
@@ -15,14 +19,16 @@ cd "$ROOT"
 
 DATA_DIR=""
 SEED=0
+VARIANT=dev
 EXTRA=()
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --data-dir) DATA_DIR="${2:?--data-dir needs a path}"; shift 2 ;;
     --seed) SEED=1; shift ;;
+    --prod) VARIANT=prod; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
@@ -42,6 +48,16 @@ if [[ ! -d node_modules || ! -d apps/desktop/ui/node_modules || pnpm-lock.yaml -
   pnpm install
 fi
 
+CONFIG=()
+if [[ $VARIANT == dev ]]; then
+  # Same compile-time switch and target dir as `script/build.sh --dev`.
+  export DINT_VOICE_VARIANT=dev CARGO_TARGET_DIR="$ROOT/target-dev"
+  CONFIG=(--config "$ROOT/apps/desktop/tauri.dev.conf.json")
+else
+  unset DINT_VOICE_VARIANT
+fi
+echo "==> Variant: $VARIANT"
+
 if [[ $SEED -eq 1 ]]; then
   DATA_DIR="${DATA_DIR:-/tmp/dv}"
   if [[ -f "$DATA_DIR/voice.db" ]]; then
@@ -59,5 +75,5 @@ if [[ -n "$DATA_DIR" ]]; then
   echo "==> Data directory: $DINT_VOICE_DATA_DIR"
 fi
 
-echo "==> pnpm tauri dev ${EXTRA[*]:-}"
-exec pnpm tauri dev ${EXTRA[@]+"${EXTRA[@]}"}
+echo "==> pnpm tauri dev ${CONFIG[*]:-} ${EXTRA[*]:-}"
+exec pnpm tauri dev ${CONFIG[@]+"${CONFIG[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}

@@ -47,11 +47,17 @@ cargo test --workspace               # Rust tests (run `pnpm --dir apps/desktop/
 Or use the start scripts (bash: macOS, Linux, Git Bash on Windows), which check the requirements and install the JS deps first:
 
 ```sh
-script/dev.sh                # development build: `pnpm tauri dev` (--data-dir DIR, --seed for sample data in /tmp/dv)
-script/build.sh              # production build: installers in target/release/bundle/ (--run, --install, --debug)
+script/dev.sh                    # Dint Voice Dev with hot reload (--prod, --data-dir DIR, --seed for sample data in /tmp/dv)
+script/build.sh                  # production build: installers in target/release/bundle/ (--run, --install, --debug)
+script/build.sh --dev --install  # macOS: install "Dint Voice Dev.app" next to "Dint Voice.app"
+script/build.sh --install        # macOS: install "Dint Voice.app"
 ```
 
-`pnpm start:dev` / `pnpm start:prod` do the same. `script/build.sh` signs the updater bundles with `~/.tauri/dint-voice.key` (or `$TAURI_SIGNING_PRIVATE_KEY`) and skips the updater artifacts when there is no key. On macOS, `script/build.sh --install` copies the app to `/Applications` so Accessibility and Microphone permissions stay granted across rebuilds.
+`pnpm start:dev` / `pnpm start:prod` / `pnpm install:dev` / `pnpm install:prod` do the same.
+
+**Dev variant.** `DINT_VOICE_VARIANT=dev` (set by `script/dev.sh` and `script/build.sh --dev`) builds **Dint Voice Dev**: bundle id `io.dint.voice.dev`, its own data directory (`~/Library/Application Support/io.dint.voice.dev`), keychain service, login item and single-instance lock, and no auto-update. It builds into `target-dev/` and can run next to the normal app without sharing any state. macOS asks for permissions separately for each app.
+
+`script/build.sh` signs the updater bundles with `~/.tauri/dint-voice.key` (or `$TAURI_SIGNING_PRIVATE_KEY`) and skips the updater artifacts when there is no key. On macOS, `script/build.sh --install` quits the running app, copies the new build to `/Applications` and starts it. It signs with `$APPLE_SIGNING_IDENTITY` or the first *Developer ID Application* identity in your keychain, so Accessibility and Microphone permissions stay granted across rebuilds. Without one it falls back to ad-hoc signing, and the permissions reset on every rebuild.
 
 The Tauri CLI comes from the pnpm workspace (`@tauri-apps/cli`), so use `pnpm tauri dev` / `pnpm tauri build` (or `pnpm dev` / `pnpm build`); `cargo tauri` works too if you installed `tauri-cli` with cargo. Plain `cargo build` of the app needs `apps/desktop/ui/dist`, so build the UI first.
 

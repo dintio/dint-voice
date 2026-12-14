@@ -8,6 +8,8 @@
     "build": "tauri build",
     "start:dev": "script/dev.sh",
     "start:prod": "script/build.sh",
+    "install:dev": "script/build.sh --dev --install",
+    "install:prod": "script/build.sh --install",
     "ui:dev": "pnpm --dir apps/desktop/ui dev",
     "ui:build": "pnpm --dir apps/desktop/ui build",
     "ui:typecheck": "pnpm --dir apps/desktop/ui exec tsc --noEmit"

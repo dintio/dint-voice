@@ -290,6 +290,10 @@ fn parse_id<T>(id: &str) -> CmdResult<Id<T>> {
 }
 
 pub fn update_check_allowed() -> bool {
+    // The Dev variant never self-updates: the update feed carries the normal app.
+    if dint_core::variant::IS_DEV {
+        return false;
+    }
     !cfg!(debug_assertions) || std::env::var("DINT_VOICE_FORCE_UPDATE_CHECK").is_ok_and(|v| v == "1")
 }
 
@@ -297,7 +301,7 @@ pub fn update_check_allowed() -> bool {
 pub async fn app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
     let d = &state.dirs;
     Ok(AppInfo {
-        name: "Dint Voice",
+        name: dint_core::variant::APP_NAME,
         version: env!("CARGO_PKG_VERSION"),
         data_dir: d.root().display().to_string(),
         database: d.database().display().to_string(),
