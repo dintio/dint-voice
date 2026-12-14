@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { aiApi, type AiState } from "../../api/ai";
+import { LOCAL_PROVIDER } from "../../api/localAi";
 import { KeyInput, keyStored, providerKind, ProviderPicker } from "../../components/AiConfig";
-import { useAction } from "../../hooks";
+import { useAction, useTauriEvent } from "../../hooks";
 import { useI18n, type StringKey } from "../i18n";
 import { useError, ErrorLine } from "./common";
+import { LocalAiPicker } from "./LocalAiPicker";
 
 type AiChoice = "none" | "key" | "local";
 
@@ -16,10 +18,20 @@ export function AiStep() {
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  /** "Local" with Ollama / LM Studio instead of the built-in models. */
+  const [external, setExternal] = useState(false);
   const { error, setError, report } = useError();
   const { busy, run: runAction } = useAction({ onError: report });
+  const useExternal = useCallback(() => {
+    setExternal(true);
+    if (!ai?.providers.some((p) => p.id === provider && p.id !== LOCAL_PROVIDER && providerKind(p) === "local")) {
+      setProvider("ollama");
+      setModel("");
+    }
+  }, [ai, provider]);
 
-  const all = ai?.providers ?? [];
+  // The built-in models have their own picker; the provider form lists the others.
+  const all = (ai?.providers ?? []).filter((p) => p.id !== LOCAL_PROVIDER);
   const ofKind = (kind: AiChoice) => all.filter((p) => providerKind(p) === kind).map((p) => p.id);
 
   useEffect(() => {
@@ -30,15 +42,21 @@ export function AiStep() {
         const p = s.settings.provider;
         const meta = s.providers.find((x) => x.id === p);
         setChoice(p === "none" ? "none" : meta && providerKind(meta) === "local" ? "local" : "key");
-        if (p !== "none") setProvider(p);
+        setExternal(p !== LOCAL_PROVIDER && !!meta && providerKind(meta) === "local");
+        if (p !== "none" && p !== LOCAL_PROVIDER) setProvider(p);
         setModel(s.settings.model);
       })
       .catch(report);
   }, [report]);
 
+  // The local picker saves through the backend; keep the snapshot fresh for "None".
+  useTauriEvent("ai-changed", () => void aiApi.get().then(setAi).catch(() => {}));
+
   const providers = all.filter((p) => providerKind(p) === (choice === "local" ? "local" : "key"));
 
   const pick = (c: AiChoice) => {
+    // Switching to "Local" opens the built-in models first.
+    if (c === "local" && choice !== "local") setExternal(false);
     setChoice(c);
     setResult(null);
     setModels([]);
@@ -46,7 +64,7 @@ export function AiStep() {
       const ids = ofKind(c);
       if (!ids.includes(provider) && ids[0]) setProvider(ids[0]);
     }
-    if (c === "none" && ai) void persist("none", "");
+    if (c === "none" && ai) void persist("none", "").catch(report);
   };
 
   const persist = async (p: string, m: string) => {
@@ -112,7 +130,17 @@ export function AiStep() {
           </button>
         ))}
       </div>
-      {choice !== "none" && (
+      {choice === "local" && !external && (
+        <>
+          <LocalAiPicker onError={report} />
+          <div className="small muted">
+            <button type="button" className="link" onClick={useExternal}>
+              {t("ai.otherApps")}
+            </button>
+          </div>
+        </>
+      )}
+      {(choice === "key" || (choice === "local" && external)) && (
         <div className="card onb-settings">
           <label className="setting-row onb-row">
             <span>{t("ai.provider")}</span>
@@ -154,6 +182,13 @@ export function AiStep() {
           {result && (
             <div className={`small ${result.ok ? "ok-text" : "error-text"}`} role="status">
               {result.message}
+            </div>
+          )}
+          {choice === "local" && (
+            <div className="small muted">
+              <button type="button" className="link" onClick={() => setExternal(false)}>
+                {t("ai.builtIn")}
+              </button>
             </div>
           )}
         </div>

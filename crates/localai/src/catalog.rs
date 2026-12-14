@@ -160,6 +160,21 @@ pub fn recommended_id() -> &'static str {
     RECOMMENDED
 }
 
+/// The model that fits a computer with `ram_gb` of memory (onboarding):
+/// < 8 GB the smallest, 8–16 GB the balanced default, ≥ 16 GB the 4B with
+/// better summaries. Unknown memory (0) gets the smallest.
+pub fn suggested_for_ram(ram_gb: f64) -> &'static str {
+    // Reported totals are a bit below the marketing size (8 GB → 7.8 GiB).
+    let ram = ram_gb + 0.5;
+    if ram < 8.0 {
+        "qwen3.5-0.8b"
+    } else if ram < 16.0 {
+        RECOMMENDED
+    } else {
+        "qwen3.5-4b"
+    }
+}
+
 pub fn find(id: &str) -> Option<LocalModel> {
     catalog().into_iter().find(|m| m.id == id)
 }
@@ -172,6 +187,15 @@ mod tests {
     fn catalog_is_consistent() {
         let all = catalog();
         assert!(all.iter().any(|m| m.id == recommended_id()));
+        for ram in [0.0, 4.0, 7.8, 8.0, 15.5, 16.0, 64.0] {
+            let id = suggested_for_ram(ram);
+            let m = find(id).unwrap_or_else(|| panic!("{id}"));
+            assert!(m.good_for.contains(&"cleanup"), "{id}");
+            assert!(ram == 0.0 || f64::from(m.min_ram_gb) <= ram + 0.5, "{id} on {ram} GB");
+        }
+        assert_eq!(suggested_for_ram(7.8), RECOMMENDED);
+        assert_eq!(suggested_for_ram(3.8), "qwen3.5-0.8b");
+        assert_eq!(suggested_for_ram(32.0), "qwen3.5-4b");
         let mut ids: Vec<_> = all.iter().map(|m| m.id).collect();
         ids.sort_unstable();
         ids.dedup();
