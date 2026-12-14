@@ -335,8 +335,8 @@ async function suiteOnboarding(browser, url) {
 }
 
 const OVERLAY_STATES = {
-  listening: { state: "listening", visible: true, icon: "recording", text: "", level: 0.5, timer: "0:07", target_app: "Mail", buttons: ["stop", "lock"], balloon: null, clickable: true, fix_tab: null },
-  "listening-text": { state: "listening", visible: true, icon: "recording", text: "Hold to talk – long hint text that must be cut", level: 0.4, timer: "12:34", target_app: "Mail", buttons: ["stop"], balloon: null, clickable: true, fix_tab: null },
+  listening: { state: "listening", visible: true, icon: "recording", text: "", level: 0.5, timer: "0:07", target_app: "Mail", buttons: ["system_audio", "stop", "lock"], balloon: null, clickable: true, fix_tab: null },
+  "listening-text": { state: "listening", visible: true, icon: "recording", text: "Hold to talk – long hint text that must be cut", level: 0.4, timer: "12:34", target_app: "Mail", buttons: ["system_audio", "stop"], balloon: null, clickable: true, fix_tab: null },
   processing: { state: "processing", visible: true, icon: "spinner", text: "", level: null, timer: null, target_app: null, buttons: [], balloon: null, clickable: false, fix_tab: null },
   meeting: { state: "meeting", visible: true, icon: "recording", text: "Meeting · 00:42:10", level: null, timer: "42:10", target_app: null, buttons: ["pause_meeting", "stop_meeting"], balloon: null, clickable: true, fix_tab: null },
   corrected: { state: "corrected", visible: true, icon: "check", text: "Corrected 2 words in a long sentence that overflows", level: null, timer: null, target_app: null, buttons: ["undo", "fix"], balloon: null, clickable: true, fix_tab: null },
@@ -396,7 +396,7 @@ async function suiteQuick(browser, url) {
         footer: document.querySelector(".quick-footer")?.getBoundingClientRect().bottom ?? 1e9,
         lastItem: [...document.querySelectorAll(".quick-item")].pop()?.getBoundingClientRect().bottom ?? 1e9,
       }));
-      if (m.items !== 5) problems.push(`expected 5 quick items, got ${m.items}`);
+      if (m.items !== 6) problems.push(`expected 6 quick items, got ${m.items}`);
       if (m.docH > 341) problems.push(`quick window content height ${m.docH}px > 340`);
       if (m.footer > 341) problems.push(`footer bottom at ${Math.round(m.footer)}px, outside 340`);
       if (m.lastItem > 341) problems.push(`last item bottom at ${Math.round(m.lastItem)}px, outside 340`);

@@ -948,10 +948,27 @@ pub const SYSTEM_AUDIO_DENIED: &str = "Dint Voice is not allowed to record syste
 /// meeting id. Blocking: asks for the permission first when it was never
 /// asked. Used by the shortcut, the overlay and the quick popup.
 pub fn start_system_audio_blocking(app: &AppHandle) -> Result<String, String> {
+    ensure_system_audio_ready()?;
+    start_system_audio_only(app)
+}
+
+/// Ask for the permission when never asked, then check that system audio
+/// can be captured here. Blocking (the macOS prompt).
+pub fn ensure_system_audio_ready() -> Result<(), String> {
     if dint_capture::system_audio_needs_prompt() && !dint_capture::request_system_audio_permission() {
         return Err(SYSTEM_AUDIO_DENIED.to_owned());
     }
-    start_system_audio_only(app)
+    system_audio_ready(&dint_capture::system_audio_status())
+}
+
+/// `Err` with the reason when system audio cannot be recorded (pure; tested).
+fn system_audio_ready(status: &SystemAudioStatus) -> Result<(), String> {
+    match status {
+        SystemAudioStatus::Available => Ok(()),
+        SystemAudioStatus::NeedsPermission { message } | SystemAudioStatus::Unsupported { message } => {
+            Err(message.clone())
+        }
+    }
 }
 
 fn start_system_audio_only(app: &AppHandle) -> Result<String, String> {
@@ -1404,6 +1421,15 @@ mod tests {
         let now = dint_core::now();
         assert!(default_title(now, Sources::MicAndSystem).starts_with("Meeting "));
         assert!(default_title(now, Sources::SystemOnly).starts_with("System audio "));
+    }
+
+    #[test]
+    fn system_audio_readiness() {
+        assert_eq!(system_audio_ready(&SystemAudioStatus::Available), Ok(()));
+        let needs = SystemAudioStatus::NeedsPermission { message: "Allow it".into() };
+        assert_eq!(system_audio_ready(&needs).unwrap_err(), "Allow it");
+        let none = SystemAudioStatus::Unsupported { message: "No monitor device".into() };
+        assert_eq!(system_audio_ready(&none).unwrap_err(), "No monitor device");
     }
 
     #[test]

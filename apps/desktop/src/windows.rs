@@ -1451,7 +1451,11 @@ pub fn system_audio_action(snap: &dint_recording::ControlSnapshot, system_only: 
         Some(Kind::Meeting) if system_only => SystemAudioAction::Stop,
         Some(k) => SystemAudioAction::Busy(k.busy_message(Kind::Meeting)),
         None => match snap.dictation {
-            DictationPhase::Starting | DictationPhase::Recording => SystemAudioAction::SwitchFromDictation,
+            DictationPhase::Recording => SystemAudioAction::SwitchFromDictation,
+            // A dictation cannot be cancelled while its microphone opens.
+            DictationPhase::Starting => {
+                SystemAudioAction::Busy("A dictation is starting; try again in a moment".into())
+            }
             DictationPhase::Processing => {
                 SystemAudioAction::Busy("A dictation is still finishing; try again in a moment".into())
             }
@@ -1482,6 +1486,9 @@ pub fn toggle_system_audio(app: &AppHandle) -> Result<String, String> {
         SystemAudioAction::Busy(msg) => Err(msg),
         SystemAudioAction::Start => crate::meetings::start_system_audio_blocking(app),
         SystemAudioAction::SwitchFromDictation => {
+            // Check before discarding the dictation: a denied permission or a
+            // missing loopback device would leave the user with nothing.
+            crate::meetings::ensure_system_audio_ready()?;
             control.cancel_dictation();
             // The dictation closes its microphone on its own thread.
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -2145,10 +2152,11 @@ mod tests {
             system_audio_action(&snap(D::Recording, None, None), false),
             SystemAudioAction::SwitchFromDictation
         );
-        assert_eq!(
+        // Starting cannot be cancelled yet (the dictator has no session): busy.
+        assert!(matches!(
             system_audio_action(&snap(D::Starting, None, None), false),
-            SystemAudioAction::SwitchFromDictation
-        );
+            SystemAudioAction::Busy(m) if m.contains("starting")
+        ));
         assert!(matches!(
             system_audio_action(&snap(D::Processing, None, None), false),
             SystemAudioAction::Busy(_)

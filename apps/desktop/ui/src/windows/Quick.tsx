@@ -53,7 +53,7 @@ export function QuickWindow() {
     {
       action: "toggle_system_audio",
       label: state?.systemAudio ? "Stop system audio" : "Record system audio",
-      hint: state?.dictating ? "Discards this dictation" : "Only what this computer plays, transcribed",
+      hint: state?.dictating ? "Ends this dictation first" : "Only what this computer plays, transcribed",
       disabled: state ? state.meeting && !state.systemAudio : false,
     },
     {
@@ -109,7 +109,13 @@ export function QuickWindow() {
         </span>
         <span className={`quick-status status-${status}`} role="status">
           <span className="quick-status-dot" aria-hidden />
-          {state?.dictating ? "Listening…" : state?.meeting ? "Meeting is recording" : "Ready"}
+          {state?.dictating
+            ? "Listening…"
+            : state?.systemAudio
+              ? "Recording system audio"
+              : state?.meeting
+                ? "Meeting is recording"
+                : "Ready"}
         </span>
       </div>
       <ul

@@ -88,8 +88,22 @@ export function OverlayWindow() {
                 </svg>
               </button>
             )}
+            {buttons.includes("system_audio") && (
+              <button
+                type="button"
+                className="overlay-btn icon"
+                title="Record system audio instead"
+                aria-label="Record system audio instead"
+                onClick={() => act("system_audio")}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden focusable="false">
+                  <path d="M2.5 6h2.5l3.5-3v10l-3.5-3h-2.5z" />
+                  <path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.6a6 6 0 0 1 0 8.8" />
+                </svg>
+              </button>
+            )}
             {buttons
-              .filter((b) => b !== "lock")
+              .filter((b) => b !== "lock" && b !== "system_audio")
               .map((b) => (
                 <button
                   key={b}
