@@ -26,10 +26,10 @@ use crate::{Result, ShellError};
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// Bundle identifier / LaunchAgent label.
-pub const APP_ID: &str = "io.dint.voice";
+pub const APP_ID: &str = dint_core::variant::APP_ID;
 
 /// Display name used in the Run key and the `.desktop` entry.
-pub const APP_NAME: &str = "Dint Voice";
+pub const APP_NAME: &str = dint_core::variant::APP_NAME;
 
 /// Start-at-login registration.
 pub trait Autostart: Send + Sync {
@@ -221,7 +221,7 @@ impl XdgAutostart {
     pub fn with_dir(dir: impl Into<PathBuf>, program: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            file_name: "dint-voice.desktop".into(),
+            file_name: format!("{}.desktop", dint_core::variant::SLUG),
             program: program.into(),
             args: vec![AUTOSTART_ARG.to_string()],
         }

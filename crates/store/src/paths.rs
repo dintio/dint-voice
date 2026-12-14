@@ -16,11 +16,11 @@ impl DataDirs {
         let base = directories::BaseDirs::new().ok_or(Error::NoDataDir)?;
         // data_dir(): ~/Library/Application Support, %APPDATA% (roaming), $XDG_DATA_HOME.
         let dir = if cfg!(target_os = "macos") {
-            base.data_dir().join("io.dint.voice")
+            base.data_dir().join(dint_core::variant::APP_ID)
         } else if cfg!(windows) {
-            base.data_dir().join("Dint").join("Voice")
+            base.data_dir().join("Dint").join(if dint_core::variant::IS_DEV { "Voice Dev" } else { "Voice" })
         } else {
-            base.data_dir().join("dint-voice")
+            base.data_dir().join(dint_core::variant::SLUG)
         };
         Ok(Self::at(dir))
     }

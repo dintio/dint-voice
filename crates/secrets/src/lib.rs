@@ -28,7 +28,7 @@ pub use keychain::KeychainStore;
 pub use vault::{FileVault, KdfParams, VaultKeySource};
 
 /// Keychain service name for signed release builds.
-pub const SERVICE: &str = "io.dint.voice";
+pub const SERVICE: &str = dint_core::variant::APP_ID;
 /// Keychain service name for unsigned development builds (avoids access prompts on release items).
 pub const DEV_SERVICE: &str = "io.dint.voice.dev";
 /// File name of the vault inside the data directory.

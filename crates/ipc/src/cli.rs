@@ -338,11 +338,11 @@ pub fn default_data_dir() -> Option<PathBuf> {
     }
     let base = directories::BaseDirs::new()?;
     Some(if cfg!(target_os = "macos") {
-        base.data_dir().join("io.dint.voice")
+        base.data_dir().join(dint_core::variant::APP_ID)
     } else if cfg!(windows) {
-        base.data_dir().join("Dint").join("Voice")
+        base.data_dir().join("Dint").join(if dint_core::variant::IS_DEV { "Voice Dev" } else { "Voice" })
     } else {
-        base.data_dir().join("dint-voice")
+        base.data_dir().join(dint_core::variant::SLUG)
     })
 }
 
