@@ -32,7 +32,8 @@ export const api = {
   getSettings: (keys?: string[]) => invoke<Settings>("get_settings", { keys }),
   setSetting: (key: string, value: unknown) => invoke<void>("set_setting", { key, value }),
   dictationStatus: () => invoke<DictationStatus>("dictation_status"),
-  startDictation: () => invoke<void>("start_dictation"),
+  /** `historyOnly`: save to the history without typing (the main window's Start dictation button). */
+  startDictation: (historyOnly = false) => invoke<void>("start_dictation", { historyOnly }),
   stopDictation: () => invoke<void>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
   dictationSetup: () => invoke<DictationSetup>("dictation_setup"),

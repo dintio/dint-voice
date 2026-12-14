@@ -134,6 +134,9 @@ pub struct Runtime {
     /// `apply_dictation_settings` command can run at the same time) and
     /// remembers what it applied last, so a repeated apply is a no-op.
     applying: Mutex<Option<Applied>>,
+    /// Set by `start_dictation(history_only)` for the session it starts;
+    /// taken by the session hook ([`Runtime::take_history_only`]).
+    history_only_next: AtomicBool,
 }
 
 /// What [`Runtime::apply`] applied last.
@@ -211,6 +214,11 @@ struct ActiveDownload {
     cancel: Arc<AtomicBool>,
 }
 
+/// Whether an app id (bundle id) is Dint Voice itself (prod or Dev variant).
+pub fn is_own_app(id: &str) -> bool {
+    id.starts_with("io.dint.voice")
+}
+
 /// Insert `text` into `target` outside a dictation (paste from history,
 /// quick actions): the dictation's insert-with-fallback (panic guard, per-app
 /// preference). Refuses to insert into our own windows.
@@ -219,7 +227,7 @@ pub fn insert_text(
     target: dint_plugin::TargetApp,
     text: &str,
 ) -> Result<&'static str, String> {
-    if target.id.contains("io.dint.voice") {
+    if is_own_app(&target.id) {
         return Err("Switch to the app you want to paste into first".into());
     }
     let method = match app.try_state::<Runtime>() {
@@ -319,7 +327,13 @@ impl Runtime {
             download: Mutex::new(None),
             shortcut_op: Mutex::new(()),
             applying: Mutex::new(None),
+            history_only_next: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the session being opened should only be saved to history (one-shot).
+    pub fn take_history_only(&self) -> bool {
+        self.history_only_next.swap(false, Ordering::SeqCst)
     }
 
     /// A model download (speech or diarization; one at a time) is running.
@@ -394,15 +408,22 @@ pub fn dictation_status(cell: State<'_, StatusCell>) -> DictationStatus {
     lock(&cell.0).clone()
 }
 
-/// Start from the UI. Note: insertion refuses to type into Dint Voice
-/// itself, so dictating via the button only makes sense with the window
-/// hidden or for testing; normally the global shortcut is used.
+/// Start from the UI. `history_only` (Dictations page button): save the
+/// result to the history without typing it anywhere; the focused field is our
+/// own button. Onboarding omits it to type into its test field.
 #[tauri::command]
-pub fn start_dictation(app: AppHandle) -> CmdResult<()> {
-    crate::recording::control(&app)
-        .start(dint_recording::Mode::Dictation)
-        .map(|_| ())
-        .map_err(|e| CmdError::from(e.message))
+pub fn start_dictation(app: AppHandle, history_only: Option<bool>) -> CmdResult<()> {
+    let runtime = app.try_state::<Runtime>();
+    if let Some(r) = &runtime {
+        r.history_only_next.store(history_only.unwrap_or(false), Ordering::SeqCst);
+    }
+    // The session hook runs inside `start` and takes the flag; clear it in
+    // case the start was refused before the hook ran.
+    let result = crate::recording::control(&app).start(dint_recording::Mode::Dictation);
+    if let Some(r) = &runtime {
+        r.history_only_next.store(false, Ordering::SeqCst);
+    }
+    result.map(|_| ()).map_err(|e| CmdError::from(e.message))
 }
 
 #[tauri::command]
