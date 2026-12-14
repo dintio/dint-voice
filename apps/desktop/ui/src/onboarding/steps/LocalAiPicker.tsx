@@ -201,7 +201,11 @@ export function LocalAiPicker(props: { onError: (e: unknown) => void }) {
       {external.length > 0 && (
         <>
           <div className="small muted">
-            {recommendedFound ? t("ai.foundLead", { name: recommendedFound.name }) : t("ai.foundNotRunning")}
+            {recommendedFound
+              ? t("ai.foundLead", { name: recommendedFound.name })
+              : external.some((f) => !f.ready)
+                ? t("ai.foundNotRunning")
+                : t("ai.foundTooBigLead")}
           </div>
           {recommendedFound && foundRow(recommendedFound, true)}
           {external.filter((f) => f !== recommendedFound).map((f) => foundRow(f, false))}

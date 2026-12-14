@@ -46,14 +46,20 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let dir = root(app.state::<AppState>().dirs.root());
     let ai = Arc::new(LocalAi::new(dir));
     dint_localai::set_global(ai.clone());
-    app.manage(LocalModels {
-        ai,
-        download: Mutex::new(None),
-        ram_gb: Mutex::new(None),
-        found: Mutex::new(None),
-        scanning: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    app.manage(LocalModels::new(ai));
     Ok(())
+}
+
+impl LocalModels {
+    fn new(ai: Arc<LocalAi>) -> Self {
+        Self {
+            ai,
+            download: Mutex::new(None),
+            ram_gb: Mutex::new(None),
+            found: Mutex::new(None),
+            scanning: (Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
 }
 
 /// First start (onboarding not finished): look for models already on this
@@ -70,6 +76,14 @@ pub fn scan_in_background(app: &AppHandle) {
 /// The cached scan, or a new one (`rescan`, or none yet). Concurrent callers
 /// share one running scan.
 fn found(m: &LocalModels, rescan: bool) -> FoundModelsDto {
+    found_with(m, rescan, |m| dint_localai::discover::scan(&m.ai, ram_gb(m)))
+}
+
+fn found_with(
+    m: &LocalModels,
+    rescan: bool,
+    scan: impl FnOnce(&LocalModels) -> dint_localai::discover::Discovery,
+) -> FoundModelsDto {
     let (lock_scan, cv) = &m.scanning;
     let mut running = lock(lock_scan);
     while *running {
@@ -91,8 +105,7 @@ fn found(m: &LocalModels, rescan: bool) -> FoundModelsDto {
         }
     }
     let _done = Done(m);
-    let d = dint_localai::discover::scan(&m.ai, ram_gb(m));
-    let dto = FoundModelsDto::from(d);
+    let dto = FoundModelsDto::from(scan(m));
     *lock(&m.found) = Some(dto.clone());
     dto
 }
@@ -483,6 +496,7 @@ fn use_external(state: &AppState, provider: &str, model: &str) -> Result<(), Str
     let store = state.store();
     let mut s = dint_ai::AiSettings::load(&store);
     s.provider = provider.to_owned();
+    // The scan only probes the default loopback ports, so use those.
     s.base_url.clear();
     s.model = model.to_owned();
     s.tasks.clear();
@@ -567,6 +581,42 @@ mod tests {
 
     fn settings(s: &AppState) -> dint_ai::AiSettings {
         dint_ai::AiSettings::load(&s.store())
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_scan_and_reuse_its_result() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let m = LocalModels::new(Arc::new(LocalAi::new(dir.path().to_path_buf())));
+        let scans = AtomicUsize::new(0);
+        let scan = |_: &LocalModels| {
+            scans.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            dint_localai::discover::Discovery::default()
+        };
+        std::thread::scope(|s| {
+            let a = s.spawn(|| found_with(&m, false, scan));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let b = s.spawn(|| found_with(&m, false, |_| unreachable!("second scan while one runs")));
+            assert!(a.join().unwrap().found.is_empty());
+            assert!(b.join().unwrap().found.is_empty());
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        found_with(&m, false, |_| unreachable!("cached"));
+        found_with(&m, true, scan);
+        assert_eq!(scans.load(Ordering::SeqCst), 2, "rescan looks again");
+    }
+
+    #[test]
+    fn a_panicking_scan_does_not_block_later_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = LocalModels::new(Arc::new(LocalAi::new(dir.path().to_path_buf())));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            found_with(&m, false, |_| panic!("boom"))
+        }));
+        assert!(r.is_err());
+        let d = found_with(&m, false, |_| dint_localai::discover::Discovery::default());
+        assert_eq!(d.best, None);
     }
 
     #[test]

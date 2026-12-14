@@ -185,6 +185,8 @@ fn get_json(url: &str) -> Option<Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(PROBE_TIMEOUT))
+        // Loopback only: never route the probe through an HTTP(S)_PROXY.
+        .proxy(None)
         .build()
         .into();
     let mut resp = agent.get(url).call().ok()?;
@@ -194,14 +196,28 @@ fn get_json(url: &str) -> Option<Value> {
     serde_json::from_str(&resp.body_mut().read_to_string().ok()?).ok()
 }
 
+/// Ollama cloud models (`gpt-oss:120b-cloud`) run on ollama.com, not here.
+fn is_ollama_cloud(name: &str) -> bool {
+    let tag = name.rsplit_once(':').map_or(name, |(_, t)| t);
+    tag == "cloud" || tag.ends_with("-cloud")
+}
+
 /// Ollama `/api/tags`: `{"models":[{"name":"llama3.2:latest","size":2019393189}]}`.
+/// Cloud models (`remote_host`/`remote_model`, `…-cloud` tags) are left out:
+/// the Local option promises that nothing leaves the computer.
 pub fn parse_ollama_tags(v: &Value) -> Vec<(String, Option<u64>)> {
     v.get("models")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(|m| {
+                    if m.get("remote_host").is_some() || m.get("remote_model").is_some() {
+                        return None;
+                    }
                     let name = m.get("name").or_else(|| m.get("model")).and_then(Value::as_str)?;
+                    if is_ollama_cloud(name) {
+                        return None;
+                    }
                     Some((name.to_owned(), m.get("size").and_then(Value::as_u64)))
                 })
                 .collect()
@@ -238,11 +254,15 @@ pub fn ollama_on_disk(dir: &Path) -> Vec<(String, Option<u64>)> {
                     } else {
                         format!("{registry}/{namespace}/{name}")
                     };
+                    let full = format!("{base}:{tag_name}");
+                    // No weights layer = a cloud model (or a broken pull).
                     let size = std::fs::read_to_string(tag.path())
                         .ok()
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                         .and_then(|v| ollama_model_size(&v));
-                    out.push((format!("{base}:{tag_name}"), size));
+                    if let Some(size) = size.filter(|_| !is_ollama_cloud(&full)) {
+                        out.push((full, Some(size)));
+                    }
                 }
             }
         }
@@ -264,6 +284,14 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// `model-00002-of-00003.gguf`: only the first shard names the model.
+fn is_later_shard(file: &str) -> bool {
+    let Some(pos) = file.find("-of-") else { return false };
+    let part = &file[..pos];
+    let n = part.len() - part.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    n > 0 && part[..part.len() - n].ends_with('-') && part[part.len() - n..].trim_start_matches('0') != "1"
+}
+
 /// `.gguf` files up to three folders deep (`publisher/repo/file.gguf`),
 /// named `publisher/repo` like LM Studio shows them; the first shard counts.
 pub fn gguf_on_disk(dir: &Path) -> Vec<(String, u64)> {
@@ -278,7 +306,7 @@ pub fn gguf_on_disk(dir: &Path) -> Vec<(String, u64)> {
                 continue;
             }
             let file = p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            let shard = file.contains("-of-") && !file.contains("00001-of-");
+            let shard = is_later_shard(&file);
             if !file.ends_with(".gguf") || shard || !is_chat_model(&file) {
                 continue;
             }
@@ -328,6 +356,16 @@ mod tests {
             vec![("llama3.2:latest".into(), Some(2019393189)), ("qwen3:4b".into(), None)]
         );
         assert!(parse_ollama_tags(&json!({"error":"x"})).is_empty());
+        let cloud = json!({"models":[
+            {"name":"gpt-oss:120b-cloud","size":384,"remote_host":"https://ollama.com:443","remote_model":"gpt-oss:120b"},
+            {"name":"deepseek-v3.1:671b-cloud","size":400},
+            {"name":"kimi:cloud"},
+            {"name":"qwen3:4b","size":2500000000u64}]});
+        assert_eq!(
+            parse_ollama_tags(&cloud),
+            vec![("qwen3:4b".into(), Some(2500000000))],
+            "cloud models are not local"
+        );
         let models = json!({"data":[{"id":"qwen2.5-7b-instruct"},{"id":"text-embedding-nomic"}]});
         assert_eq!(parse_openai_models(&models), vec!["qwen2.5-7b-instruct", "text-embedding-nomic"]);
     }
@@ -344,10 +382,19 @@ mod tests {
         std::fs::write(lib.join("latest"), manifest.to_string()).unwrap();
         let user = ollama.join("manifests/registry.ollama.ai/someone/tiny");
         std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(user.join("q4"), "{}").unwrap();
+        let tiny = json!({"layers":[{"mediaType":"application/vnd.ollama.image.model","size":500}]});
+        std::fs::write(user.join("q4"), tiny.to_string()).unwrap();
+        // Cloud model: no weights layer on disk.
+        let cloud = ollama.join("manifests/registry.ollama.ai/library/gpt-oss");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::write(
+            cloud.join("120b-cloud"),
+            json!({"layers":[{"mediaType":"application/vnd.ollama.image.params","size":20}]}).to_string(),
+        )
+        .unwrap();
         assert_eq!(
             ollama_on_disk(&ollama),
-            vec![("llama3.2:latest".into(), Some(2019393189)), ("someone/tiny:q4".into(), None)]
+            vec![("llama3.2:latest".into(), Some(2019393189)), ("someone/tiny:q4".into(), Some(500))]
         );
 
         let lms = dir.path().join("lms");
@@ -355,15 +402,25 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf"), [0u8; 16]).unwrap();
         std::fs::write(repo.join("mmproj-model-f16.gguf"), [0u8; 4]).unwrap();
+        let sharded = lms.join("bartowski/Big-GGUF");
+        std::fs::create_dir_all(&sharded).unwrap();
+        std::fs::write(sharded.join("big-Q4-00001-of-00002.gguf"), [0u8; 8]).unwrap();
+        std::fs::write(sharded.join("big-Q4-00002-of-00002.gguf"), [0u8; 9]).unwrap();
         let emb = lms.join("nomic-ai/nomic-embed-text-v1.5-GGUF");
         std::fs::create_dir_all(&emb).unwrap();
         std::fs::write(emb.join("nomic-embed-text-v1.5.Q4_K_M.gguf"), [0u8; 4]).unwrap();
-        assert_eq!(gguf_on_disk(&lms), vec![("lmstudio-community/Qwen2.5-7B-Instruct-GGUF".into(), 16)]);
+        assert_eq!(
+            gguf_on_disk(&lms),
+            vec![
+                ("bartowski/Big-GGUF".into(), 8),
+                ("lmstudio-community/Qwen2.5-7B-Instruct-GGUF".into(), 16)
+            ]
+        );
         assert!(gguf_on_disk(&dir.path().join("missing")).is_empty());
 
         let src = Sources { ollama_dirs: vec![ollama], lmstudio_dirs: vec![lms], ..no_servers() };
         let d = scan_with(vec![], &src, 16.0);
-        assert_eq!(d.found.len(), 3);
+        assert_eq!(d.found.len(), 4);
         assert!(d.found.iter().all(|m| !m.ready), "nothing is running");
         assert_eq!(d.best, None, "files alone are not usable yet");
     }
@@ -396,6 +453,9 @@ mod tests {
         assert!(!is_chat_model("nomic-embed-text:latest"));
         assert!(!is_chat_model("bge-reranker"));
         assert!(is_chat_model("llama3.2:latest"));
+        assert!(!is_later_shard("big-q4-00001-of-00002.gguf"));
+        assert!(is_later_shard("big-q4-00002-of-00002.gguf"));
+        assert!(!is_later_shard("one-of-a-kind-q4.gguf"));
 
         let own = vec![m(PROVIDER_ID, "qwen3.5-2b", 1.3, true), m(PROVIDER_ID, "qwen3.5-2b", 1.3, true)];
         let d = scan_with(own, &no_servers(), 8.0);

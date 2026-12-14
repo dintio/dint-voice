@@ -329,6 +329,30 @@ async function suiteOnboarding(browser, url) {
           record(`onboarding ${theme} ${w}x${h} step ${step} ai local`, localFile, localChecks, logs, page, { problems: [...(shown ? [] : ["local model picker not shown"]), ...(recommendedCount === 1 ? [] : [`expected 1 recommended local model, got ${recommendedCount}`]), ...(visibleCount > 1 ? [] : [`expected multiple local model options, got ${visibleCount}`]), ...(recommendedFound === 1 ? [] : ["a model already on the computer should be the recommendation"])], unmocked: await unmocked(page) });
           logs.length = 0;
           await page.locator(".onb-option").nth(0).click();
+          // Nothing on this computer: the download suggested for its memory is recommended.
+          await page.evaluate(() => {
+            const h = window.__dintMock.handlers;
+            h.__found = h.local_models_found;
+            h.local_models_found = () => ({ found: [], best: null });
+          });
+          await page.locator(".onb-option").nth(2).click();
+          await page.locator(".onb-model.recommended").waitFor({ timeout: 3000 }).catch(() => {});
+          const noneFound = await page.evaluate(() => ({
+            found: document.querySelectorAll(".onb-found").length,
+            recommended: [...document.querySelectorAll(".onb-model.recommended .card-title")].map((e) => e.textContent ?? ""),
+          }));
+          const noneProblems = [
+            ...(noneFound.found === 0 ? [] : ["found models shown while none were found"]),
+            ...(noneFound.recommended.length === 1 && /2B/i.test(noneFound.recommended[0]) ? [] : [`expected the suggested 2B download as the only recommendation, got ${JSON.stringify(noneFound.recommended)}`]),
+          ];
+          const noneFile = await shot(page, `onboarding-${theme}-${w}x${h}-${step}-ai-local-none-found`);
+          record(`onboarding ${theme} ${w}x${h} step ${step} ai local (nothing found)`, noneFile, await page.evaluate(layoutProbe), logs, page, { problems: noneProblems, unmocked: await unmocked(page) });
+          logs.length = 0;
+          await page.evaluate(() => {
+            const h = window.__dintMock.handlers;
+            h.local_models_found = h.__found;
+          });
+          await page.locator(".onb-option").nth(0).click();
         }
         if (step < 8) {
           const next = page.locator(".onb-foot .btn.primary");
