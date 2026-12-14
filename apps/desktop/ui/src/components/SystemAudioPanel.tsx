@@ -4,6 +4,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { useAction, useLiveStatus } from "../hooks";
 import { ACTIVE_STATES, IDLE_MEETING, meetingsApi, type SystemAudioStatus } from "../api/meetings";
 import { LevelMeter } from "./LevelMeter";
+import { ShortcutKeys, useShellShortcuts } from "./CaptureButtons";
 import { errorText, timecode } from "../utils";
 
 /**
@@ -20,6 +21,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
   /** Id of the recording this panel started (other meetings are not shown here). */
   const [mine, setMine] = useState<string | null>(null);
   const { busy, run } = useAction({ onError: (e) => setError(errorText(e)), onSuccess: () => setError(null) });
+  const shortcut = useShellShortcuts()?.systemAudioShortcut;
 
   const refresh = useCallback(() => {
     meetingsApi.systemAudioStatus().then(setSys).catch(() => {});
@@ -92,6 +94,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
           </button>
           <button className="btn primary" disabled={busy} onClick={stop}>
             Stop
+            <ShortcutKeys binding={shortcut} />
           </button>
         </div>
       ) : (
@@ -122,6 +125,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
               }
             >
               Record system audio
+              <ShortcutKeys binding={shortcut} />
             </button>
           </div>
         </div>

@@ -14,6 +14,7 @@ import {
   type Speaker,
 } from "../api/meetings";
 import { LevelMeter } from "../components/LevelMeter";
+import { ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
 import { Player, type PlayerHandle } from "../components/Player";
 import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
@@ -27,6 +28,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
     if (openId) setSelected(openId);
   }, [openId]);
   const [live, setLive] = useState(EMPTY_LIVE);
+  const shortcuts = useShellShortcuts();
 
   const reload = useCallback(() => {
     api
@@ -83,11 +85,13 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
             onClick={() => run(meetingsApi.startSystemAudio)}
           >
             Record system audio
+            <ShortcutKeys binding={shortcuts?.systemAudioShortcut} />
           </button>
         )}
         {!active && (
           <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.start)}>
             Start meeting
+            <ShortcutKeys binding={shortcuts?.meetingShortcut} />
           </button>
         )}
       </header>
@@ -110,6 +114,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
             </button>
             <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.stop)}>
               Stop
+              <ShortcutKeys binding={status.systemOnly ? shortcuts?.systemAudioShortcut : shortcuts?.meetingShortcut} />
             </button>
           </div>
           {(status.warnings ?? []).map((w) => (

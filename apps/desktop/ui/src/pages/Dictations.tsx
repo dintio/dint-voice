@@ -12,6 +12,7 @@ import {
   type VoiceMode,
 } from "../api/ai";
 import { Snippet } from "../components/Snippet";
+import { DictationButton, ShortcutKeys, useDictationShortcut } from "../components/CaptureButtons";
 import { clock, errorText, shortTime } from "../utils";
 
 const PAGE = 50;
@@ -28,6 +29,7 @@ export function DictationsPage() {
   const [meetingHits, setMeetingHits] = useState<SearchHit[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const shortcut = useDictationShortcut();
 
   const effective: HistoryFilter = { ...filter, search: query.trim() || undefined, limit: PAGE };
 
@@ -113,6 +115,7 @@ export function DictationsPage() {
       <header className="page-header">
         <h1>Dictations</h1>
         <div className="btn-row">
+          <DictationButton />
           <button className="btn small ghost" onClick={() => exportAs("txt")}>
             Export .txt
           </button>
@@ -191,7 +194,9 @@ export function DictationsPage() {
             <div className="empty">
               <h2>No dictations yet</h2>
               <p className="muted">
-                Hold the dictation hotkey and start speaking. Everything you dictate shows up here.
+                {shortcut?.mode === "toggle" ? "Press" : "Hold"} the dictation shortcut{" "}
+                {shortcut && <ShortcutKeys binding={shortcut.binding} />} in any app and start speaking, or press
+                Start dictation above. Everything you dictate shows up here.
               </p>
             </div>
           )

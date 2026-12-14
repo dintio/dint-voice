@@ -123,8 +123,8 @@
     shell_settings: () => ({
       theme: cfg.theme, overlayEnabled: true, overlayAnchor: "bottom_center", keepRunningInTray: true, autostart: false,
       autostartSupported: true, quickShortcut: "ctrl+alt+space", quickShortcutDefault: "ctrl+alt+space", quickShortcutError: null,
-      meetingShortcut: null, meetingShortcutDefault: "ctrl+alt+m", meetingShortcutError: null,
-      systemAudioShortcut: null, systemAudioShortcutDefault: "ctrl+alt+s", systemAudioShortcutError: null,
+      meetingShortcut: "ctrl+alt+m", meetingShortcutDefault: "ctrl+alt+m", meetingShortcutError: null,
+      systemAudioShortcut: "ctrl+alt+s", systemAudioShortcutDefault: "ctrl+alt+s", systemAudioShortcutError: null,
     }),
     set_shell_setting: () => null,
     validate_shortcut: (a) => a.binding,
