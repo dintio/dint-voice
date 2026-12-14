@@ -51,9 +51,12 @@ script/dev.sh                    # Dint Voice Dev with hot reload (--prod, --dat
 script/build.sh                  # production build: installers in target/release/bundle/ (--run, --install, --debug)
 script/build.sh --dev --install  # macOS: install "Dint Voice Dev.app" next to "Dint Voice.app"
 script/build.sh --install        # macOS: install "Dint Voice.app"
+script/install-dev-launcher.sh   # macOS: "Dint Voice Dev.app" that opens Terminal and runs script/dev.sh (--seed, --remove)
 ```
 
 `pnpm start:dev` / `pnpm start:prod` / `pnpm install:dev` / `pnpm install:prod` do the same.
+
+`script/dev.sh` uses Vite port 1420, or the next free pair (1422/1423, …) when another Tauri dev server holds it.
 
 **Dev variant.** `DINT_VOICE_VARIANT=dev` (set by `script/dev.sh` and `script/build.sh --dev`) builds **Dint Voice Dev**: bundle id `io.dint.voice.dev`, its own data directory (`~/Library/Application Support/io.dint.voice.dev`), keychain service, login item and single-instance lock, and no auto-update. It builds into `target-dev/` and can run next to the normal app without sharing any state. macOS asks for permissions separately for each app.
 

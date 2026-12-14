@@ -58,6 +58,14 @@ else
 fi
 echo "==> Variant: $VARIANT"
 
+# Vite needs a fixed port; 1420 is the Tauri default, so another Tauri app's dev server may hold it.
+port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+PORT=1420
+while ! port_free "$PORT" || ! port_free "$((PORT + 1))"; do PORT=$((PORT + 2)); done
+export DINT_DEV_PORT=$PORT
+CONFIG+=(--config "{\"build\":{\"devUrl\":\"http://localhost:$PORT\"}}")
+echo "==> UI dev server: http://localhost:$PORT"
+
 if [[ $SEED -eq 1 ]]; then
   DATA_DIR="${DATA_DIR:-/tmp/dv}"
   if [[ -f "$DATA_DIR/voice.db" ]]; then
