@@ -15,7 +15,7 @@ import {
 } from "../api/meetings";
 import { afterMeetingFinished } from "../api/speechModel";
 import { LevelMeter } from "../components/LevelMeter";
-import { ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
+import { shortcutAria, ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
 import { Player, type PlayerHandle } from "../components/Player";
 import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
@@ -61,6 +61,8 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
   const active = ACTIVE_STATES.includes(status.state);
   const levels = status.levels ?? [];
   const twoTracks = levels.length > 1;
+  // Both shortcuts stop a system-audio-only recording; only the meeting one stops a meeting.
+  const stopShortcut = (status.systemOnly && shortcuts?.systemAudioShortcut) || shortcuts?.meetingShortcut;
   const liveSegments = live.meetingId && live.meetingId === status.meetingId ? live.segments : [];
 
   if (selected) {
@@ -88,6 +90,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
             className="btn"
             disabled={busy}
             title="Record only what your Mac plays (a video, a webinar), without your microphone"
+            aria-keyshortcuts={shortcutAria(shortcuts?.systemAudioShortcut)}
             onClick={() => run(meetingsApi.startSystemAudio)}
           >
             Record system audio
@@ -95,7 +98,12 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
           </button>
         )}
         {!active && (
-          <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.start)}>
+          <button
+            className="btn primary"
+            disabled={busy}
+            aria-keyshortcuts={shortcutAria(shortcuts?.meetingShortcut)}
+            onClick={() => run(meetingsApi.start)}
+          >
             Start meeting
             <ShortcutKeys binding={shortcuts?.meetingShortcut} />
           </button>
@@ -118,9 +126,14 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
             <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
               {status.paused ? "Resume" : "Pause"}
             </button>
-            <button className="btn primary" disabled={busy} onClick={() => run(meetingsApi.stop)}>
+            <button
+              className="btn primary"
+              disabled={busy}
+              aria-keyshortcuts={shortcutAria(stopShortcut)}
+              onClick={() => run(meetingsApi.stop)}
+            >
               Stop
-              <ShortcutKeys binding={status.systemOnly ? shortcuts?.systemAudioShortcut : shortcuts?.meetingShortcut} />
+              <ShortcutKeys binding={stopShortcut} />
             </button>
           </div>
           {(status.warnings ?? []).map((w) => (

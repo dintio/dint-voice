@@ -152,10 +152,24 @@ pub fn install_session_hook(app: &AppHandle, dictator: &Dictator) {
             let reg = state.registry();
             modes::apply_mode(cfg, &mode, &settings, &|id| reg.speech_engine(id).is_some());
         }
+        history_only_for_own_window(cfg, target);
         tracing::info!(mode = %mode.id, engine = ?cfg.engine, live = cfg.live, "dictation session");
         crate::local_ai::warm_for_dictation(&handle, &mode);
         cfg.voice_mode = Some(mode);
     })));
+}
+
+/// A dictation started while Dint Voice itself has focus (the Start dictation
+/// button) has nowhere to type: insertion refuses our own windows. Keep it in
+/// the history only, so it finishes as a normal dictation instead of "not inserted".
+fn history_only_for_own_window(
+    cfg: &mut dint_dictation::DictationConfig,
+    target: Option<&dint_plugin::TargetApp>,
+) {
+    if target.is_some_and(|t| t.id.starts_with("io.dint.voice")) {
+        cfg.insert = false;
+        cfg.live = false;
+    }
 }
 
 /// Record mode + engine of a stored dictation (history filters). Both come
@@ -959,6 +973,26 @@ mod tests {
     use super::*;
     use dint_secrets::{MemoryStore, SecretStore};
     use dint_store::Store;
+
+    fn target(id: &str) -> dint_plugin::TargetApp {
+        dint_plugin::TargetApp { id: id.into(), name: None, window_title: None, url_host: None }
+    }
+
+    #[test]
+    fn dictating_into_dint_voice_keeps_the_text_in_history() {
+        // Started from the app's own window (Dictations page button): nothing to
+        // type into, so save without inserting instead of failing as "not inserted".
+        for own in ["io.dint.voice", "io.dint.voice.dev"] {
+            let mut cfg = dint_dictation::DictationConfig { insert: true, live: true, ..Default::default() };
+            history_only_for_own_window(&mut cfg, Some(&target(own)));
+            assert!(!cfg.insert && !cfg.live, "{own}");
+        }
+        for other in [Some(target("com.apple.mail")), Some(target("")), None] {
+            let mut cfg = dint_dictation::DictationConfig { insert: true, live: true, ..Default::default() };
+            history_only_for_own_window(&mut cfg, other.as_ref());
+            assert!(cfg.insert && cfg.live, "{other:?}");
+        }
+    }
 
     #[test]
     fn settings_round_trip_without_secrets() {

@@ -14,7 +14,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a) }));
 
-import { DictationButton, ShortcutKeys } from "./CaptureButtons";
+import { DictationButton, shortcutAria, ShortcutKeys } from "./CaptureButtons";
+
+const TOGGLE = { binding: "ctrl+alt+space", mode: "toggle" as const };
+const HOLD = { binding: "right_option", mode: "hold" as const };
+const caps = (el: Element) => [...el.querySelectorAll("kbd")].map((k) => k.textContent);
 
 let dictationState = "idle";
 
@@ -38,7 +42,9 @@ afterEach(cleanup);
 describe("ShortcutKeys", () => {
   it("renders one key cap per part", () => {
     const { container } = render(<ShortcutKeys binding="ctrl+alt+space" mac={false} />);
-    expect([...container.querySelectorAll("kbd")].map((k) => k.textContent)).toEqual(["Ctrl", "Alt", "Space"]);
+    expect(caps(container)).toEqual(["Ctrl", "Alt", "Space"]);
+    // Screen readers get the shortcut from aria-keyshortcuts, not the caps.
+    expect(container.querySelector(".shortcut-keys")!.getAttribute("aria-hidden")).toBe("true");
   });
   it("renders nothing when the shortcut is off", () => {
     const { container } = render(<ShortcutKeys binding={null} />);
@@ -46,34 +52,57 @@ describe("ShortcutKeys", () => {
   });
 });
 
+describe("shortcutAria", () => {
+  it("uses aria-keyshortcuts key names", () => {
+    expect(shortcutAria("ctrl+alt+space")).toBe("Control+Alt+Space");
+    expect(shortcutAria("cmd+shift+d")).toBe("Meta+Shift+D");
+    expect(shortcutAria("right_option")).toBe("Alt");
+    expect(shortcutAria(null)).toBeUndefined();
+  });
+});
+
 describe("DictationButton", () => {
   it("shows the dictation shortcut and starts a dictation from the app", async () => {
-    render(<DictationButton />);
-    const button = await screen.findByRole("button", { name: /start dictation/i });
-    await waitFor(() => expect(button.querySelectorAll("kbd").length).toBe(3));
+    render(<DictationButton shortcut={TOGGLE} mac={false} />);
+    const button = await screen.findByRole("button", { name: "Start dictation" });
+    expect(caps(button)).toEqual(["Ctrl", "Alt", "Space"]);
+    expect(button.getAttribute("aria-keyshortcuts")).toBe("Control+Alt+Space");
     fireEvent.click(button);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("start_dictation", undefined));
   });
 
   it("turns into a stop button while recording", async () => {
-    render(<DictationButton />);
-    await screen.findByRole("button", { name: /start dictation/i });
+    render(<DictationButton shortcut={TOGGLE} mac={false} />);
+    await screen.findByRole("button", { name: "Start dictation" });
     act(() => emit("dictation-status", { state: "recording", level: 0.2 }));
-    const stop = screen.getByRole("button", { name: /stop dictation/i });
+    const stop = screen.getByRole("button", { name: "Stop dictation" });
+    // Toggle mode: the same shortcut stops it.
+    expect(caps(stop)).toEqual(["Ctrl", "Alt", "Space"]);
     fireEvent.click(stop);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("stop_dictation", undefined));
     act(() => emit("dictation-status", { state: "transcribing" }));
     expect(screen.getByRole("button", { name: /transcribing/i })).toHaveProperty("disabled", true);
   });
 
+  it("hides a hold shortcut on Stop (releasing it cannot stop a dictation started here)", async () => {
+    render(<DictationButton shortcut={HOLD} mac />);
+    expect(caps(await screen.findByRole("button", { name: "Start dictation" }))).toEqual(["Right ⌥"]);
+    act(() => emit("dictation-status", { state: "recording" }));
+    const stop = screen.getByRole("button", { name: "Stop dictation" });
+    expect(caps(stop)).toEqual([]);
+    expect(stop.getAttribute("aria-keyshortcuts")).toBeNull();
+  });
+
   it("shows why a start failed", async () => {
     invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "start_dictation") throw "Download a speech model first";
-      if (cmd === "dictation_setup") return { shortcut: "fn", shortcutMode: "hold" };
       return { state: "idle" };
     });
-    render(<DictationButton />);
-    fireEvent.click(await screen.findByRole("button", { name: /start dictation/i }));
+    render(<DictationButton shortcut={null} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Start dictation" }));
     expect(await screen.findByText("Download a speech model first")).toBeTruthy();
+    // Cleared once a dictation starts (e.g. from the shortcut).
+    act(() => emit("dictation-status", { state: "recording" }));
+    expect(screen.queryByText("Download a speech model first")).toBeNull();
   });
 });

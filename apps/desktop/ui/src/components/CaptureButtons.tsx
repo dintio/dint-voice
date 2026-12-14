@@ -7,17 +7,28 @@ import { useTauriEvent } from "../hooks";
 import { IS_MAC, shortcutKeys } from "../shortcuts";
 import { errorText } from "../utils";
 
-/** Key caps for a shortcut binding; renders nothing when the shortcut is off. */
+/**
+ * Key caps for a shortcut binding; renders nothing when the shortcut is off.
+ * Hidden from screen readers: put `shortcutAria(binding)` on the button instead.
+ */
 export function ShortcutKeys({ binding, mac = IS_MAC }: { binding: string | null | undefined; mac?: boolean }) {
   const keys = shortcutKeys(binding, mac);
   if (keys.length === 0) return null;
   return (
-    <span className="shortcut-keys" aria-label={`Shortcut ${keys.join(" ")}`}>
+    <span className="shortcut-keys" aria-hidden="true">
       {keys.map((k, i) => (
         <kbd key={i}>{k}</kbd>
       ))}
     </span>
   );
+}
+
+/** `aria-keyshortcuts` value for a binding (undefined when off), e.g. "Control+Alt+Space". */
+export function shortcutAria(binding: string | null | undefined): string | undefined {
+  const keys = shortcutKeys(binding, false);
+  if (keys.length === 0) return undefined;
+  const names: Record<string, string> = { Ctrl: "Control", Win: "Meta", Esc: "Escape", "⌫": "Backspace", Del: "Delete" };
+  return keys.map((k) => names[k] ?? k.replace(/^(Left|Right) /, "")).join("+");
 }
 
 /** Re-run `load` when the window regains focus (settings may have changed elsewhere). */
@@ -54,18 +65,28 @@ export function useDictationShortcut(): { binding: string; mode: "hold" | "toggl
 
 /**
  * Start / stop a dictation from the main window. Dictations started here are
- * not typed into Dint Voice itself; they land in the history (Dictations page).
+ * not typed into Dint Voice itself; the backend saves them to the history only
+ * (`history_only_for_own_window` in apps/desktop/src/ai/mod.rs).
  */
-export function DictationButton() {
+export function DictationButton({
+  shortcut,
+  mac = IS_MAC,
+}: {
+  shortcut: { binding: string; mode: "hold" | "toggle" } | null;
+  mac?: boolean;
+}) {
   const [status, setStatus] = useState<DictationStatus>({ state: "idle" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const shortcut = useDictationShortcut();
 
   useEffect(() => {
     api.dictationStatus().then(setStatus).catch(() => {});
   }, []);
-  useTauriEvent("dictation-status", setStatus);
+  useTauriEvent("dictation-status", (s) => {
+    setStatus(s);
+    // A new dictation (from the shortcut too) makes an old start error stale.
+    if (s.state === "recording") setError(null);
+  });
 
   const recording = status.state === "recording";
   const transcribing = status.state === "transcribing";
@@ -83,6 +104,8 @@ export function DictationButton() {
     }
   };
 
+  // Hold mode: the shortcut cannot stop a dictation started here, so only show it on Start.
+  const showKeys = !transcribing && (!recording || shortcut?.mode === "toggle");
   const hint = shortcut
     ? shortcut.mode === "hold"
       ? "Or hold the dictation shortcut anywhere"
@@ -95,11 +118,12 @@ export function DictationButton() {
         className={`btn ${recording ? "" : "primary"}`}
         disabled={busy || transcribing}
         title={hint}
+        aria-keyshortcuts={showKeys ? shortcutAria(shortcut?.binding) : undefined}
         onClick={click}
       >
         {recording && <span className="rec-dot" aria-hidden />}
         {transcribing ? "Transcribing…" : recording ? "Stop dictation" : "Start dictation"}
-        {!recording && !transcribing && <ShortcutKeys binding={shortcut?.binding} />}
+        {showKeys && <ShortcutKeys binding={shortcut?.binding} mac={mac} />}
       </button>
       {error && <span className="small error-text">{error}</span>}
     </span>

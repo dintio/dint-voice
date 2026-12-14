@@ -115,7 +115,7 @@ export function DictationsPage() {
       <header className="page-header">
         <h1>Dictations</h1>
         <div className="btn-row">
-          <DictationButton />
+          <DictationButton shortcut={shortcut} />
           <button className="btn small ghost" onClick={() => exportAs("txt")}>
             Export .txt
           </button>

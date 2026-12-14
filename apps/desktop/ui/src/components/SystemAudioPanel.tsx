@@ -4,7 +4,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { useAction, useLiveStatus } from "../hooks";
 import { ACTIVE_STATES, IDLE_MEETING, meetingsApi, type SystemAudioStatus } from "../api/meetings";
 import { LevelMeter } from "./LevelMeter";
-import { ShortcutKeys, useShellShortcuts } from "./CaptureButtons";
+import { shortcutAria, ShortcutKeys, useShellShortcuts } from "./CaptureButtons";
 import { errorText, timecode } from "../utils";
 
 /**
@@ -92,7 +92,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
           <button className="btn" disabled={busy} onClick={() => run(() => meetingsApi.pause(!status.paused))}>
             {status.paused ? "Resume" : "Pause"}
           </button>
-          <button className="btn primary" disabled={busy} onClick={stop}>
+          <button className="btn primary" disabled={busy} aria-keyshortcuts={shortcutAria(shortcut)} onClick={stop}>
             Stop
             <ShortcutKeys binding={shortcut} />
           </button>
@@ -116,6 +116,7 @@ export function SystemAudioPanel(props: { busyElsewhere?: boolean; onOpenMeeting
               className="btn primary"
               disabled={busy || unsupported || otherActive || props.busyElsewhere}
               title={unsupported ? (sys?.message ?? undefined) : undefined}
+              aria-keyshortcuts={shortcutAria(shortcut)}
               onClick={() =>
                 run(async () => {
                   setInfo(null);

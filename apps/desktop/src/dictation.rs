@@ -394,9 +394,9 @@ pub fn dictation_status(cell: State<'_, StatusCell>) -> DictationStatus {
     lock(&cell.0).clone()
 }
 
-/// Start from the UI. Note: insertion refuses to type into Dint Voice
-/// itself, so dictating via the button only makes sense with the window
-/// hidden or for testing; normally the global shortcut is used.
+/// Start from the UI (Dictations page button). Insertion refuses to type
+/// into Dint Voice itself, so with our window focused the session keeps the
+/// text in the history only (`ai::history_only_for_own_window`).
 #[tauri::command]
 pub fn start_dictation(app: AppHandle) -> CmdResult<()> {
     crate::recording::control(&app)
