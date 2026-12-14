@@ -3,6 +3,8 @@
 /target-*/
 dist/
 apps/desktop/gen/
+# Written by script/install-dev-launcher.sh (absolute path of this checkout)
+script/dev.command
 
 # Dependencies
 node_modules/
