@@ -413,15 +413,18 @@ pub fn select(
         list.downloads.insert(m.id.clone(), c.downloads);
         list.models.push(m);
     }
-    // Most popular model fast enough for every dictation and not a huge
-    // download; else the smallest.
-    list.recommended = list
-        .models
-        .iter()
-        .find(|m| m.good_for.first().is_some_and(|t| t == "cleanup") && m.size_bytes <= RECOMMEND_MAX_BYTES)
-        .or_else(|| list.models.iter().min_by_key(|m| m.size_bytes))
-        .map(|m| m.id.clone());
+    list.recommended = recommend(&list);
     list
+}
+
+/// Most popular model in `top` fast enough for every dictation and not a
+/// huge download; else the smallest.
+fn recommend(list: &OnlineList) -> Option<String> {
+    let top: Vec<&LocalModel> = list.top.iter().filter_map(|id| list.find(id)).collect();
+    top.iter()
+        .find(|m| m.good_for.first().is_some_and(|t| t == "cleanup") && m.size_bytes <= RECOMMEND_MAX_BYTES)
+        .or_else(|| top.iter().min_by_key(|m| m.size_bytes))
+        .map(|m| m.id.clone())
 }
 
 /// Keep earlier models that are still downloaded, so they stay usable:
@@ -435,15 +438,16 @@ pub fn merge(
     let mut out = new;
     if let Some(prev) = prev {
         for m in prev.models.iter().filter(|m| installed(m)) {
+            // Another entry may now use the same file name; the downloaded one wins.
+            out.models.retain(|o| o.id == m.id || o.file != m.file);
             match out.models.iter_mut().find(|o| o.id == m.id) {
                 Some(o) => *o = m.clone(),
-                None => {
-                    // Another entry may now use the same file name; the downloaded one wins.
-                    out.models.retain(|o| o.file != m.file);
-                    out.top.retain(|id| out.models.iter().any(|o| o.id == *id));
-                    out.models.push(m.clone());
-                }
+                None => out.models.push(m.clone()),
             }
+        }
+        out.top.retain(|id| out.models.iter().any(|o| o.id == *id));
+        if out.recommended.as_ref().is_none_or(|r| !out.top.contains(r)) {
+            out.recommended = recommend(&out);
         }
     }
     out
@@ -751,12 +755,33 @@ mod tests {
         // Not downloaded: the newer upload is used.
         let merged = merge(new.clone(), Some(&old), &|_| false);
         assert_eq!(merged.find("m"), new.find("m"));
-        // A new entry with the downloaded model's file name gives way.
+        // A new entry with the downloaded model's file name gives way; the
+        // recommendation moves to a model still in the list.
         let clash = LocalModel { id: "x".into(), ..base.clone() };
-        let new = OnlineList { top: vec!["x".into()], models: vec![clash], ..Default::default() };
+        let small = catalog::find("qwen3.5-2b").unwrap();
+        let new = OnlineList {
+            top: vec!["x".into(), small.id.clone()],
+            models: vec![clash.clone(), small.clone()],
+            recommended: Some("x".into()),
+            ..Default::default()
+        };
         let merged = merge(new, Some(&old), &|m| *m == installed);
-        assert!(merged.top.is_empty());
+        assert_eq!(merged.top, vec![small.id.clone()]);
+        assert_eq!(merged.models, vec![small.clone(), installed.clone()]);
+        assert_eq!(merged.recommended, Some(small.id.clone()));
+        // Same id re-uploaded under a new file while another entry takes the old
+        // file name: no two entries share a file.
+        let moved = LocalModel { file: "Other-Q4_K_M.gguf".into(), ..installed.clone() };
+        let new = OnlineList {
+            top: vec!["m".into(), "x".into()],
+            models: vec![moved, clash],
+            recommended: Some("m".into()),
+            ..Default::default()
+        };
+        let merged = merge(new, Some(&old), &|m| *m == installed);
+        assert_eq!(merged.top, vec!["m".to_owned()]);
         assert_eq!(merged.models, vec![installed]);
+        assert_eq!(merged.recommended.as_deref(), Some("m"));
     }
 
     #[test]
