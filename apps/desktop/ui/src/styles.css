@@ -942,6 +942,11 @@ hr {
   border-bottom: 1px solid var(--border);
   font-size: 13px;
 }
+/* Something blocks a core feature (e.g. no speech model downloaded). */
+.banner-warn {
+  background: var(--warn-soft);
+  border-bottom-color: var(--warn);
+}
 .spacer {
   flex: 1;
 }
