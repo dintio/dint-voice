@@ -143,6 +143,8 @@ export const COMMANDS = [
   "local_model_cancel",
   "local_model_delete",
   "local_model_use",
+  "local_models_found",
+  "local_model_use_found",
 ] as const;
 
 export type Command = (typeof COMMANDS)[number];

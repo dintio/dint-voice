@@ -213,6 +213,33 @@ export type FinishedPayload = { id: string, error?: string,
 state?: string, };
 
 /**
+ * A chat model already on this computer.
+ */
+export type FoundModel = { 
+/**
+ * AI provider that runs it: `dint-local`, `ollama` or `lmstudio`.
+ */
+provider: string, model: string, name: string, sizeBytes: number | null, 
+/**
+ * Usable now: Dint's own model, or the app's server answered.
+ * Otherwise the app has to be started first.
+ */
+ready: boolean, 
+/**
+ * Fits this computer's memory.
+ */
+fits: boolean, };
+
+/**
+ * Models already on this computer, best usable first-choice in `best`.
+ */
+export type FoundModels = { found: Array<FoundModel>, 
+/**
+ * Index into `found` of the suggested model, if any is usable.
+ */
+best: number | null, };
+
+/**
  * How global shortcuts are registered.
  */
 export type GlobalShortcutMethod = "native-hook" | "x11-grab" | "wayland-portal" | "compositor-binding" | "unsupported";
