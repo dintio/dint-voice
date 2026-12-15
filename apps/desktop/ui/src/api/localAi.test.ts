@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { LocalModel, LocalModelList } from "../gen/types";
-import { ago, formatCount, listStatus, modelLabel } from "./localAi";
+import type { LocalModel, LocalModelList, SpeechRating, TaskRating } from "../gen/types";
+import {
+  ago,
+  formatCount,
+  listStatus,
+  modelLabel,
+  ratingGrade,
+  ratingLabel,
+  speechRankLabel,
+  werLabel,
+} from "./localAi";
 
 const now = 1_800_000_000_000;
 const list = (over: Partial<LocalModelList> = {}): LocalModelList => ({
@@ -40,5 +49,46 @@ describe("ago / formatCount / modelLabel", () => {
     const m = { name: "Qwen4 35B-A3B", rank: 1, installed: false, sizeBytes: 21e9, recommended: true } as LocalModel;
     expect(modelLabel(m)).toBe("#1 Qwen4 35B-A3B · download 21.0 GB · recommended");
     expect(modelLabel({ ...m, rank: null, installed: true, recommended: false })).toBe("Qwen4 35B-A3B · downloaded");
+  });
+});
+
+describe("ratings", () => {
+  const r = (task: string, rank: number, of = 230): TaskRating => ({
+    task,
+    score: 1400,
+    rank,
+    of,
+    votes: 1000,
+    name: "Qwen3.8-27B",
+  });
+
+  it("shows the place among open models", () => {
+    expect(ratingLabel(r("summary", 16, 210))).toBe("#16 of 210");
+  });
+
+  it("grades a place: top tenth great, top third good, else fair", () => {
+    expect(ratingGrade(r("cleanup", 10, 230))).toBe("great");
+    expect(ratingGrade(r("cleanup", 23, 230))).toBe("great");
+    expect(ratingGrade(r("cleanup", 70, 230))).toBe("good");
+    expect(ratingGrade(r("cleanup", 129, 230))).toBe("fair");
+  });
+
+  it("describes a speech model's word error rate", () => {
+    const s: SpeechRating = {
+      englishWer: 5.654,
+      dutchWer: 6.69,
+      rank: 34,
+      of: 80,
+      source: "Open ASR Leaderboard",
+      sourceUrl: "https://huggingface.co/spaces/hf-audio/open_asr_leaderboard",
+      asOf: "2026-12-12",
+      englishSets: "AMI, …",
+    };
+    expect(werLabel(s)).toBe("5.7% words wrong (English) · 6.7% (Dutch)");
+    expect(werLabel({ ...s, dutchWer: null })).toBe("5.7% words wrong (English)");
+    expect(speechRankLabel(s)).toBe("#34 of 80 on the Open ASR Leaderboard");
+    expect(speechRankLabel({ ...s, rank: null, of: null, source: "NVIDIA model card" })).toBe(
+      "From the NVIDIA model card",
+    );
   });
 });

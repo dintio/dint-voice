@@ -42,6 +42,9 @@ pub struct LocalModels {
     scanning: (Mutex<bool>, std::sync::Condvar),
     /// Online list: last refresh error, and whether one runs now.
     refresh: Mutex<RefreshState>,
+    /// A ratings fetch runs now (separate from the list, so a slow
+    /// leaderboard never holds up the model list).
+    ratings_running: Mutex<bool>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -72,6 +75,7 @@ impl LocalModels {
             found: Mutex::new(None),
             scanning: (Mutex::new(false), std::sync::Condvar::new()),
             refresh: Mutex::new(RefreshState::default()),
+            ratings_running: Mutex::new(false),
         }
     }
 }
@@ -85,9 +89,18 @@ pub fn refresh_in_background(app: &AppHandle) {
         loop {
             let local_only = handle.state::<AppState>().ai.config().settings.local_only;
             let m = handle.state::<LocalModels>();
-            if should_auto_refresh(local_only, m.ai.online().as_ref(), unix_secs(), ram_gb(&m))
-                && refresh(&m, false)
-            {
+            let plan = auto_refresh_plan(
+                local_only,
+                m.ai.online().as_ref(),
+                m.ai.ratings().as_ref(),
+                unix_secs(),
+                ram_gb(&m),
+            );
+            // The list first: it is shown as soon as it is in.
+            if plan.list && refresh(&m, false) {
+                let _ = handle.emit(LIST_EVENT, ());
+            }
+            if plan.ratings && refresh_ratings(&m, false, dint_localai::ratings::DATASETS_SERVER) {
                 let _ = handle.emit(LIST_EVENT, ());
             }
             std::thread::sleep(REFRESH_CHECK);
@@ -104,6 +117,53 @@ fn should_auto_refresh(
     ram_gb: f64,
 ) -> bool {
     !local_only && list.is_none_or(|l| l.is_stale(now, ram_gb))
+}
+
+/// What the background check fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefreshPlan {
+    list: bool,
+    ratings: bool,
+}
+
+/// The list as in [`should_auto_refresh`]; the ratings when missing or
+/// older than a day. Nothing while "Local only" is on.
+fn auto_refresh_plan(
+    local_only: bool,
+    list: Option<&dint_localai::online::OnlineList>,
+    ratings: Option<&dint_localai::ratings::Ratings>,
+    now: u64,
+    ram_gb: f64,
+) -> RefreshPlan {
+    RefreshPlan {
+        list: should_auto_refresh(local_only, list, now, ram_gb),
+        ratings: !local_only && ratings.is_none_or(|r| r.is_stale(now)),
+    }
+}
+
+/// Fetch the leaderboard ratings from `base_url` (`force`: even when fresh).
+/// Concurrent callers skip. A failure is only logged: the ratings are extra
+/// and the model list stays as it is. Returns whether this call ran.
+fn refresh_ratings(m: &LocalModels, force: bool, base_url: &str) -> bool {
+    {
+        let mut running = lock(&m.ratings_running);
+        if *running {
+            return false;
+        }
+        *running = true;
+    }
+    struct Running<'a>(&'a Mutex<bool>);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            *lock(self.0) = false;
+        }
+    }
+    let _running = Running(&m.ratings_running);
+    match m.ai.refresh_ratings(base_url, force) {
+        Ok(r) => tracing::info!(published = %r.published, "model ratings up to date"),
+        Err(e) => tracing::warn!(%e, "refreshing the model ratings failed"),
+    }
+    true
 }
 
 fn unix_secs() -> u64 {
@@ -252,6 +312,41 @@ pub struct LocalModelDto {
     pub partial_bytes: Option<u64>,
     /// Tasks currently set to this model.
     pub used_for: Vec<String>,
+    /// Leaderboard rating per task (only tasks the model is rated for).
+    pub ratings: Vec<TaskRatingDto>,
+}
+
+/// A chat model's place on the leaderboard category of one AI task.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "TaskRating")]
+pub struct TaskRatingDto {
+    /// `cleanup`, `autocorrect` or `summary`.
+    pub task: String,
+    /// Leaderboard score (~1000–1500, higher is better).
+    pub score: f64,
+    /// Place among open-weight models (1 = best) of `of`.
+    pub rank: u32,
+    pub of: u32,
+    #[ts(type = "number")]
+    pub votes: u64,
+    /// Name on the leaderboard.
+    pub name: String,
+}
+
+/// Where the chat-model ratings come from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "RatingsSource")]
+pub struct RatingsSourceDto {
+    pub name: &'static str,
+    pub url: &'static str,
+    /// Leaderboard publish date (`2026-11-22`).
+    pub published: String,
+    /// Task → leaderboard category, in task order.
+    pub categories: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -278,6 +373,8 @@ pub struct LocalModelsDto {
     pub list: ModelListDto,
     /// Task → provider/model it uses now (`provider` empty = no AI).
     pub tasks: Vec<TaskUseDto>,
+    /// Ratings were fetched (`null`: not yet, or offline).
+    pub ratings: Option<RatingsSourceDto>,
 }
 
 /// The top-models list for this computer.
@@ -391,6 +488,7 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
         .collect();
     let ai = &m.ai;
     let ram = ram_gb(m);
+    let ratings = ai.ratings();
     LocalModelsDto {
         supported: ai.supported(),
         runtime_installed: ai.runtime_installed(),
@@ -402,6 +500,7 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
             .map(|e| {
                 let c = e.model;
                 LocalModelDto {
+                    ratings: ratings.as_ref().map(|r| task_ratings(r, &c.name, &c.id)).unwrap_or_default(),
                     used_for: tasks
                         .iter()
                         .filter(|t| t.provider == PROVIDER_ID && t.model == c.id)
@@ -439,7 +538,30 @@ fn dto(state: &AppState, m: &LocalModels) -> LocalModelsDto {
             }
         },
         tasks,
+        ratings: ratings.map(|r| RatingsSourceDto {
+            name: dint_localai::ratings::SOURCE,
+            url: dint_localai::ratings::SOURCE_URL,
+            published: r.published,
+            categories: dint_localai::ratings::TASK_CATEGORIES
+                .iter()
+                .map(|(t, c)| ((*t).to_owned(), (*c).to_owned()))
+                .collect(),
+        }),
     }
+}
+
+fn task_ratings(r: &dint_localai::ratings::Ratings, name: &str, id: &str) -> Vec<TaskRatingDto> {
+    r.for_model(name, id)
+        .into_iter()
+        .map(|(task, x)| TaskRatingDto {
+            task: task.to_owned(),
+            score: x.score,
+            rank: x.rank,
+            of: x.of,
+            votes: x.votes,
+            name: x.name,
+        })
+        .collect()
 }
 
 /// One row of the model list.
@@ -650,6 +772,14 @@ pub async fn local_models_refresh(app: AppHandle) -> CmdResult<LocalModelsDto> {
         if refresh(&m, true) {
             let _ = app.emit(LIST_EVENT, ());
         }
+        // The ratings follow on their own thread; the page reloads when they are in.
+        let handle = app.clone();
+        let _ = std::thread::Builder::new().name("dint-model-ratings".into()).spawn(move || {
+            let m = handle.state::<LocalModels>();
+            if refresh_ratings(&m, true, dint_localai::ratings::DATASETS_SERVER) {
+                let _ = handle.emit(LIST_EVENT, ());
+            }
+        });
         dto(&app.state::<AppState>(), &m)
     })
     .await
@@ -842,6 +972,67 @@ mod tests {
         // Local only: never by itself (the Refresh button still works).
         assert!(!should_auto_refresh(true, None, 1_000, 16.0));
         assert!(!should_auto_refresh(true, Some(&l), 1_000 + day, 16.0));
+    }
+
+    #[test]
+    fn listed_models_carry_their_leaderboard_ratings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = dint_localai::ratings::Ratings {
+            fetched_at: 1,
+            published: "2026-11-22".into(),
+            ..Default::default()
+        };
+        let row = serde_json::json!({"model_name": "Qwen3.5-9B", "rating": 1400.0, "vote_count": 50.0});
+        r.categories.insert("longer_query".into(), dint_localai::ratings::rank_rows(&[row]));
+        dint_localai::ratings::save(dir.path(), &r).unwrap();
+        let m = LocalModels::new(Arc::new(LocalAi::with_release(dir.path(), None)));
+        let d = dto(&state(), &m);
+        let q = d.models.iter().find(|x| x.id == "qwen3.5-9b").unwrap();
+        assert_eq!(q.ratings.len(), 1);
+        assert_eq!((q.ratings[0].task.as_str(), q.ratings[0].rank, q.ratings[0].of), ("summary", 1, 1));
+        assert!(d.models.iter().filter(|x| x.id != "qwen3.5-9b").all(|x| x.ratings.is_empty()));
+        let src = d.ratings.unwrap();
+        assert_eq!(src.published, "2026-11-22");
+        assert_eq!(src.categories.len(), 3);
+
+        let empty =
+            LocalModels::new(Arc::new(LocalAi::with_release(tempfile::tempdir().unwrap().path(), None)));
+        assert!(dto(&state(), &empty).ratings.is_none());
+    }
+
+    #[test]
+    fn the_background_check_fetches_list_and_ratings_separately() {
+        let day = dint_localai::online::MAX_AGE_SECS;
+        let l = dint_localai::online::OnlineList { fetched_at: 1_000, ram_gb: 16.0, ..Default::default() };
+        let r = dint_localai::ratings::Ratings { fetched_at: 1_000, ..Default::default() };
+        let plan = |lo, l, r, now| auto_refresh_plan(lo, l, r, now, 16.0);
+        assert_eq!(plan(false, Some(&l), Some(&r), 1_000), RefreshPlan { list: false, ratings: false });
+        assert_eq!(plan(false, Some(&l), None, 1_000), RefreshPlan { list: false, ratings: true });
+        assert_eq!(plan(false, None, Some(&r), 1_000), RefreshPlan { list: true, ratings: false });
+        assert_eq!(plan(false, Some(&l), Some(&r), 1_000 + day), RefreshPlan { list: true, ratings: true });
+        // Local only: nothing by itself.
+        assert_eq!(plan(true, None, None, 1_000 + day), RefreshPlan { list: false, ratings: false });
+    }
+
+    #[test]
+    fn failing_ratings_leave_the_model_list_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = online_list(dir.path(), &["top-1"], "top-1");
+        let m = LocalModels::new(Arc::new(LocalAi::with_release(dir.path(), None)));
+        let srv = dint_net::testing::MockServer::start(vec![dint_net::testing::Reply::new(500, "down")]);
+        assert!(refresh_ratings(&m, true, &srv.base()));
+        assert!(m.ai.ratings().is_none());
+        assert_eq!(m.ai.online(), Some(cached));
+        assert_eq!(lock(&m.refresh).error, None, "the list shows no error");
+        assert!(!*lock(&m.ratings_running));
+        let d = dto(&state(), &m);
+        assert!(d.ratings.is_none());
+        assert_eq!(d.models[0].id, "top-1");
+        // A fetch already running is not started twice.
+        *lock(&m.ratings_running) = true;
+        let before = srv.requests().len();
+        assert!(!refresh_ratings(&m, true, &srv.base()));
+        assert_eq!(srv.requests().len(), before);
     }
 
     #[test]

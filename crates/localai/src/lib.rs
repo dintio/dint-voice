@@ -12,6 +12,8 @@
 //! * [`online`]: the top models for this computer from Hugging Face,
 //!   cached and refreshed daily, pinned by revision and SHA-256 like the
 //!   built-in ones.
+//! * [`ratings`]: how well each chat model does each AI task, from the
+//!   public LMArena leaderboard (cached, refreshed daily).
 //! * [`LocalProvider`]: the `dint-local` LLM provider on top of it.
 //!
 //! llama.cpp runs as a separate process on purpose: linking it into the app
@@ -21,6 +23,7 @@ pub mod catalog;
 pub mod discover;
 pub mod online;
 pub mod provider;
+pub mod ratings;
 pub mod runtime;
 pub mod server;
 

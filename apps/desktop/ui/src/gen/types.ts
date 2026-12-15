@@ -330,7 +330,11 @@ partialBytes: number | null,
 /**
  * Tasks currently set to this model.
  */
-usedFor: Array<string>, };
+usedFor: Array<string>, 
+/**
+ * Leaderboard rating per task (only tasks the model is rated for).
+ */
+ratings: Array<TaskRating>, };
 
 /**
  * The top-models list for this computer.
@@ -377,7 +381,11 @@ list: LocalModelList,
 /**
  * Task → provider/model it uses now (`provider` empty = no AI).
  */
-tasks: Array<TaskUse>, };
+tasks: Array<TaskUse>, 
+/**
+ * Ratings were fetched (`null`: not yet, or offline).
+ */
+ratings: RatingsSource | null, };
 
 /**
  * Name in the two UI languages.
@@ -585,6 +593,19 @@ systemAudio: boolean, hasLastDictation: boolean, };
  */
 export type QuietHours = { startMinute: number, endMinute: number, };
 
+/**
+ * Where the chat-model ratings come from.
+ */
+export type RatingsSource = { name: string, url: string, 
+/**
+ * Leaderboard publish date (`2026-11-22`).
+ */
+published: string, 
+/**
+ * Task → leaderboard category, in task order.
+ */
+categories: Array<[string, string]>, };
+
 export type RecommendedSetup = { 
 /**
  * Hardware tier (`low`/`medium`/`high`).
@@ -694,7 +715,24 @@ name: string,
  */
 displayName: string | null, };
 
-export type SpeechModel = { id: string, name: string, sizeBytes: number, languages: Array<string>, streaming: boolean, installed: boolean, default: boolean, };
+export type SpeechModel = { id: string, name: string, sizeBytes: number, languages: Array<string>, streaming: boolean, installed: boolean, default: boolean, 
+/**
+ * Published accuracy (word error rate), when known.
+ */
+rating: SpeechRating | null, };
+
+/**
+ * Word error rate of a speech model from a public benchmark (lower is better).
+ */
+export type SpeechRating = { 
+/**
+ * Average WER (%) on five English test sets ([`dint_engine::ratings::ENGLISH_SETS`]).
+ */
+englishWer: number, dutchWer: number | null, 
+/**
+ * Place on the Open ASR Leaderboard and the number of models on it.
+ */
+rank: number | null, of: number | null, source: string, sourceUrl: string, asOf: string, englishSets: string, };
 
 export type StorageInfo = { freeBytes: number | null, audioDir: string, videoDir: string, };
 
@@ -786,6 +824,27 @@ locale: string | null, };
  * Per-task override; empty provider = the global provider.
  */
 export type TaskOverride = { provider: string, model: string, };
+
+/**
+ * A chat model's place on the leaderboard category of one AI task.
+ */
+export type TaskRating = { 
+/**
+ * `cleanup`, `autocorrect` or `summary`.
+ */
+task: string, 
+/**
+ * Leaderboard score (~1000–1500, higher is better).
+ */
+score: number, 
+/**
+ * Place among open-weight models (1 = best) of `of`.
+ */
+rank: number, of: number, votes: number, 
+/**
+ * Name on the leaderboard.
+ */
+name: string, };
 
 export type TaskUse = { task: string, provider: string, model: string, };
 

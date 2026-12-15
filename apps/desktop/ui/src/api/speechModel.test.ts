@@ -11,6 +11,7 @@ const model = (id: string, installed: boolean): SpeechModel => ({
   streaming: true,
   installed,
   default: false,
+  rating: null,
 });
 
 const setup = (over: Partial<DictationSetup> = {}): DictationSetup => ({
