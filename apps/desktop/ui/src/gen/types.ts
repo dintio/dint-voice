@@ -23,6 +23,11 @@ keys: { [key in string]: boolean },
  */
 errors: { [key in string]: string }, secretBackend: string | null, };
 
+/**
+ * Where the Share button sits, in CSS pixels of the calling window.
+ */
+export type Anchor = { x: number, y: number, width: number, height: number, };
+
 export type AppInfo = { name: string, version: string, dataDir: string, database: string, audioDir: string, pluginsDir: string, schemaVersion: number | null, os: string, arch: string, debug: boolean, 
 /**
  * Whether the UI may check for updates (off in debug builds unless

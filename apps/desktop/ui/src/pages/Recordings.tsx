@@ -4,11 +4,13 @@ import { onboardingApi } from "../onboarding/api";
 import { useAction, useLiveStatus } from "../hooks";
 import { meetingsApi, type ScreenRecording, type ScreenStatus, type ScreenTarget } from "../api/meetings";
 import { mediaApi, type PickedRegion } from "../api/media";
+import { anchorOf } from "../api/share";
 import { SystemAudioPanel } from "../components/SystemAudioPanel";
 import { CameraPanel } from "../components/CameraPanel";
 import { ErrorNote } from "../components/ErrorNote";
 import { LevelMeter } from "../components/LevelMeter";
 import { Player } from "../components/Player";
+import { IS_MAC } from "../shortcuts";
 import { errorText, formatBytes, shortTime, timecode } from "../utils";
 
 const LIVE = ["arming", "recording", "paused", "finalizing", "processing"];
@@ -272,6 +274,24 @@ export function RecordingsPage() {
                       Transcribe
                     </button>
                   ))}
+                {r.mediaPath && !LIVE.includes(r.state) && (
+                  <>
+                    <button className="btn small" disabled={busy} title="Save a copy of the video" onClick={() => run(async () => {
+                      const p = await meetingsApi.saveRecording(r.id);
+                      if (p) setInfo(`Saved to ${p}`);
+                    })}>
+                      Save…
+                    </button>
+                    {IS_MAC && (
+                      <button className="btn small" disabled={busy} title="AirDrop, Mail, Messages and more" onClick={(e) => {
+                        const anchor = anchorOf(e.currentTarget);
+                        run(() => meetingsApi.shareRecording(r.id, anchor));
+                      }}>
+                        Share…
+                      </button>
+                    )}
+                  </>
+                )}
                 {r.mediaPath && (
                   <button
                     className="btn small danger"

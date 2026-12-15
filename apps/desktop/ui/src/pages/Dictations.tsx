@@ -13,6 +13,8 @@ import {
 } from "../api/ai";
 import { Snippet } from "../components/Snippet";
 import { DictationButton, ShortcutKeys, useDictationShortcut } from "../components/CaptureButtons";
+import { anchorOf, shareApi } from "../api/share";
+import { IS_MAC } from "../shortcuts";
 import { clock, errorText, shortTime } from "../utils";
 
 const PAGE = 50;
@@ -361,6 +363,18 @@ function HistoryRow(props: {
             >
               Paste
             </button>
+            {IS_MAC && (
+              <button
+                className="btn ghost small"
+                title="AirDrop, Mail, Messages and more"
+                onClick={(e) => {
+                  const anchor = anchorOf(e.currentTarget);
+                  act("share", () => shareApi.text(d.finalText, anchor));
+                }}
+              >
+                Share…
+              </button>
+            )}
             <button className="btn ghost small" onClick={() => setEditing(d.finalText)}>
               Edit
             </button>

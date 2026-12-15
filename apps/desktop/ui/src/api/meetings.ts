@@ -1,5 +1,6 @@
 // Typed wrappers for the meeting and screen-recording commands (apps/desktop/src/meetings.rs).
 import type {
+  Anchor,
   LiveSegment,
   LiveTranscriptEvent,
   MeetingDetail,
@@ -77,6 +78,16 @@ export const meetingsApi = {
   listRecordings: () => invoke<ScreenRecording[]>("list_recordings"),
   transcribeRecording: (id: string) => invoke<string>("transcribe_recording", { id }),
   deleteRecording: (id: string) => invoke<void>("delete_recording_files", { id }),
+  /** Native save dialog; copies the video there and returns the path (`null` = cancelled). */
+  saveRecording: (id: string) => invoke<string | null>("save_recording", { id }),
+  /** macOS share sheet (AirDrop, Mail, Messages, …) next to `anchor` (CSS px of this window). */
+  shareRecording: (id: string, anchor: Anchor) => invoke<void>("share_recording", { id, anchor }),
+  /** Native save dialog for the meeting's audio (all tracks mixed; M4A, or WAV without ffmpeg). */
+  saveAudio: (id: string) => invoke<string | null>("save_meeting_audio", { id }),
+  /** Share sheet for the meeting's audio (all tracks mixed). */
+  shareAudio: (id: string, anchor: Anchor) => invoke<void>("share_meeting_audio", { id, anchor }),
+  /** Share sheet for the transcript (and summary) as text. */
+  shareTranscript: (id: string, anchor: Anchor) => invoke<void>("share_meeting_transcript", { id, anchor }),
   openScreenPermission: () => invoke<void>("open_screen_permission"),
 };
 

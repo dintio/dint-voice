@@ -65,7 +65,9 @@ tauri-plugin-opener = "2"
 dint-video = { workspace = true, features = ["sck"] }
 # Non-activating NSPanel for the overlay and quick-action popup (plan 05).
 tauri-nspanel = "2.1"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSView", "NSSharingService"] }
+# Share sheet for recordings (NSSharingServicePicker with a file NSURL).
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL", "objc2-core-foundation"] }
 # Onboarding: AVFoundation microphone/camera authorization (raw msg_send).
 objc2 = "0.6"
 block2 = "0.6"
