@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dint_core::{AudioFile, Id, Meeting, MeetingSource, MeetingStatus, SegmentState, Track};
-use dint_meetings::{FinishedPayload, Format, ImportOptions, MeetingPipeline, PipelineHost};
+use dint_meetings::{FinishedPayload, Format, ImportOptions, MeetingAction, MeetingPipeline, PipelineHost};
 use dint_notify::{Notification, NotificationKind};
 use dint_plugin::{
     AudioChunk, CompletionRequest, ModelInfo, Plugin, PluginError, PluginManifest, Registrar, Registry,
@@ -317,4 +317,54 @@ fn local_engine_needs_an_installed_model() {
     let id = w.meeting("Meeting m", &[(Track::Microphone, 0.4)]);
     let err = w.pipeline().process(id, &FakeHost::default()).unwrap_err();
     assert!(err.contains("not available"), "no local engine registered: {err}");
+}
+
+// ---------- AI actions (meeting page buttons) ----------
+
+#[test]
+fn summarize_action_stores_notes_and_default_title() {
+    let w = World::new();
+    let id = w.meeting("Meeting 9 Dec 10:00", &[(Track::Microphone, 0.4), (Track::System, 0.2)]);
+    // Transcribe without an LLM: no notes yet, default title kept.
+    w.pipeline().process(id, &FakeHost::default()).unwrap();
+    assert_eq!(w.store().meeting(id).unwrap().unwrap().notes, "");
+
+    let host = summarising();
+    let notes = w.pipeline().run_action(id, MeetingAction::Summary, &host).unwrap();
+    assert!(notes.starts_with("We set the budget.") && notes.contains("### Decisions"), "{notes}");
+    let m = w.store().meeting(id).unwrap().unwrap();
+    assert_eq!((m.title.as_str(), m.notes.as_str()), ("Budget talk", notes.as_str()));
+    let user = format!("{:?}", host.summaries.lock().unwrap()[0].messages[1]);
+    assert!(user.contains("Me: hello") && user.contains("Others: bye"), "{user}");
+}
+
+#[test]
+fn other_actions_return_text_and_leave_the_meeting_alone() {
+    let w = World::new();
+    let id = w.meeting("Standup", &[(Track::Microphone, 0.4)]);
+    w.pipeline().process(id, &FakeHost::default()).unwrap();
+    let host = FakeHost { summary: Some("  - Send the mail (Ann)\n".into()), ..Default::default() };
+    let out = w.pipeline().run_action(id, MeetingAction::ActionItems, &host).unwrap();
+    assert_eq!(out, "- Send the mail (Ann)");
+    let sys = format!("{:?}", host.summaries.lock().unwrap()[0].messages[0]);
+    assert!(sys.contains("action points"), "{sys}");
+    let m = w.store().meeting(id).unwrap().unwrap();
+    assert_eq!((m.title.as_str(), m.notes.as_str()), ("Standup", ""));
+}
+
+#[test]
+fn action_without_model_or_transcript_fails_clearly() {
+    let w = World::new();
+    let id = w.meeting("Meeting x", &[(Track::Microphone, 0.4)]);
+    // Not transcribed yet: nothing to send to the model.
+    let err = w.pipeline().run_action(id, MeetingAction::Summary, &summarising()).unwrap_err();
+    assert!(err.contains("no transcript"), "{err}");
+    w.pipeline().process(id, &FakeHost::default()).unwrap();
+    // No LLM configured: the host's error comes back, nothing is stored.
+    assert_eq!(
+        w.pipeline().run_action(id, MeetingAction::Decisions, &FakeHost::default()),
+        Err("no LLM".into())
+    );
+    assert_eq!(w.store().meeting(id).unwrap().unwrap().notes, "");
+    assert!(w.pipeline().run_action(Id::new(), MeetingAction::Summary, &summarising()).is_err());
 }

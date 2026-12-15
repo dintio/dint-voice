@@ -90,6 +90,29 @@
   white-space: pre-wrap;
   line-height: 1.6;
 }
+/* AI buttons: greyed out (but clickable, to download a model) without one. */
+.meeting-ai {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2, 8px);
+}
+.btn.unavailable:not(:disabled) {
+  opacity: 0.5;
+  box-shadow: none;
+}
+.btn.unavailable:not(:disabled):hover {
+  opacity: 0.75;
+}
+.meeting-ai-result {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2, 8px);
+}
+.meeting-ai-result-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
 .menu-wrap {
   position: relative;
 }

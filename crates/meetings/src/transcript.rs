@@ -171,9 +171,54 @@ pub fn summary_markdown(raw: &str) -> (Option<String>, String) {
 /// The summary request for a transcript (model left empty: the host's
 /// `summary` task picks it).
 pub fn summary_request(transcript: &str, language: Option<&str>) -> CompletionRequest {
+    action_request(MeetingAction::Summary, transcript, language)
+}
+
+/// What the AI buttons on a meeting page ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingAction {
+    /// Summary, decisions, action items and topics; stored as the meeting notes.
+    Summary,
+    ActionItems,
+    Decisions,
+    FollowUp,
+}
+
+impl MeetingAction {
+    pub const ALL: [Self; 4] = [Self::Summary, Self::ActionItems, Self::Decisions, Self::FollowUp];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::ActionItems => "action_items",
+            Self::Decisions => "decisions",
+            Self::FollowUp => "follow_up",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|a| a.as_str() == s).ok_or_else(|| format!("unknown meeting action '{s}'"))
+    }
+
+    fn prompt(self) -> &'static str {
+        use dint_llm::prompts as p;
+        match self {
+            Self::Summary => p::MEETING_SUMMARY,
+            Self::ActionItems => p::MEETING_ACTION_ITEMS,
+            Self::Decisions => p::MEETING_DECISIONS,
+            Self::FollowUp => p::MEETING_FOLLOW_UP,
+        }
+    }
+}
+
+/// The request for a meeting AI action (model left empty: the host's
+/// `summary` task picks it). `language` `None`, empty or `auto` = the
+/// language of the transcript.
+pub fn action_request(action: MeetingAction, transcript: &str, language: Option<&str>) -> CompletionRequest {
     let mut vars = std::collections::HashMap::new();
+    let language = language.filter(|l| !l.is_empty() && *l != "auto");
     vars.insert("language", language.unwrap_or("the language of the transcript").to_owned());
-    let prompt = dint_llm::prompts::render(dint_llm::prompts::MEETING_SUMMARY, &vars);
+    let prompt = dint_llm::prompts::render(action.prompt(), &vars);
     let text: String = transcript.chars().take(120_000).collect();
     CompletionRequest {
         model: String::new(),
@@ -290,5 +335,19 @@ mod tests {
         assert!(r.model.is_empty(), "the host's summary task picks the model");
         assert_eq!(r.messages.len(), 2);
         assert_eq!(r.max_tokens, Some(1500));
+    }
+
+    #[test]
+    fn meeting_actions_parse_and_use_their_prompt() {
+        for a in MeetingAction::ALL {
+            assert_eq!(MeetingAction::parse(a.as_str()), Ok(a));
+        }
+        assert!(MeetingAction::parse("rm -rf").is_err());
+        let sys = |a, lang| format!("{:?}", action_request(a, "Me: hi", lang).messages[0]);
+        assert!(sys(MeetingAction::ActionItems, Some("nl")).contains("action points of this meeting in nl"));
+        assert!(sys(MeetingAction::Decisions, None).contains("decisions made in this meeting"));
+        assert!(sys(MeetingAction::FollowUp, Some("auto")).contains("in the language of the transcript"));
+        let user = format!("{:?}", action_request(MeetingAction::FollowUp, "Me: hi", None).messages[1]);
+        assert!(user.contains("<transcript>") && user.contains("Me: hi"), "{user}");
     }
 }

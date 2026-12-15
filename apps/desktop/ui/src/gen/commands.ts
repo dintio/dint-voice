@@ -108,6 +108,7 @@ export const COMMANDS = [
   "delete_meeting",
   "import_audio",
   "recover_meeting",
+  "meeting_ai_action",
   "export_meeting",
   "recording_info",
   "system_audio_status",
