@@ -104,6 +104,8 @@ describe("MeetingAi", () => {
     downloading = null;
     await done();
     await screen.findByText(/Click a button to use Qwen 4B/);
+    // The click is not dropped silently.
+    await screen.findByText(/Click again to use the downloaded model/);
     expect(ranActions()).toEqual([]);
   });
 

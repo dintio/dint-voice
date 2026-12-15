@@ -60,7 +60,9 @@ export function MeetingAi(props: {
     // (the download may have come from the Models page for other tasks).
     fetchState()
       .then(([a, l]) => {
-        if (next && aiReadiness(a, l, null).kind === "ready") void run(next);
+        if (!next) return;
+        if (aiReadiness(a, l, null).kind === "ready") void run(next);
+        else setError(a.errors.summary ? `${a.errors.summary}. Click again to use the downloaded model.` : "The model is downloaded; click again to use it for meeting summaries.");
       })
       .catch((e) => setError(errorText(e)));
   });
