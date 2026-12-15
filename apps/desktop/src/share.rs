@@ -109,7 +109,7 @@ pub(crate) fn copy_out(src: &Path, dest: &Path) -> Result<(), String> {
 /// so it cannot be deleted right away.
 pub(crate) fn stage_dir_in(root: &Path, keep: Duration) -> std::io::Result<PathBuf> {
     sweep_stages(root, keep);
-    let dir = root.join(uuid::Uuid::new_v4().to_string());
+    let dir = root.join(uuid::Uuid::now_v7().to_string());
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
