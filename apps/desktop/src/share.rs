@@ -29,8 +29,10 @@ pub struct AnchorArg {
     pub height: f64,
 }
 
-/// One thing to hand to the share sheet.
+/// One thing to hand to the share sheet. Read only by the macOS share
+/// sheet; elsewhere `show` returns "not available".
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum ShareItem {
     File(PathBuf),
     Text(String),
