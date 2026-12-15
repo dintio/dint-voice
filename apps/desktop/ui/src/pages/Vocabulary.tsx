@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { vocabularyApi, type DictionaryEntry, type Snippet, type Vocabulary } from "../api/ai";
 import { errorText } from "../utils";
 
@@ -86,6 +87,7 @@ export function VocabularyPage() {
           </button>
         </div>
       </header>
+      <PageIntro page="vocabulary" />
       <input
         className="search"
         type="search"

@@ -1,4 +1,5 @@
 import type { AppInfo } from "../api";
+import { PageIntro } from "./pageInfo";
 import { DictationSettings } from "../components/DictationSettings";
 import { UpdateProgress } from "../components/UpdateBanner";
 import type { Updater } from "../updates";
@@ -16,6 +17,7 @@ export function SettingsPage({ info, updater }: { info: AppInfo | null; updater:
       <header className="page-header">
         <h1>Settings</h1>
       </header>
+      <PageIntro page="settings" />
 
       <h2 className="section-title">Dictation</h2>
       <div className="card">
