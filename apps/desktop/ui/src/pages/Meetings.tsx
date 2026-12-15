@@ -323,6 +323,7 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
           )}
           {m.status !== "recording" && (
             <MeetingAi
+              key={m.id}
               meetingId={m.id}
               hasTranscript={m.status === "ready" && m.segments.length > 0}
               onNotesSaved={load}

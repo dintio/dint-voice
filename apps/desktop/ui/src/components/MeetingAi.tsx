@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { aiApi, type AiState } from "../api/ai";
 import { formatSize, localAiApi, type LocalDownloadProgress, type LocalModels } from "../api/localAi";
-import { aiReadiness, MEETING_ACTIONS, meetingAiApi, type MeetingAction } from "../api/meetingAi";
+import { aiReadiness, MEETING_ACTIONS, MEETING_AI_TASKS, meetingAiApi, type MeetingAction } from "../api/meetingAi";
 import { useTauriEvent } from "../hooks";
 import { errorText } from "../utils";
 import { UpdateProgress } from "./UpdateBanner";
@@ -23,7 +23,7 @@ export function MeetingAi(props: {
   const [result, setResult] = useState<{ action: MeetingAction; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  /** Action to run once the model download we started finishes. */
+  /** Action to run once the model download finishes (latest click wins). */
   const pending = useRef<MeetingAction | null>(null);
   const [queued, setQueued] = useState<MeetingAction | null>(null);
   const queue = (a: MeetingAction | null) => {
@@ -31,10 +31,15 @@ export function MeetingAi(props: {
     setQueued(a);
   };
 
-  const load = useCallback(() => {
-    aiApi.get().then(setAi, () => {});
-    localAiApi.list().then(setLocal, () => {});
+  const fetchState = useCallback(async () => {
+    const [a, l] = await Promise.all([aiApi.get(), localAiApi.list()]);
+    setAi(a);
+    setLocal(l);
+    return [a, l] as const;
   }, []);
+  const load = useCallback(() => {
+    fetchState().catch((e) => setError(errorText(e)));
+  }, [fetchState]);
   useEffect(load, [load]);
   useTauriEvent("ai-changed", load);
   useTauriEvent("local-models-changed", load);
@@ -48,18 +53,16 @@ export function MeetingAi(props: {
     queue(null);
     if (p.error) {
       if (next && p.error !== "Cancelled") setError(`Downloading the model failed: ${p.error}`);
-    } else if (next) {
-      // The backend set the model for summaries before this event.
-      Promise.all([aiApi.get(), localAiApi.list()])
-        .then(([a, l]) => {
-          setAi(a);
-          setLocal(l);
-          void run(next);
-        })
-        .catch((e) => setError(errorText(e)));
+      load();
       return;
     }
-    load();
+    // Run the queued action only when summaries now have a working model
+    // (the download may have come from the Models page for other tasks).
+    fetchState()
+      .then(([a, l]) => {
+        if (next && aiReadiness(a, l, null).kind === "ready") void run(next);
+      })
+      .catch((e) => setError(errorText(e)));
   });
 
   const downloading = progress?.model ?? local?.downloading ?? null;
@@ -88,6 +91,8 @@ export function MeetingAi(props: {
   const click = async (action: MeetingAction) => {
     setError(null);
     switch (readiness.kind) {
+      case "loading":
+        return;
       case "ready":
         return run(action);
       case "downloading":
@@ -95,9 +100,11 @@ export function MeetingAi(props: {
         return;
       case "use":
         try {
-          setLocal(await localAiApi.use(readiness.model, readiness.tasks));
-          setAi(await aiApi.get());
-          return run(action);
+          // The backend switches the providers before it returns.
+          await localAiApi.use(readiness.model, MEETING_AI_TASKS);
+          const [a, l] = await fetchState();
+          if (aiReadiness(a, l, null).kind === "ready") return run(action);
+          return setError(a.errors.summary ?? `${readiness.name} could not be used for meeting summaries`);
         } catch (e) {
           return setError(errorText(e));
         }
@@ -105,7 +112,7 @@ export function MeetingAi(props: {
         queue(action);
         setProgress({ model: readiness.model, phase: "model", downloaded: 0, total: null, done: false, error: null });
         try {
-          await localAiApi.download(readiness.model, readiness.tasks);
+          await localAiApi.download(readiness.model, MEETING_AI_TASKS);
         } catch (e) {
           queue(null);
           setProgress(null);
@@ -119,6 +126,7 @@ export function MeetingAi(props: {
 
   const hint = (() => {
     switch (readiness.kind) {
+      case "loading":
       case "ready":
         return null;
       case "downloading":
@@ -135,7 +143,7 @@ export function MeetingAi(props: {
   })();
 
   const label = result ? MEETING_ACTIONS.find((a) => a.id === result.action)?.label : null;
-  const disabled = !props.hasTranscript || running !== null;
+  const disabled = !props.hasTranscript || running !== null || readiness.kind === "loading";
 
   return (
     <div className="card meeting-ai">
@@ -150,7 +158,7 @@ export function MeetingAi(props: {
             title={ready ? a.title : (hint ?? a.title)}
             onClick={() => click(a.id)}
           >
-            {running === a.id ? "Working…" : a.label}
+            {running === a.id ? "Working…" : queued === a.id ? "Waiting for model…" : a.label}
           </button>
         ))}
       </div>
