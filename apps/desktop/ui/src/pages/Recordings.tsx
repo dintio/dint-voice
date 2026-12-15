@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { onboardingApi } from "../onboarding/api";
 import { useAction, useLiveStatus } from "../hooks";
@@ -106,6 +107,7 @@ export function RecordingsPage() {
       <header className="page-header">
         <h1>Recordings</h1>
       </header>
+      <PageIntro page="recordings" />
       {permission && (
         <div className="banner">
           <span>
