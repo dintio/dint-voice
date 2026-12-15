@@ -1,6 +1,7 @@
 // Models: free AI models that run on this computer (llama.cpp), with what
 // each is good for, download/delete and which AI task uses which model.
 import { useCallback, useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import {
   formatCount,
   formatSize,
@@ -67,8 +68,8 @@ export function ModelsPage() {
         <h1>Models</h1>
         {data?.running && <span className="tag status-ready">Running</span>}
       </header>
-      <p className="muted">
-        Free AI models that run on this computer: nothing is sent to the internet, there is no account and no cost.
+      <PageIntro page="models" />
+      <p className="muted small">
         Download one and pick which tasks use it. The model is loaded when a task needs it and unloaded after 10
         minutes of rest.
       </p>
