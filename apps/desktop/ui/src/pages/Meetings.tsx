@@ -16,6 +16,7 @@ import {
 } from "../api/meetings";
 import { afterMeetingFinished } from "../api/speechModel";
 import { LevelMeter } from "../components/LevelMeter";
+import { MeetingAi } from "../components/MeetingAi";
 import { shortcutAria, ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
 import { Player, type PlayerHandle } from "../components/Player";
 import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
@@ -319,6 +320,14 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
             </div>
           ) : (
             m.audio.length > 0 && <p className="muted small">The audio files of this meeting have been deleted.</p>
+          )}
+          {m.status !== "recording" && (
+            <MeetingAi
+              key={m.id}
+              meetingId={m.id}
+              hasTranscript={m.status === "ready" && m.segments.length > 0}
+              onNotesSaved={load}
+            />
           )}
           {m.notes && (
             <div className="card">

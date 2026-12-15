@@ -33,8 +33,8 @@ use time::format_description::well_known::Rfc3339;
 
 pub use export::{ExportDoc, ExportSegment, Format};
 pub use transcript::{
-    label_speakers, merge_with_speakers, segment_label, summary_markdown, summary_request,
-    summary_transcript, track_label,
+    MeetingAction, action_request, label_speakers, merge_with_speakers, segment_label, summary_markdown,
+    summary_request, summary_transcript, track_label,
 };
 
 /// Errors are user-facing messages (shown in the UI and the CLI).
@@ -398,6 +398,37 @@ impl<'a> MeetingPipeline<'a> {
         };
         self.store().insert_audio_file(&af).map_err(|e| e.to_string())?;
         Ok(dest)
+    }
+
+    /// Run an AI action (meeting page buttons) over the stored transcript;
+    /// returns the markdown result. [`MeetingAction::Summary`] also stores
+    /// it as the meeting notes (and replaces a default "Meeting …" title).
+    /// Blocking: runs the `summary` completion through `host`.
+    pub fn run_action(
+        &self,
+        id: Id<Meeting>,
+        action: MeetingAction,
+        host: &dyn PipelineHost,
+    ) -> Result<String> {
+        let (meeting, text, languages) = {
+            let store = self.store();
+            let meeting = store.meeting(id).map_err(|e| e.to_string())?.ok_or("Meeting not found")?;
+            let segments = store.segments(id).map_err(|e| e.to_string())?;
+            let speakers = store.speakers(id).map_err(|e| e.to_string())?;
+            let languages: Vec<String> = store.get_or_default(&keys::DICTATION_LANGUAGES);
+            (meeting, summary_transcript(&segments, &speakers), languages)
+        };
+        if text.trim().is_empty() {
+            return Err("This meeting has no transcript yet".into());
+        }
+        let raw = host.summarise(action_request(action, &text, languages.first().map(String::as_str)))?;
+        if action != MeetingAction::Summary {
+            return Ok(raw.trim().to_owned());
+        }
+        let (title, notes) = summary_markdown(&raw);
+        let title = title.filter(|_| meeting.title.starts_with("Meeting ")).unwrap_or(meeting.title);
+        self.store().update_meeting_notes(id, &title, &notes).map_err(|e| e.to_string())?;
+        Ok(notes)
     }
 
     /// Export a meeting or dictation (see [`export()`]).

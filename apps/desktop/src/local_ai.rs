@@ -827,8 +827,8 @@ fn use_external(state: &AppState, provider: &str, model: &str) -> Result<(), Str
 /// Make `model` serve exactly `tasks` (unchecked tasks stop using it).
 /// Only per-task choices change; the global provider becomes `dint-local`
 /// when all tasks are chosen, or when no AI was set up at all and the first
-/// model is used for everything. Saving reaches the settings dispatcher,
-/// which rebuilds the providers.
+/// model is used for everything. The providers are rebuilt before this
+/// returns; the settings dispatcher then emits `ai-changed`.
 fn set_tasks(state: &AppState, model: &str, tasks: &[String]) -> Result<(), String> {
     for t in tasks {
         if !dint_ai::TASKS.contains(&t.as_str()) {
@@ -869,7 +869,13 @@ fn set_tasks(state: &AppState, model: &str, tasks: &[String]) -> Result<(), Stri
         }
     }
     s.tasks.retain(|_, o| *o != dint_ai::TaskOverride::default());
-    s.save(&store)
+    s.save(&store)?;
+    drop(store);
+    // Rebuild the providers now: callers (the meeting AI buttons) run a task
+    // right after this; the settings dispatcher would only catch up ~50 ms
+    // later (it still emits `ai-changed`).
+    crate::ai::refresh(state);
+    Ok(())
 }
 
 /// Remove a deleted model from the settings.
@@ -1100,6 +1106,21 @@ mod tests {
         let ai = LocalAi::with_release(dir.path(), None);
         assert!(ai.refresh_online(&srv.base(), 128.0, false).is_ok());
         assert_eq!(srv.requests().len(), before);
+    }
+
+    /// A meeting AI button runs right after a download / "use": the summary
+    /// task must already resolve to the new model then, not ~50 ms later
+    /// when the settings dispatcher catches up.
+    #[test]
+    fn set_tasks_refreshes_the_providers_at_once() {
+        // Like app start-up (`setup`): the local provider needs the global engine.
+        dint_localai::set_global(Arc::new(LocalAi::new(tempfile::tempdir().unwrap().keep())));
+        let s = state();
+        assert!(s.ai.resolve("summary", &dint_ai::Overrides::default()).is_err());
+        set_tasks(&s, "qwen3.5-2b", &["summary".into()]).unwrap();
+        let r = s.ai.resolve("summary", &dint_ai::Overrides::default());
+        let r = r.map(|r| (r.kind, r.model));
+        assert_eq!(r, Ok((PROVIDER_ID.to_owned(), "qwen3.5-2b".to_owned())));
     }
 
     #[test]

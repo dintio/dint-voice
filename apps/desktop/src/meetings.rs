@@ -1218,6 +1218,22 @@ async fn import_audio(app: AppHandle, path: Option<String>) -> CmdResult<Option<
     Ok(Some(id.to_string()))
 }
 
+/// Run an AI button of the meeting page (`summary`, `action_items`,
+/// `decisions`, `follow_up`) with the model of the `summary` task; returns
+/// the markdown result. `summary` also stores it as the meeting notes.
+#[tauri::command]
+async fn meeting_ai_action(app: AppHandle, id: String, action: String) -> CmdResult<String> {
+    let mid = parse_meeting(&id)?;
+    let action = dint_meetings::MeetingAction::parse(&action)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        pipeline(&state).run_action(mid, action, &TauriHost(app.clone()))
+    })
+    .await
+    .map_err(CmdError::from)?
+    .map_err(CmdError::from)
+}
+
 /// Retry processing an interrupted or failed meeting from its saved audio.
 #[tauri::command]
 async fn recover_meeting(app: AppHandle, id: String) -> CmdResult<()> {
@@ -1338,6 +1354,7 @@ module_commands!(
     delete_meeting,
     import_audio,
     recover_meeting,
+    meeting_ai_action,
     export_meeting,
     recording_info,
     system_audio_status,
