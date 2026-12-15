@@ -14,12 +14,14 @@ import {
   type MeetingStatus,
   type Speaker,
 } from "../api/meetings";
+import { anchorOf } from "../api/share";
 import { afterMeetingFinished } from "../api/speechModel";
 import { LevelMeter } from "../components/LevelMeter";
 import { shortcutAria, ShortcutKeys, useShellShortcuts } from "../components/CaptureButtons";
 import { Player, type PlayerHandle } from "../components/Player";
 import { LiveTranscript, TranscriptView } from "../components/TranscriptView";
 import { Waveform } from "../components/Waveform";
+import { IS_MAC } from "../shortcuts";
 import { errorText, shortTime, timecode } from "../utils";
 
 export function MeetingsPage({ openId = null }: { openId?: string | null }) {
@@ -210,6 +212,7 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const player = useRef<PlayerHandle>(null);
 
   const load = useCallback(() => {
@@ -250,6 +253,25 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
     }
   };
 
+  const [sharing, setSharing] = useState<string | null>(null);
+  /** Run a save/share action; `label` shows while it runs (mixing audio takes a moment). */
+  const act = async (label: string, f: () => Promise<void>) => {
+    setSharing(label);
+    try {
+      await f();
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSharing(null);
+    }
+  };
+  const saveAudio = () =>
+    act("save", async () => {
+      const p = await meetingsApi.saveAudio(id);
+      if (p) setInfo(`Audio saved to ${p}`);
+    });
+
   const remove = async () => {
     if (!window.confirm("Delete this meeting, its transcript and its audio files?")) return;
     try {
@@ -261,6 +283,8 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
   };
 
   const audio = m?.audio.find((a) => a.exists);
+  /** Audio can be saved/shared once the tracks are final (an interrupted meeting needs Recover first). */
+  const audioReady = !!audio && m?.status !== "recording" && m?.status !== "interrupted";
 
   return (
     <section className="page">
@@ -288,6 +312,38 @@ function MeetingDetailView({ id, onBack }: { id: string; onBack: () => void }) {
             </div>
           )}
         </div>
+        {audioReady && (
+          <button className="btn" disabled={!!sharing} title="Save the audio (all tracks mixed)" onClick={saveAudio}>
+            {sharing === "save" ? "Saving…" : "Save audio…"}
+          </button>
+        )}
+        {IS_MAC && m && m.status !== "recording" && (
+          <div className="menu-wrap">
+            <button className="btn" disabled={!!sharing} onClick={() => setShareOpen((o) => !o)}>
+              {sharing === "share" ? "Preparing…" : "Share ▾"}
+            </button>
+            {shareOpen && (
+              <div className="menu">
+                {audioReady && (
+                  <button className="menu-item" onClick={(e) => {
+                    const anchor = anchorOf(e.currentTarget);
+                    setShareOpen(false);
+                    act("share", () => meetingsApi.shareAudio(id, anchor));
+                  }}>
+                    Audio
+                  </button>
+                )}
+                <button className="menu-item" disabled={m.segments.length === 0 && !m.notes} onClick={(e) => {
+                  const anchor = anchorOf(e.currentTarget);
+                  setShareOpen(false);
+                  act("share", () => meetingsApi.shareTranscript(id, anchor));
+                }}>
+                  Transcript
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         <button className="btn danger" disabled={!m} onClick={remove}>
           Delete
         </button>

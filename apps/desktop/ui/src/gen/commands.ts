@@ -120,6 +120,11 @@ export const COMMANDS = [
   "list_recordings",
   "transcribe_recording",
   "delete_recording_files",
+  "save_recording",
+  "share_recording",
+  "save_meeting_audio",
+  "share_meeting_audio",
+  "share_meeting_transcript",
   "open_screen_permission",
   "get_sync_settings",
   "set_sync_settings",
@@ -146,6 +151,7 @@ export const COMMANDS = [
   "local_models_found",
   "local_model_use_found",
   "local_models_refresh",
+  "share_text",
 ] as const;
 
 export type Command = (typeof COMMANDS)[number];

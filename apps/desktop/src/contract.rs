@@ -132,7 +132,7 @@ fn config() -> Config {
 /// `types.ts`: command arguments/results and event payloads.
 fn types_ts() -> String {
     use crate::{
-        ai, commands, control, dictation, local_ai, media, meetings, onboarding, ops, sync, windows,
+        ai, commands, control, dictation, local_ai, media, meetings, onboarding, ops, share, sync, windows,
     };
     let cfg = config();
     let mut d = Decls::default();
@@ -154,7 +154,7 @@ fn types_ts() -> String {
         meetings::SystemAudioStatusDto, meetings::SystemAudioPermissionDto, meetings::RecordingInfoDto,
         dint_meetings::live::LiveTranscriptEvent,
         meetings::screen::TargetDto, meetings::screen::RegionArg, meetings::screen::ScreenStatusDto,
-        meetings::screen::RecordingDto, meetings::screen::PickedRegionDto,
+        meetings::screen::RecordingDto, meetings::screen::PickedRegionDto, share::AnchorArg,
         meetings::screen::camera::CameraStatusDto,
         local_ai::LocalModelsDto, local_ai::LocalDownloadProgress, local_ai::FoundModelsDto,
     );

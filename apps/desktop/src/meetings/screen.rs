@@ -603,7 +603,63 @@ pub async fn delete_recording_files(app: AppHandle, id: String) -> CmdResult<()>
     for p in [&meta_path(&video), &mic, &video] {
         let _ = std::fs::remove_file(p);
     }
+    crate::share::forget_all(&app);
     Ok(())
+}
+
+/// File name offered when saving or sharing a recording (pure; tested):
+/// `Screen recording 2026-12-15 08.15.mp4`. `stamp` is local time.
+pub(crate) fn export_file_name(kind: RecordingKind, stamp: &str, ext: &str) -> String {
+    let what = if kind == RecordingKind::Camera { "Camera recording" } else { "Screen recording" };
+    format!("{what} {stamp}.{}", if ext.is_empty() { "mp4" } else { ext })
+}
+
+/// The finished video of a recording, for saving or sharing: path, file
+/// name and extension.
+fn finished_video(app: &AppHandle, id: &str) -> CmdResult<(PathBuf, String, String)> {
+    if crate::recording::is_active_recording(app, id) {
+        return Err("Stop the recording first".into());
+    }
+    // The microphone is muxed into the video after stop (temp file renamed
+    // over it): until that is done the file has no sound or is replaced.
+    if crate::recording::controller(app).pending_posts() > 0 {
+        return Err("The recording is still being saved. Try again in a moment.".into());
+    }
+    let state = app.state::<AppState>();
+    let (video, _) = recording_paths(&state, id)?;
+    if !video.is_file() {
+        return Err("The video file of this recording is gone".into());
+    }
+    let rid: Id<Recording> = id.parse().map_err(|_| CmdError::from("invalid recording id"))?;
+    let rec = state.store().recording(rid)?.ok_or_else(|| CmdError::from("recording not found"))?;
+    let ext = video.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_owned();
+    let name = export_file_name(rec.kind, &crate::share::local_stamp(rec.started_at), &ext);
+    Ok((video, name, ext))
+}
+
+/// Save a copy of the recording's video via a native save dialog; returns
+/// the saved path (`None` = cancelled).
+#[tauri::command]
+pub async fn save_recording(app: AppHandle, id: String) -> CmdResult<Option<String>> {
+    let (video, name, ext) = finished_video(&app, &id)?;
+    crate::share::save_copy(&app, "Save recording", video, name, &ext).await
+}
+
+/// Open the macOS share sheet (AirDrop, Mail, Messages, …) for the video,
+/// under a readable file name.
+#[tauri::command]
+pub async fn share_recording(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    anchor: crate::share::AnchorArg,
+) -> CmdResult<()> {
+    let (video, name, _) = finished_video(&app, &id)?;
+    let a = app.clone();
+    let staged = tauri::async_runtime::spawn_blocking(move || crate::share::stage_file(&a, &video, &name))
+        .await
+        .map_err(CmdError::from)??;
+    crate::share::show(window, vec![crate::share::ShareItem::File(staged)], anchor).await
 }
 
 #[tauri::command]
@@ -1006,6 +1062,24 @@ mod tests {
             meta_path(Path::new("/v/2026/12/abc-camera.mp4")),
             PathBuf::from("/v/2026/12/abc-meta.json")
         );
+    }
+
+    #[test]
+    fn export_names_say_what_it_is() {
+        let at = "2026-12-15 08.05";
+        assert_eq!(
+            export_file_name(RecordingKind::Screen, at, "mp4"),
+            "Screen recording 2026-12-15 08.05.mp4"
+        );
+        assert_eq!(
+            export_file_name(RecordingKind::ScreenCamera, at, "mp4"),
+            "Screen recording 2026-12-15 08.05.mp4"
+        );
+        assert_eq!(
+            export_file_name(RecordingKind::Camera, at, "mov"),
+            "Camera recording 2026-12-15 08.05.mov"
+        );
+        assert_eq!(export_file_name(RecordingKind::Screen, at, ""), "Screen recording 2026-12-15 08.05.mp4");
     }
 
     #[test]

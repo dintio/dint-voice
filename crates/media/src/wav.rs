@@ -189,6 +189,94 @@ pub(crate) fn f32_to_i16(s: f32) -> i16 {
     (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
+/// Mix WAV files (same sample rate; each downmixed to mono) into one mono
+/// WAV, streaming, so hour-long tracks never sit in memory. The output is
+/// as long as the longest input; the sum is clipped to `[-1, 1]`.
+pub fn mix_to_wav(inputs: &[&Path], out: &Path, format: SampleFormat) -> Result<WavInfo> {
+    const CHUNK: usize = 4096;
+    if inputs.is_empty() {
+        return Err(MediaError::InvalidData("nothing to mix".into()));
+    }
+    let mut readers = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        let r = hound::WavReader::open(p)?;
+        readers.push(r);
+    }
+    let rate = readers[0].spec().sample_rate;
+    if readers.iter().any(|r| r.spec().sample_rate != rate) {
+        return Err(MediaError::Unsupported("tracks have different sample rates".into()));
+    }
+    let mut sources: Vec<Box<dyn Iterator<Item = Result<f32>>>> = readers
+        .into_iter()
+        .map(|r| -> Box<dyn Iterator<Item = Result<f32>>> {
+            let spec = r.spec();
+            let channels = usize::from(spec.channels.max(1));
+            let raw: Box<dyn Iterator<Item = Result<f32>>> = match spec.sample_format {
+                hound::SampleFormat::Float => {
+                    Box::new(r.into_samples::<f32>().map(|s| s.map_err(Into::into)))
+                }
+                hound::SampleFormat::Int => {
+                    let scale = 1.0 / (1u64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
+                    Box::new(
+                        r.into_samples::<i32>().map(move |s| s.map(|v| v as f32 * scale).map_err(Into::into)),
+                    )
+                }
+            };
+            Box::new(Downmix { raw, channels })
+        })
+        .collect();
+    let mut writer = hound::WavWriter::create(out, format.spec(rate, 1))?;
+    let mut buf = vec![0.0f32; CHUNK];
+    let mut frames = 0u64;
+    loop {
+        buf.iter_mut().for_each(|s| *s = 0.0);
+        let mut longest = 0;
+        for src in &mut sources {
+            for (i, slot) in buf.iter_mut().enumerate() {
+                match src.next() {
+                    Some(s) => {
+                        *slot += s?;
+                        longest = longest.max(i + 1);
+                    }
+                    None => break,
+                }
+            }
+        }
+        if longest == 0 {
+            break;
+        }
+        for s in &mut buf[..longest] {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        write_samples(&mut writer, &buf[..longest], format)?;
+        frames += longest as u64;
+    }
+    writer.finalize()?;
+    Ok(WavInfo::from_spec(format.spec(rate, 1), frames))
+}
+
+/// Interleaved samples → mono frames (average of the channels); a trailing
+/// incomplete frame is dropped.
+struct Downmix {
+    raw: Box<dyn Iterator<Item = Result<f32>>>,
+    channels: usize,
+}
+
+impl Iterator for Downmix {
+    type Item = Result<f32>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut sum = 0.0;
+        for _ in 0..self.channels {
+            match self.raw.next()? {
+                Ok(s) => sum += s,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(sum / self.channels as f32))
+    }
+}
+
 /// Fix the RIFF and `data` chunk sizes of a WAV file whose writer never
 /// finalized (crash, kill, power loss). The data length becomes whatever is
 /// on disk, rounded down to whole frames; a dangling partial frame is cut.
@@ -269,6 +357,51 @@ mod tests {
             assert!(max_err < 1e-3, "{format:?}: {max_err}");
             assert_eq!(wav_info(&path).unwrap().duration_ms(), 250);
         }
+    }
+
+    #[test]
+    fn mixes_tracks_of_different_lengths_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("mic.wav");
+        let b = dir.path().join("system.wav");
+        // 10 000 frames (several chunks) of 0.25 as float, 3 000 of 0.5 as int16.
+        write_wav(&a, &AudioBuf::new(8000, vec![0.25; 10_000]), SampleFormat::Float32).unwrap();
+        write_wav(&b, &AudioBuf::new(8000, vec![0.5; 3_000]), SampleFormat::Int16).unwrap();
+        let out = dir.path().join("mix.wav");
+        let info = mix_to_wav(&[&a, &b], &out, SampleFormat::Int16).unwrap();
+        assert_eq!((info.frames, info.sample_rate, info.channels), (10_000, 8000, 1));
+        let mixed = read_wav(&out).unwrap();
+        assert_eq!(mixed.len(), 10_000, "as long as the longest track");
+        assert!((mixed.samples[0] - 0.75).abs() < 1e-3, "both tracks summed: {}", mixed.samples[0]);
+        assert!((mixed.samples[2_999] - 0.75).abs() < 1e-3);
+        assert!((mixed.samples[3_000] - 0.25).abs() < 1e-3, "only the longer track after the shorter ends");
+        assert!((mixed.samples[9_999] - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mix_clips_downmixes_stereo_and_rejects_mismatched_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let loud = dir.path().join("loud.wav");
+        write_wav(&loud, &AudioBuf::new(8000, vec![0.8; 100]), SampleFormat::Float32).unwrap();
+        let stereo = dir.path().join("stereo.wav");
+        let mut w = hound::WavWriter::create(&stereo, SampleFormat::Float32.spec(8000, 2)).unwrap();
+        for _ in 0..100 {
+            w.write_sample(1.0f32).unwrap();
+            w.write_sample(0.0f32).unwrap();
+        }
+        w.finalize().unwrap();
+        let out = dir.path().join("mix.wav");
+        mix_to_wav(&[&loud, &stereo], &out, SampleFormat::Float32).unwrap();
+        let m = read_wav(&out).unwrap();
+        assert_eq!(m.len(), 100);
+        assert!(m.samples.iter().all(|&s| (s - 1.0).abs() < 1e-6), "0.8 + 0.5 clipped to 1.0");
+        // A single track is just converted.
+        mix_to_wav(&[&stereo], &out, SampleFormat::Float32).unwrap();
+        assert!(read_wav(&out).unwrap().samples.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        let other = dir.path().join("16k.wav");
+        write_wav(&other, &AudioBuf::new(16_000, vec![0.1; 10]), SampleFormat::Float32).unwrap();
+        assert!(mix_to_wav(&[&loud, &other], &out, SampleFormat::Float32).is_err());
+        assert!(mix_to_wav(&[], &out, SampleFormat::Float32).is_err());
     }
 
     #[test]
