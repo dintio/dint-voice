@@ -6,11 +6,25 @@ import type {
   LocalModel,
   LocalModelList,
   LocalModels,
+  RatingsSource,
+  SpeechRating,
+  TaskRating,
   TaskUse,
 } from "../gen/types";
 import { invoke } from "../ipc";
 
-export type { FoundModel, FoundModels, LocalDownloadProgress, LocalModel, LocalModelList, LocalModels, TaskUse };
+export type {
+  FoundModel,
+  FoundModels,
+  LocalDownloadProgress,
+  LocalModel,
+  LocalModelList,
+  LocalModels,
+  RatingsSource,
+  SpeechRating,
+  TaskRating,
+  TaskUse,
+};
 
 /** Provider id of the built-in local models in AI settings. */
 export const LOCAL_PROVIDER = "dint-local";
@@ -91,4 +105,30 @@ export function modelLabel(m: LocalModel): string {
 export function formatSize(bytes: number): string {
   const gb = bytes / 1e9;
   return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+}
+
+/** "#16 of 210": place among the open models on the leaderboard. */
+export function ratingLabel(r: TaskRating): string {
+  return `#${r.rank} of ${r.of}`;
+}
+
+export type RatingGrade = "great" | "good" | "fair";
+
+/** Top tenth of the open models: great; top third: good; else fair. */
+export function ratingGrade(r: TaskRating): RatingGrade {
+  const share = r.rank / Math.max(1, r.of);
+  return share <= 0.1 ? "great" : share <= 1 / 3 ? "good" : "fair";
+}
+
+const pct = (n: number) => `${n.toFixed(1)}%`;
+
+/** "5.7% words wrong (English) · 6.7% (Dutch)". */
+export function werLabel(r: SpeechRating): string {
+  const nl = r.dutchWer != null ? ` · ${pct(r.dutchWer)} (Dutch)` : "";
+  return `${pct(r.englishWer)} words wrong (English)${nl}`;
+}
+
+/** "#34 of 80 on the Open ASR Leaderboard" or "From the NVIDIA model card". */
+export function speechRankLabel(r: SpeechRating): string {
+  return r.rank != null && r.of != null ? `#${r.rank} of ${r.of} on the ${r.source}` : `From the ${r.source}`;
 }

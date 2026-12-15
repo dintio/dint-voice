@@ -15,6 +15,7 @@ use dint_plugin::{PluginError, Result};
 
 use crate::catalog::{self, LocalModel};
 use crate::online::{self, OnlineList};
+use crate::ratings::{self, Ratings};
 use crate::runtime::{self, Release};
 
 /// Tool id in the `dint-exec` allowlist.
@@ -55,6 +56,8 @@ pub struct LocalAi {
     stopped: AtomicBool,
     /// Top models for this computer from Hugging Face (cached on disk).
     online: RwLock<Option<OnlineList>>,
+    /// Leaderboard ratings per task (cached on disk).
+    ratings: RwLock<Option<Ratings>>,
 }
 
 static GLOBAL: OnceLock<Arc<LocalAi>> = OnceLock::new();
@@ -77,8 +80,10 @@ impl LocalAi {
     pub fn with_release(root: impl Into<PathBuf>, release: Option<Release>) -> Self {
         let root = root.into();
         let online = RwLock::new(online::load(&root));
+        let ratings = RwLock::new(ratings::load(&root));
         Self {
             online,
+            ratings,
             root,
             release,
             key: random_key(),
@@ -118,6 +123,27 @@ impl LocalAi {
     /// The online list (cached), if one was fetched.
     pub fn online(&self) -> Option<OnlineList> {
         self.online.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The leaderboard ratings (cached), if fetched.
+    pub fn ratings(&self) -> Option<Ratings> {
+        self.ratings.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Fetch the ratings from `base_url` (normally [`ratings::DATASETS_SERVER`])
+    /// unless the cached ones are fresh (`force` fetches anyway). On failure
+    /// the cached ratings are kept.
+    pub fn refresh_ratings(&self, base_url: &str, force: bool) -> Result<Ratings> {
+        let now = unix_secs();
+        if !force && let Some(r) = self.ratings().filter(|r| !r.is_stale(now)) {
+            return Ok(r);
+        }
+        let fresh = ratings::fetch(base_url, now).map_err(failed)?;
+        if let Err(e) = ratings::save(&self.root, &fresh) {
+            tracing::warn!(%e, "cannot cache the model ratings");
+        }
+        *self.ratings.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+        Ok(fresh)
     }
 
     /// Every model Dint knows: built-in first, then the online list's.

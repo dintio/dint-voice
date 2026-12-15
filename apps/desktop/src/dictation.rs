@@ -457,6 +457,41 @@ pub struct ModelDto {
     pub streaming: bool,
     pub installed: bool,
     pub default: bool,
+    /// Published accuracy (word error rate), when known.
+    pub rating: Option<SpeechRatingDto>,
+}
+
+/// Word error rate of a speech model from a public benchmark (lower is better).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(ts_rs::TS)]
+#[ts(rename = "SpeechRating")]
+pub struct SpeechRatingDto {
+    /// Average WER (%) on five English test sets ([`dint_engine::ratings::ENGLISH_SETS`]).
+    pub english_wer: f32,
+    pub dutch_wer: Option<f32>,
+    /// Place on the Open ASR Leaderboard and the number of models on it.
+    pub rank: Option<u32>,
+    pub of: Option<u32>,
+    pub source: &'static str,
+    pub source_url: &'static str,
+    pub as_of: &'static str,
+    pub english_sets: &'static str,
+}
+
+impl From<dint_engine::SpeechRating> for SpeechRatingDto {
+    fn from(r: dint_engine::SpeechRating) -> Self {
+        Self {
+            english_wer: (r.english_wer * 100.0).round() / 100.0,
+            dutch_wer: r.dutch_wer,
+            rank: r.leaderboard_rank.map(|x| x.0),
+            of: r.leaderboard_rank.map(|x| x.1),
+            source: r.source,
+            source_url: r.source_url,
+            as_of: r.as_of,
+            english_sets: dint_engine::ratings::ENGLISH_SETS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -504,6 +539,7 @@ fn setup(app: &AppHandle) -> DictationSetup {
                 streaming: m.streaming,
                 installed: dint_engine::is_installed(&dir, m.id),
                 default: m.id == dint_engine::default_model_id(),
+                rating: dint_engine::speech_rating(m.id).map(SpeechRatingDto::from),
             })
             .collect(),
         downloading: runtime.is_downloading(),

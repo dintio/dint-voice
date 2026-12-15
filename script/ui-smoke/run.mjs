@@ -259,8 +259,8 @@ async function suiteMain(browser, url) {
         const checks = await page.evaluate(layoutProbe);
         const slug = label.toLowerCase().replace(/\s+/g, "-");
         const file = await shot(page, `main-${theme}-${w}x${h}-${slug}`);
-        // Settings is long: also capture the bottom of its scroll area.
-        if (label === "Settings") {
+        // Settings and Models are long: also capture the bottom of their scroll area.
+        if (label === "Settings" || label === "Models") {
           await page.evaluate(() => document.querySelector(".page.scroll")?.scrollTo(0, 1e6));
           await shot(page, `main-${theme}-${w}x${h}-${slug}-bottom`);
           const bottom = await page.evaluate(layoutProbe);

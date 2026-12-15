@@ -82,8 +82,8 @@
   };
 
   const models = [
-    { id: "whisper-small", name: "Whisper Small", sizeBytes: 466e6, languages: ["nl", "en", "de", "fr", "es", "it"], streaming: false, installed: true, default: true },
-    { id: "parakeet-v3", name: "Parakeet v3", sizeBytes: 640e6, languages: ["en", "de", "fr", "es"], streaming: true, installed: false, default: false },
+    { id: "whisper-small", name: "Whisper Small", sizeBytes: 466e6, languages: ["nl", "en", "de", "fr", "es", "it"], streaming: false, installed: true, default: true, rating: { englishWer: 6.55, dutchWer: null, rank: null, of: null, source: "NVIDIA model card", sourceUrl: "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b", asOf: "2026-12-12", englishSets: "AMI, Earnings22, GigaSpeech, SPGISpeech, VoxPopuli" } },
+    { id: "parakeet-v3", name: "Parakeet v3", sizeBytes: 640e6, languages: ["en", "de", "fr", "es"], streaming: true, installed: false, default: false, rating: { englishWer: 5.65, dutchWer: 6.69, rank: 34, of: 80, source: "Open ASR Leaderboard", sourceUrl: "https://huggingface.co/spaces/hf-audio/open_asr_leaderboard", asOf: "2026-12-12", englishSets: "AMI, Earnings22, GigaSpeech, SPGISpeech, VoxPopuli" } },
   ];
 
   const onboarding = { completedStep: 0, completed: !!cfg.onboardingDone, version: 1, language: "en" };
@@ -221,10 +221,11 @@
         { task: "autocorrect", provider: "dint-local", model: "qwen3.5-2b" },
         { task: "summary", provider: "openai", model: "gpt-4o-mini" },
       ],
+      ratings: { name: "LMArena text leaderboard", url: "https://lmarena.ai/leaderboard/text", published: "2026-11-22", categories: [["cleanup", "industry_writing_and_literature_and_language"], ["autocorrect", "instruction_following"], ["summary", "longer_query"]] },
       models: [
-        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 32768, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, rank: 1, downloads: 936545, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"] },
-        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 16, contextTokens: 32768, goodFor: ["summary"], recommended: false, rank: 2, downloads: 650566, installed: false, partialBytes: 1200000000, usedFor: [] },
-        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 32768, goodFor: ["cleanup", "autocorrect"], recommended: false, rank: 3, downloads: 254215, installed: false, partialBytes: null, usedFor: [] },
+        { id: "qwen3.5-2b", name: "Qwen3.5 2B", family: "Qwen", description: "Best balance of speed and quality for everyday dictation.", license: "Apache-2.0", sizeBytes: 1280835840, minRamGb: 8, contextTokens: 32768, goodFor: ["cleanup", "autocorrect", "summary"], recommended: true, rank: 1, downloads: 936545, installed: true, partialBytes: null, usedFor: ["cleanup", "autocorrect"], ratings: [{ task: "cleanup", score: 1250, rank: 120, of: 230, votes: 900, name: "Qwen3.5-2B" }, { task: "summary", score: 1260, rank: 118, of: 210, votes: 900, name: "Qwen3.5-2B" }] },
+        { id: "qwen3.5-9b", name: "Qwen3.5 9B", family: "Qwen", description: "Highest quality summaries; needs a strong computer.", license: "Apache-2.0", sizeBytes: 5680522464, minRamGb: 16, contextTokens: 32768, goodFor: ["summary"], recommended: false, rank: 2, downloads: 650566, installed: false, partialBytes: 1200000000, usedFor: [], ratings: [{ task: "cleanup", score: 1400, rank: 20, of: 230, votes: 5000, name: "Qwen3.5-9B" }, { task: "autocorrect", score: 1410, rank: 30, of: 231, votes: 5000, name: "Qwen3.5-9B" }, { task: "summary", score: 1420, rank: 18, of: 210, votes: 5000, name: "Qwen3.5-9B" }] },
+        { id: "qwen3.5-0.8b", name: "Qwen3.5 0.8B", family: "Qwen", description: "Tiny and very fast; fine for simple cleanup.", license: "Apache-2.0", sizeBytes: 532517120, minRamGb: 4, contextTokens: 32768, goodFor: ["cleanup", "autocorrect"], recommended: false, rank: 3, downloads: 254215, installed: false, partialBytes: null, usedFor: [], ratings: [] },
       ],
     }),
     local_model_download: () => null,
