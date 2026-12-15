@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { api, type Plugins } from "../api";
 import { errorText } from "../utils";
 
@@ -32,6 +33,7 @@ export function PluginsPage() {
       <header className="page-header">
         <h1>Plugins</h1>
       </header>
+      <PageIntro page="plugins" />
       {data && (
         <p className="muted small">
           Install a plugin by placing its folder in <code className="selectable">{data.pluginsDir}</code>. See

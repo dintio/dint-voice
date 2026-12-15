@@ -6,6 +6,7 @@ import { shellApi, type ShellSettings } from "../api/shell";
 import { useTauriEvent } from "../hooks";
 import { IS_MAC, shortcutKeys } from "../shortcuts";
 import { errorText } from "../utils";
+import { SETUP_CHANGED } from "./SpeechModelBanner";
 
 /**
  * Key caps for a shortcut binding; renders nothing when the shortcut is off.
@@ -50,16 +51,23 @@ export function useShellShortcuts(): Pick<ShellSettings, "meetingShortcut" | "sy
   return s;
 }
 
-/** Dictation shortcut and mode (Settings → Dictation); null until loaded. */
-export function useDictationShortcut(): { binding: string; mode: "hold" | "toggle" } | null {
-  const [s, setS] = useState<{ binding: string; mode: "hold" | "toggle" } | null>(null);
+/** Dictation shortcut, mode and why it could not be registered (null when it works). */
+export type DictationShortcut = { binding: string; mode: "hold" | "toggle"; error?: string | null };
+
+/** Dictation shortcut (set on the Dictations page); null until loaded. Follows changes. */
+export function useDictationShortcut(): DictationShortcut | null {
+  const [s, setS] = useState<DictationShortcut | null>(null);
   const load = useCallback(() => {
     api
       .dictationSetup()
-      .then((d) => setS({ binding: d.shortcut, mode: d.shortcutMode }))
+      .then((d) => setS({ binding: d.shortcut, mode: d.shortcutMode, error: d.shortcutError }))
       .catch(() => {});
   }, []);
   useOnFocus(load);
+  useEffect(() => {
+    window.addEventListener(SETUP_CHANGED, load);
+    return () => window.removeEventListener(SETUP_CHANGED, load);
+  }, [load]);
   return s;
 }
 
@@ -71,7 +79,7 @@ export function DictationButton({
   shortcut,
   mac = IS_MAC,
 }: {
-  shortcut: { binding: string; mode: "hold" | "toggle" } | null;
+  shortcut: DictationShortcut | null;
   mac?: boolean;
 }) {
   const [status, setStatus] = useState<DictationStatus>({ state: "idle" });

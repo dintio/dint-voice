@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type DictationSetup } from "../api";
 import { aiApi } from "../api/ai";
+import { PageIntro } from "./pageInfo";
 import {
   formatCount,
   formatSize,
@@ -78,8 +79,8 @@ export function ModelsPage() {
         <h1>Models</h1>
         {data?.running && <span className="tag status-ready">Running</span>}
       </header>
-      <p className="muted">
-        Free AI models that run on this computer: nothing is sent to the internet, there is no account and no cost.
+      <PageIntro page="models" />
+      <p className="muted small">
         A speech model turns your voice into text; a language model then cleans it up and writes meeting summaries.
         Ratings come from public leaderboards for each job.
       </p>

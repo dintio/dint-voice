@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { useTauriEvent } from "../hooks";
 import { api, type SearchHit } from "../api";
 import {
@@ -13,6 +14,7 @@ import {
 } from "../api/ai";
 import { Snippet } from "../components/Snippet";
 import { DictationButton, ShortcutKeys, useDictationShortcut } from "../components/CaptureButtons";
+import { DictationShortcutSetting } from "../components/DictationShortcut";
 import { clock, errorText, shortTime } from "../utils";
 
 const PAGE = 50;
@@ -124,6 +126,8 @@ export function DictationsPage() {
           </button>
         </div>
       </header>
+      <PageIntro page="dictations" />
+      <DictationShortcutSetting shortcut={shortcut} />
       <input
         className="search"
         type="search"

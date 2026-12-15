@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { useAction, useTauriEvent } from "../hooks";
 import { api, type Meeting } from "../api";
 import {
@@ -109,6 +110,7 @@ export function MeetingsPage({ openId = null }: { openId?: string | null }) {
           </button>
         )}
       </header>
+      <PageIntro page="meetings" />
       {error && <div className="error">{error}</div>}
       {active && (
         <div className="card meeting-live">
