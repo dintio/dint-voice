@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bindingFromKeyEvent } from "./shell";
+import { bindingFromKeyEvent, modifierOnlyBinding } from "./shell";
 
 const key = (key: string, code: string, mods: Partial<Record<"ctrlKey" | "altKey" | "shiftKey" | "metaKey", boolean>> = {}) => ({
   key,
@@ -35,5 +35,18 @@ describe("bindingFromKeyEvent", () => {
   });
   it("falls back to the lowercased key for unknown codes", () => {
     expect(bindingFromKeyEvent(key("MediaPlay", "MediaPlayPause"))).toBe("mediaplay");
+  });
+});
+
+describe("modifierOnlyBinding", () => {
+  it("names a lone modifier by its side", () => {
+    expect(modifierOnlyBinding(["AltRight"])).toBe("right_option");
+    expect(modifierOnlyBinding(["MetaRight"])).toBe("right_command");
+    expect(modifierOnlyBinding(["ControlLeft"])).toBe("left_ctrl");
+  });
+  it("joins several modifiers in a stable order and ignores other keys", () => {
+    expect(modifierOnlyBinding(["ShiftLeft", "ControlRight", "KeyA"])).toBe("right_ctrl+left_shift");
+    expect(modifierOnlyBinding(["KeyA"])).toBeNull();
+    expect(modifierOnlyBinding([])).toBeNull();
   });
 });
