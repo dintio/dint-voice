@@ -17,11 +17,13 @@ import { followTheme } from "./api/shell";
 import { useTauriEvent } from "./hooks";
 import { Brand } from "./components/Brand";
 import { Icon } from "./components/Icon";
+import { PAGE_INFO, type Page } from "./pages/pageInfo";
 import "./styles/brand.css";
 
-export type Page = "dictations" | "meetings" | "recordings" | "vocabulary" | "modes" | "models" | "plugins" | "settings";
+export type { Page };
 
-type NavItem = { id: Page; label: string };
+type NavItem = { id: Page; label: string; description: string };
+const nav = (id: Page): NavItem => ({ id, ...PAGE_INFO[id] });
 
 // Sidebar groups: daily capture first, then customisation; settings sits in the footer.
 const NAV_GROUPS: { id: string; label: string; items: NavItem[] }[] = [
@@ -29,23 +31,23 @@ const NAV_GROUPS: { id: string; label: string; items: NavItem[] }[] = [
     id: "capture",
     label: "Capture",
     items: [
-      { id: "dictations", label: "Dictations" },
-      { id: "meetings", label: "Meetings" },
-      { id: "recordings", label: "Recordings" },
+      nav("dictations"),
+      nav("meetings"),
+      nav("recordings"),
     ],
   },
   {
     id: "customize",
     label: "Customize",
     items: [
-      { id: "vocabulary", label: "Vocabulary" },
-      { id: "modes", label: "Voice modes" },
-      { id: "models", label: "Models" },
-      { id: "plugins", label: "Plugins" },
+      nav("vocabulary"),
+      nav("modes"),
+      nav("models"),
+      nav("plugins"),
     ],
   },
 ];
-const SETTINGS_ITEM: NavItem = { id: "settings", label: "Settings" };
+const SETTINGS_ITEM: NavItem = nav("settings");
 const PAGES: NavItem[] = [...NAV_GROUPS.flatMap((g) => g.items), SETTINGS_ITEM];
 
 export function App({ initialPage = "dictations", standalone = false }: { initialPage?: Page; standalone?: boolean }) {
@@ -159,6 +161,7 @@ function NavButton({
       type="button"
       className={active ? "nav active" : "nav"}
       aria-current={active ? "page" : undefined}
+      title={item.description}
       onClick={() => onSelect(item.id)}
     >
       <Icon name={item.id} />

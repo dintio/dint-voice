@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { PageIntro } from "./pageInfo";
 import { useAction } from "../hooks";
 import {
   LANGUAGE_NAMES,
@@ -162,6 +163,7 @@ export function ModesPage() {
         <header className="page-header">
           <h1>Voice modes</h1>
         </header>
+        <PageIntro page="modes" />
         {message && <div className="error">{message.text}</div>}
       </section>
     );
@@ -192,6 +194,7 @@ export function ModesPage() {
           </button>
         </div>
       </header>
+      <PageIntro page="modes" />
 
       <div className="card ai-card">
         <div className="setting-row">
