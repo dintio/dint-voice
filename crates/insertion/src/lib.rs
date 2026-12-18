@@ -72,6 +72,25 @@ pub fn secure_field_focused() -> bool {
     platform::secure_field_focused()
 }
 
+/// Presses Return once in the focused field of `target`, e.g. to submit a spoken reply that was
+/// just typed into a terminal agent's prompt (Claude Code, Codex, pi).
+///
+/// macOS: refuses without post-event (Accessibility) access, when focus is not on `target` (or
+/// on the host app itself), when `target` names a window ([`TargetApp::window_title`]) and the
+/// app's focused window has another (or no) title, or when a secure field is focused.
+/// Windows/Linux: always an error, nothing is pressed: the target window cannot be verified
+/// there yet, and Return in the wrong window could submit something else.
+pub fn press_enter(target: &TargetApp) -> Result<()> {
+    platform::press_enter(target)
+}
+
+/// Whether the focused window is the expected one: no expected title means any window is fine;
+/// otherwise the focused window's title must be known and equal.
+#[cfg(any(target_os = "macos", test))]
+fn same_window(expected: Option<&str>, actual: Option<&str>) -> bool {
+    expected.is_none_or(|e| actual == Some(e))
+}
+
 fn failed(message: impl Into<String>) -> PluginError {
     PluginError::Failed(message.into())
 }
@@ -117,6 +136,24 @@ mod tests {
         assert!(plugin.manifest().has(Permission::InsertText));
         let mut registry = dint_plugin::Registry::new();
         registry.load(Arc::new(plugin)).unwrap();
+    }
+
+    #[test]
+    fn same_window_only_when_the_expected_title_matches() {
+        assert!(same_window(None, None));
+        assert!(same_window(None, Some("anything")));
+        assert!(same_window(Some("zsh — repo"), Some("zsh — repo")));
+        assert!(!same_window(Some("zsh — repo"), Some("zsh — other")));
+        assert!(!same_window(Some("zsh — repo"), None), "unknown window is not the target");
+        assert!(!same_window(Some(""), Some("x")));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn press_enter_refuses_without_window_verification() {
+        // Hardware-free: the portable backend refuses before touching enigo.
+        let err = press_enter(&TargetApp::default()).unwrap_err();
+        assert!(err.to_string().contains("only supported on macOS"), "{err}");
     }
 
     #[test]

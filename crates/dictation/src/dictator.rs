@@ -1,8 +1,8 @@
 //! One dictation at a time: open audio, transcribe (live or after
 //! release), run the text pipeline, insert, report.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +16,9 @@ use dint_plugin::{
 
 use crate::insert::{InsertPreferences, Inserter};
 use crate::live::{LiveWorker, Msg};
-use crate::{DictationConfig, Error, Result, Status, guard, join_words, lock, read};
+use crate::{
+    AutoStop, DictationConfig, Error, OnDone, Result, StartOptions, Status, guard, join_words, lock, read,
+};
 
 /// Receives every [`Status`] change. Called from background threads
 /// (including the audio thread for level updates); must return quickly.
@@ -36,6 +38,13 @@ pub type StartGuard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Minimum time between two `Recording { level }` updates (~20 per second).
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often the auto-stop watcher checks whether its session still runs.
+const WATCH_POLL: Duration = Duration::from_millis(100);
+
+/// Extra wall-clock time before the watcher cancels a session whose audio
+/// never arrived (the sink counts samples, which a dead device never sends).
+const NO_AUDIO_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs dictations. Cheap to share: wrap it in an `Arc`.
 pub struct Dictator {
@@ -60,9 +69,12 @@ struct Shared {
     session: Mutex<Option<Session>>,
     /// Cancel flag of the session that is recording or finishing.
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+    /// Source of session ids (auto-stop only acts on its own session).
+    next_session: AtomicU64,
 }
 
 struct Session {
+    id: u64,
     audio: Box<dyn AudioStream>,
     /// Cleared on stop/cancel so the audio callback stops reporting.
     active: Arc<AtomicBool>,
@@ -73,6 +85,84 @@ struct Session {
     engine: Arc<dyn SpeechEngine>,
     target: Option<TargetApp>,
     config: DictationConfig,
+    /// Auto-stop watcher to start once the session is installed.
+    watch: Option<Watch>,
+    /// [`StartOptions::on_done`] of this session.
+    on_done: Option<OnDone>,
+}
+
+/// What the audio sink tells the auto-stop watcher.
+enum AutoMsg {
+    /// First speech heard.
+    Heard,
+    /// Silence after speech lasted long enough (or the session reached
+    /// `max_ms` after speech): stop and insert.
+    Stop,
+    /// Nothing said in time: cancel.
+    NoSpeech,
+}
+
+/// Auto-stop watcher of one session, before it runs.
+struct Watch {
+    rx: Receiver<AutoMsg>,
+    auto: AutoStop,
+}
+
+/// Per-session speech tracking in the audio callback (counts samples, no
+/// clocks, never blocks).
+struct SpeechTracker {
+    tx: Sender<AutoMsg>,
+    threshold: f32,
+    silence_samples: u64,
+    no_speech_samples: u64,
+    max_samples: u64,
+    heard: bool,
+    silent: u64,
+    elapsed: u64,
+    done: bool,
+}
+
+impl SpeechTracker {
+    fn new(auto: AutoStop, sample_rate: u32, tx: Sender<AutoMsg>) -> Self {
+        let samples = |ms: u32| u64::from(ms) * u64::from(sample_rate) / 1000;
+        Self {
+            tx,
+            threshold: auto.threshold,
+            silence_samples: samples(auto.silence_ms),
+            no_speech_samples: samples(auto.no_speech_ms),
+            max_samples: samples(auto.max_ms.max(auto.no_speech_ms)),
+            heard: false,
+            silent: 0,
+            elapsed: 0,
+            done: false,
+        }
+    }
+
+    fn feed(&mut self, samples: &[f32]) {
+        if self.done {
+            return;
+        }
+        let n = samples.len() as u64;
+        self.elapsed += n;
+        if rms(samples) >= self.threshold {
+            if !self.heard {
+                self.heard = true;
+                let _ = self.tx.send(AutoMsg::Heard);
+            }
+            self.silent = 0;
+        } else {
+            self.silent += n;
+        }
+        let signal = if self.heard {
+            (self.silent >= self.silence_samples || self.elapsed >= self.max_samples).then_some(AutoMsg::Stop)
+        } else {
+            (self.elapsed >= self.no_speech_samples).then_some(AutoMsg::NoSpeech)
+        };
+        if let Some(msg) = signal {
+            self.done = true;
+            let _ = self.tx.send(msg);
+        }
+    }
 }
 
 /// How a finished session ended.
@@ -105,6 +195,7 @@ impl Dictator {
                 starting: AtomicBool::new(false),
                 session: Mutex::new(None),
                 cancel_flag: Mutex::new(None),
+                next_session: AtomicU64::new(1),
             }),
         }
     }
@@ -160,6 +251,12 @@ impl Dictator {
     /// Start recording. Errors other than [`Error::Busy`] are also reported
     /// as [`Status::Failed`].
     pub fn start(&self) -> Result<()> {
+        self.start_with(StartOptions::default())
+    }
+
+    /// [`Dictator::start`] with options for this session only. On an error the
+    /// options are dropped (`on_done` is not called).
+    pub fn start_with(&self, opts: StartOptions) -> Result<()> {
         if self.shared.busy.swap(true, Ordering::SeqCst) {
             return Err(Error::Busy);
         }
@@ -175,14 +272,20 @@ impl Dictator {
             self.shared.busy.store(false, Ordering::SeqCst);
             return Err(Error::Blocked(reason));
         }
-        match self.shared.open_session() {
-            Ok(session) => {
+        match self.shared.open_session(opts.auto_stop) {
+            Ok(mut session) => {
+                session.on_done = opts.on_done;
+                let watch = session.watch.take();
+                let (id, active) = (session.id, session.active.clone());
                 *lock(&self.shared.cancel_flag) = Some(session.cancelled.clone());
                 *lock(&self.shared.session) = Some(session);
                 // Cleared after the session is installed: there is no moment
                 // where the dictation looks neither starting nor recording.
                 self.shared.starting.store(false, Ordering::SeqCst);
                 self.shared.status(Status::Recording { level: 0.0 });
+                if let Some(watch) = watch {
+                    self.shared.spawn_watcher(id, active, watch);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -197,52 +300,13 @@ impl Dictator {
     /// Stop recording and finish in the background (transcribe, insert).
     /// Returns immediately; progress arrives through the status callback.
     pub fn stop(&self) {
-        let Some(session) = lock(&self.shared.session).take() else { return };
-        session.active.store(false, Ordering::SeqCst);
-        self.shared.status(Status::Transcribing);
-        // Kept reachable so a failed spawn can still close the audio.
-        let slot = Arc::new(Mutex::new(Some(session)));
-        let (shared, s) = (self.shared.clone(), slot.clone());
-        let spawned = thread::Builder::new().name("dint-dictation-finish".into()).spawn(move || {
-            if let Some(session) = lock(&s).take() {
-                shared.finish(session);
-            }
-        });
-        if let Err(e) = spawned {
-            tracing::error!(%e, "could not start the finishing thread, finishing inline");
-            if let Some(session) = lock(&slot).take() {
-                self.shared.clone().finish(session);
-            }
-        }
+        self.shared.stop_session(None);
     }
 
     /// Abort: stop recording (or the running transcription) and insert
     /// nothing more. Text already inserted live stays.
     pub fn cancel(&self) {
-        if let Some(flag) = lock(&self.shared.cancel_flag).as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        let Some(session) = lock(&self.shared.session).take() else { return };
-        session.active.store(false, Ordering::SeqCst);
-        if let Some(live) = session.live {
-            live.cancel();
-        }
-        // Stopping a device can take a moment; do it off the caller's thread.
-        let slot = Arc::new(Mutex::new(Some(session.audio)));
-        let (shared, s) = (self.shared.clone(), slot.clone());
-        let close = move || {
-            if let Some(audio) = lock(&s).take() {
-                stop_audio(audio);
-            }
-            shared.done(Outcome::Nothing);
-        };
-        if let Err(e) = thread::Builder::new().name("dint-dictation-cancel".into()).spawn(close) {
-            tracing::error!(%e, "could not start the cancel thread, closing inline");
-            if let Some(audio) = lock(&slot).take() {
-                stop_audio(audio);
-            }
-            self.shared.done(Outcome::Nothing);
-        }
+        self.shared.cancel_session(None);
     }
 }
 
@@ -260,6 +324,113 @@ impl Drop for Dictator {
 }
 
 impl Shared {
+    /// Take the recording session: any (`None`) or only session `id`.
+    fn take_session(&self, id: Option<u64>) -> Option<Session> {
+        let mut slot = lock(&self.session);
+        match id {
+            Some(id) if slot.as_ref().is_none_or(|s| s.id != id) => None,
+            _ => slot.take(),
+        }
+    }
+
+    /// [`Dictator::stop`]; with `Some(id)` only if that session still records.
+    fn stop_session(self: &Arc<Self>, id: Option<u64>) {
+        let Some(session) = self.take_session(id) else { return };
+        session.active.store(false, Ordering::SeqCst);
+        self.status(Status::Transcribing);
+        // Kept reachable so a failed spawn can still close the audio.
+        let slot = Arc::new(Mutex::new(Some(session)));
+        let (shared, s) = (self.clone(), slot.clone());
+        let spawned = thread::Builder::new().name("dint-dictation-finish".into()).spawn(move || {
+            if let Some(session) = lock(&s).take() {
+                shared.finish(session);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::error!(%e, "could not start the finishing thread, finishing inline");
+            if let Some(session) = lock(&slot).take() {
+                self.clone().finish(session);
+            }
+        }
+    }
+
+    /// [`Dictator::cancel`]; with `Some(id)` only if that session still
+    /// records (a finishing session is left alone).
+    fn cancel_session(self: &Arc<Self>, id: Option<u64>) {
+        if id.is_none()
+            && let Some(flag) = lock(&self.cancel_flag).as_ref()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let Some(session) = self.take_session(id) else { return };
+        session.cancelled.store(true, Ordering::SeqCst);
+        session.active.store(false, Ordering::SeqCst);
+        if let Some(live) = session.live {
+            live.cancel();
+        }
+        // Stopping a device can take a moment; do it off the caller's thread.
+        let slot = Arc::new(Mutex::new(Some(session.audio)));
+        let (shared, s) = (self.clone(), slot.clone());
+        let on_done = Arc::new(Mutex::new(session.on_done));
+        let d = on_done.clone();
+        let close = move || {
+            if let Some(audio) = lock(&s).take() {
+                stop_audio(audio);
+            }
+            shared.done(Outcome::Nothing, lock(&d).take());
+        };
+        if let Err(e) = thread::Builder::new().name("dint-dictation-cancel".into()).spawn(close) {
+            tracing::error!(%e, "could not start the cancel thread, closing inline");
+            if let Some(audio) = lock(&slot).take() {
+                stop_audio(audio);
+            }
+            self.done(Outcome::Nothing, lock(&on_done).take());
+        }
+    }
+
+    /// Hands-free: wait for the audio sink's verdict on session `id` and
+    /// stop / cancel it. Ends with the session (holds only a weak handle).
+    fn spawn_watcher(self: &Arc<Self>, id: u64, active: Arc<AtomicBool>, watch: Watch) {
+        let shared = Arc::downgrade(self);
+        let Watch { rx, auto } = watch;
+        let no_audio = Duration::from_millis(u64::from(auto.no_speech_ms)) + NO_AUDIO_GRACE;
+        // Wall-clock cap in case audio stops arriving after speech was heard.
+        let max = Duration::from_millis(u64::from(auto.max_ms.max(auto.no_speech_ms))) + NO_AUDIO_GRACE;
+        let started = Instant::now();
+        let run = move || {
+            let mut heard = false;
+            loop {
+                if !active.load(Ordering::SeqCst) {
+                    return;
+                }
+                let stop = match rx.recv_timeout(WATCH_POLL) {
+                    Ok(AutoMsg::Heard) => {
+                        heard = true;
+                        continue;
+                    }
+                    Ok(AutoMsg::Stop) => true,
+                    Ok(AutoMsg::NoSpeech) => false,
+                    Err(RecvTimeoutError::Timeout) if !heard && started.elapsed() >= no_audio => false,
+                    Err(RecvTimeoutError::Timeout) if heard && started.elapsed() >= max => true,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                let Some(shared) = shared.upgrade() else { return };
+                if stop {
+                    tracing::info!(session = id, "auto-stop: silence after speech");
+                    shared.stop_session(Some(id));
+                } else {
+                    tracing::info!(session = id, "auto-stop: no speech, cancelling");
+                    shared.cancel_session(Some(id));
+                }
+                return;
+            }
+        };
+        if let Err(e) = thread::Builder::new().name("dint-dictation-autostop".into()).spawn(run) {
+            tracing::error!(%e, "could not start the auto-stop watcher; stop by hand");
+        }
+    }
+
     fn status(&self, status: Status) {
         let cb = &self.on_status;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(status))).is_err() {
@@ -267,7 +438,7 @@ impl Shared {
         }
     }
 
-    fn open_session(self: &Arc<Self>) -> Result<Session> {
+    fn open_session(self: &Arc<Self>, auto_stop: Option<AutoStop>) -> Result<Session> {
         let mut config = lock(&self.config).clone();
         let target = guard("target app lookup", || Ok((self.target)())).unwrap_or(None);
         let hook = lock(&self.session_hook).clone();
@@ -276,6 +447,10 @@ impl Shared {
                 hook(&mut config, target.as_ref());
                 Ok(())
             });
+        }
+
+        if auto_stop.is_some() {
+            config.auto_stop = auto_stop;
         }
 
         // Resolve everything first, then release the lock before calling plugins.
@@ -303,7 +478,16 @@ impl Shared {
         };
         let tx = live.as_ref().map(LiveWorker::sender);
 
-        let sink = self.audio_sink(buffer.clone(), active.clone(), tx);
+        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
+        let (tracker, watch) = match config.auto_stop {
+            Some(auto) => {
+                let (atx, rx) = std::sync::mpsc::channel();
+                (Some(SpeechTracker::new(auto, config.sample_rate, atx)), Some(Watch { rx, auto }))
+            }
+            None => (None, None),
+        };
+
+        let sink = self.audio_sink(buffer.clone(), active.clone(), tx, tracker);
         let device = config.audio_device.clone();
         let rate = config.sample_rate;
         let opened =
@@ -325,7 +509,20 @@ impl Shared {
         }
         tracing::info!(engine = %engine_id, live = live.is_some(), "dictation started");
 
-        Ok(Session { audio, active, cancelled, buffer, live, engine_id, engine, target, config })
+        Ok(Session {
+            id,
+            audio,
+            active,
+            cancelled,
+            buffer,
+            live,
+            engine_id,
+            engine,
+            target,
+            config,
+            watch,
+            on_done: None,
+        })
     }
 
     fn start_live(
@@ -353,13 +550,15 @@ impl Shared {
             .ok()
     }
 
-    /// The audio callback: buffer, forward to the live worker, report level.
-    /// Never blocks on the engine.
+    /// The audio callback: buffer, forward to the live worker, report level,
+    /// track speech for auto-stop. Never blocks on the engine and never
+    /// stops the session itself (the watcher does).
     fn audio_sink(
         self: &Arc<Self>,
         buffer: Arc<Mutex<Vec<f32>>>,
         active: Arc<AtomicBool>,
         tx: Option<Sender<Msg>>,
+        mut tracker: Option<SpeechTracker>,
     ) -> AudioSink {
         let shared = Arc::downgrade(self);
         let mut last_level: Option<Instant> = None;
@@ -370,6 +569,9 @@ impl Shared {
             lock(&buffer).extend_from_slice(samples);
             if let Some(tx) = &tx {
                 let _ = tx.send(Msg::Samples(samples.to_vec()));
+            }
+            if let Some(tracker) = &mut tracker {
+                tracker.feed(samples);
             }
             if last_level.is_none_or(|t| t.elapsed() >= LEVEL_INTERVAL)
                 && let Some(shared) = shared.upgrade()
@@ -382,7 +584,8 @@ impl Shared {
 
     /// Runs on the finishing thread.
     fn finish(self: Arc<Self>, session: Session) {
-        let Session { audio, cancelled, buffer, live, engine_id, engine, target, config, .. } = session;
+        let Session { audio, cancelled, buffer, live, engine_id, engine, target, config, on_done, .. } =
+            session;
         stop_audio(audio);
         let samples = std::mem::take(&mut *lock(&buffer));
         let duration_ms = (samples.len() as u64 * 1000 / u64::from(config.sample_rate.max(1))) as u32;
@@ -404,23 +607,28 @@ impl Shared {
                 job.finish_batch(samples, inserter)
             }
         };
-        self.done(outcome);
+        self.done(outcome, on_done);
     }
 
-    fn done(&self, outcome: Outcome) {
+    fn done(&self, outcome: Outcome, on_done: Option<OnDone>) {
         *lock(&self.cancel_flag) = None;
         self.busy.store(false, Ordering::SeqCst);
-        match outcome {
-            Outcome::Nothing => self.status(Status::Idle),
+        let status = match outcome {
+            Outcome::Nothing => Status::Idle,
             Outcome::Inserted(dictation) => {
                 self.emit_finished(&dictation);
-                self.status(Status::Inserted { dictation });
+                Status::Inserted { dictation }
             }
-            Outcome::NotInserted(dictation, msg) => {
+            Outcome::NotInserted(dictation, message) => {
                 self.emit_finished(&dictation);
-                self.status(Status::NotInserted { dictation, message: msg });
+                Status::NotInserted { dictation, message }
             }
-            Outcome::Failed(msg) => self.status(Status::Failed(msg)),
+            Outcome::Failed(msg) => Status::Failed(msg),
+        };
+        let Some(on_done) = on_done else { return self.status(status) };
+        self.status(status.clone());
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_done(&status))).is_err() {
+            tracing::error!("on_done callback panicked");
         }
     }
 

@@ -52,6 +52,47 @@ pub struct DictationConfig {
     /// Voice mode of the session (set by the session hook). Selects the text
     /// processors and the LLM cleanup prompt; its id is stored with the dictation.
     pub voice_mode: Option<dint_modes::VoiceMode>,
+    /// Hands-free: stop by itself after silence (`None` = stop only on request).
+    pub auto_stop: Option<AutoStop>,
+}
+
+/// Hands-free end of a dictation (e.g. "listen for a reply").
+///
+/// Once speech was heard and `silence_ms` of silence followed, the session
+/// stops like [`Dictator::stop`] (transcribe + insert). When no speech is
+/// heard within `no_speech_ms` of the start, it is cancelled like
+/// [`Dictator::cancel`] (nothing inserted).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoStop {
+    /// Silence after speech that ends the session.
+    pub silence_ms: u32,
+    /// Give up (cancel) when nothing was said within this time.
+    pub no_speech_ms: u32,
+    /// Linear RMS of an audio chunk at or above which it counts as speech.
+    pub threshold: f32,
+    /// Longest session: then it stops (or cancels when nothing was said),
+    /// even when steady background noise never reads as silence.
+    pub max_ms: u32,
+}
+
+impl Default for AutoStop {
+    fn default() -> Self {
+        Self { silence_ms: 1500, no_speech_ms: 6000, threshold: 0.01, max_ms: 60_000 }
+    }
+}
+
+/// Called once with the final status of one session ([`StartOptions::on_done`]).
+pub type OnDone = Box<dyn FnOnce(&Status) + Send>;
+
+/// Per-session options for [`Dictator::start_with`]. They belong to the session
+/// that call starts, never to another one (no shared "next session" state).
+#[derive(Default)]
+pub struct StartOptions {
+    /// Hands-free end for this session (overrides [`DictationConfig::auto_stop`]).
+    pub auto_stop: Option<AutoStop>,
+    /// Runs after the status callback with this session's final status
+    /// (`Idle`, `Inserted`, `NotInserted` or `Failed`), on a background thread.
+    pub on_done: Option<OnDone>,
 }
 
 impl Default for DictationConfig {
@@ -65,6 +106,7 @@ impl Default for DictationConfig {
             audio_device: None,
             insert: true,
             voice_mode: None,
+            auto_stop: None,
         }
     }
 }

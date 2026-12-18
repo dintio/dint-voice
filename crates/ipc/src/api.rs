@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::links::DeepLink;
 use crate::protocol::{
     ControlError, ControlRequest, ControlResponse, ControlResult, ErrorKind, ExportFormat, ExportOutcome,
-    PROTOCOL_VERSION, RecordMode, SearchHit, StatusInfo, Transcription,
+    PROTOCOL_VERSION, RecordMode, SearchHit, SpeakRequest, StatusInfo, Transcription,
 };
 
 /// What the running app offers to the CLI, second instances and (later) MCP.
@@ -67,6 +67,14 @@ pub trait ControlApi: Send + Sync + 'static {
         }
     }
 
+    /// Read `req.text` aloud; with `req.listen`, afterwards record a hands-free reply and
+    /// type it into `req.target_app` (only while that app is frontmost). Should return once
+    /// the line is queued, not after speaking. The request is already validated.
+    fn speak(&self, req: SpeakRequest) -> ControlResult<()> {
+        let _ = req;
+        Err(ControlError::unsupported("speak"))
+    }
+
     /// App version reported in the `ipc.hello` handshake.
     fn app_version(&self) -> String {
         String::from("unknown")
@@ -111,6 +119,7 @@ pub fn dispatch(api: &dyn ControlApi, req: ControlRequest) -> Result<ControlResp
             api.search(&query, limit).map(|hits| ControlResponse::SearchResults { hits })
         }
         ControlRequest::Forward { argv, cwd } => api.forward(argv, cwd).map(ok),
+        ControlRequest::Speak(req) => api.speak(req).map(ok),
     }
 }
 
@@ -230,6 +239,10 @@ pub mod fake {
                 })
                 .collect())
         }
+        fn speak(&self, req: SpeakRequest) -> ControlResult<()> {
+            self.log(format!("speak:{}:{}", req.agent.as_deref().unwrap_or("-"), req.listen));
+            Ok(())
+        }
         fn app_version(&self) -> String {
             "9.9.9".into()
         }
@@ -290,6 +303,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::InvalidParams);
         assert_eq!(api.calls(), ["show", "open:record/stop"]);
+    }
+
+    #[test]
+    fn dispatch_speak() {
+        let api = FakeApi::default();
+        let req = |agent: Option<&str>, listen: bool| {
+            ControlRequest::Speak(SpeakRequest {
+                text: "Done.".into(),
+                agent: agent.map(str::to_owned),
+                listen,
+                target_app: None,
+            })
+        };
+        assert_eq!(dispatch(&api, req(Some("codex"), true)).unwrap(), ControlResponse::Ok);
+        assert_eq!(dispatch(&api, req(None, false)).unwrap(), ControlResponse::Ok);
+        let e = dispatch(&api, req(Some("Bad Agent"), false)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidParams);
+        assert_eq!(api.calls(), ["speak:codex:true", "speak:-:false"]);
+    }
+
+    #[test]
+    fn speak_is_unsupported_by_default() {
+        struct Minimal;
+        impl ControlApi for Minimal {
+            fn toggle(&self) -> ControlResult<StatusInfo> {
+                unreachable!()
+            }
+            fn start(&self, _: RecordMode) -> ControlResult<StatusInfo> {
+                unreachable!()
+            }
+            fn stop(&self) -> ControlResult<StatusInfo> {
+                unreachable!()
+            }
+            fn cancel(&self) -> ControlResult<StatusInfo> {
+                unreachable!()
+            }
+            fn status(&self) -> ControlResult<StatusInfo> {
+                unreachable!()
+            }
+            fn show(&self) -> ControlResult<()> {
+                unreachable!()
+            }
+            fn quit(&self) -> ControlResult<()> {
+                unreachable!()
+            }
+            fn open(&self, _: DeepLink) -> ControlResult<()> {
+                unreachable!()
+            }
+        }
+        let req = SpeakRequest { text: "x".into(), agent: None, listen: false, target_app: None };
+        let e = dispatch(&Minimal, ControlRequest::Speak(req)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
     }
 
     #[test]

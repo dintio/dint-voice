@@ -45,6 +45,8 @@ dint-exec.workspace = true
 dint-recording.workspace = true
 dint-meetings = { workspace = true, features = ["ts"] }
 dint-localai.workspace = true
+dint-agents.workspace = true
+directories.workspace = true
 uuid.workspace = true
 anyhow.workspace = true
 serde.workspace = true

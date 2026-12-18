@@ -147,6 +147,10 @@ export const COMMANDS = [
   "local_models_found",
   "local_model_use_found",
   "local_models_refresh",
+  "agent_voice_state",
+  "agent_hook_install",
+  "agent_hook_uninstall",
+  "agent_voice_test",
 ] as const;
 
 export type Command = (typeof COMMANDS)[number];

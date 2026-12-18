@@ -10,6 +10,7 @@ import { RecordingSection } from "../settings/RecordingSection";
 import { SyncSection } from "../settings/SyncSection";
 import { NotificationsSection } from "../settings/NotificationsSection";
 import { DiagnosticsSection } from "../settings/DiagnosticsSection";
+import { AgentsSection } from "../settings/AgentsSection";
 
 export function SettingsPage({ info, updater }: { info: AppInfo | null; updater: Updater }) {
   return (
@@ -27,6 +28,7 @@ export function SettingsPage({ info, updater }: { info: AppInfo | null; updater:
       <GeneralSection />
       <AISection />
       <RecordingSection />
+      <AgentsSection />
       <NotificationsSection />
       <SyncSection />
       <DiagnosticsSection />
