@@ -19,6 +19,7 @@ Working in the desktop app today:
 - **History and search**: full-text search over dictations and meetings (diacritics-insensitive), versions of edited dictations
 - **Sync** (opt-in): resumable upload queue to your own server or a synced folder
 - **`dint` CLI** and **`dint://` links** to control the running app
+- **Agent Bridge** (`dint-agents`, early): work with Claude Code, Codex, Gemini and Sevi Desktop on this computer from your phone, by voice in both directions, with approvals; see [docs/plan/09-agents.md](docs/plan/09-agents.md)
 - **Extensible**: every feature is a plugin; write your own in any language ([docs/PLUGINS.md](docs/PLUGINS.md))
 - Tray app, autostart (off by default), notifications with quiet hours, redacted diagnostics bundle, signed auto-updates
 

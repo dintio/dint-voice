@@ -48,6 +48,7 @@ Workspace members: `apps/desktop` and `crates/*` (root `Cargo.toml`).
 | `video` | Screen recording: `VideoSource` (synthetic; macOS ScreenCaptureKit behind feature `sck`), frame pacer, ffmpeg encoder sidecar, fMP4 repair | host service |
 | `meetings` | The meeting pipeline (`MeetingPipeline`): accurate transcription per track (VAD chunks), diarization, merge by time, LLM summary, import (ffmpeg via `exec` for non-WAV), export (md/txt/srt/vtt/json) and the live draft worker; the host plugs in through `PipelineHost`; see [Meeting pipeline](#meeting-pipeline) | orchestration |
 | `recording` | One recording session controller for meeting / screen / camera (`RecordingController`) and the `RecordingControl` behind every start/stop entry point; see [Recordings](#recordings) | orchestration |
+| `agents` | Agent Bridge: drives Claude Code, Codex, Gemini (ACP) and Sevi Desktop on this machine through their headless protocols (sans-I/O codecs), approvals, voice lines and spoken commands, token-guarded API + web client for the phone, agent hooks; `dint-agents` binary. See [plan/09-agents.md](plan/09-agents.md) | host service + binary |
 
 Dependency rules:
 

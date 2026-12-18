@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111318">
+<title>Dint Agents</title>
+<style>
+  :root { color-scheme: dark; --bg:#111318; --card:#1b1e26; --line:#2a2f3a; --fg:#e8eaf0; --dim:#9aa1b2; --acc:#6aa8ff; --ok:#3ecf8e; --no:#ff6b6b; --warn:#f5b941; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); padding-bottom: env(safe-area-inset-bottom); }
+  header { position:sticky; top:0; background:var(--bg); padding:12px 14px 8px; border-bottom:1px solid var(--line); z-index:2; display:flex; gap:8px; align-items:center; }
+  header h1 { font-size:17px; margin:0; flex:1; }
+  select, input, button, textarea { font:inherit; color:inherit; }
+  button { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 12px; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#08111f; font-weight:600; }
+  button.ok { background:var(--ok); border-color:var(--ok); color:#06150e; font-weight:600; }
+  button.no { background:transparent; border-color:var(--no); color:var(--no); }
+  main { padding:10px 14px 190px; }
+  .tabs { display:flex; gap:6px; overflow-x:auto; padding:8px 14px; border-bottom:1px solid var(--line); }
+  .tab { white-space:nowrap; border-radius:999px; padding:6px 12px; font-size:14px; }
+  .tab.on { border-color:var(--acc); color:var(--acc); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:var(--dim); }
+  .s-running .dot { background:var(--acc); } .s-needs_approval .dot { background:var(--warn); } .s-ended .dot { background:#444; } .s-idle .dot { background:var(--ok); }
+  .msg { margin:10px 0; padding:10px 12px; border-radius:12px; background:var(--card); white-space:pre-wrap; word-wrap:break-word; }
+  .user { background:#20314d; margin-left:15%; }
+  .tool { font:13px ui-monospace, monospace; color:var(--dim); background:transparent; padding:2px 4px; margin:2px 0; }
+  .note { color:var(--warn); font-size:14px; background:transparent; }
+  .approval { border:1px solid var(--warn); }
+  .approval .row { display:flex; gap:8px; margin-top:8px; }
+  .approval .row button { flex:1; }
+  .live { color:var(--dim); }
+  footer { position:fixed; left:0; right:0; bottom:0; background:var(--bg); border-top:1px solid var(--line); padding:10px 14px calc(10px + env(safe-area-inset-bottom)); }
+  .composer { display:flex; gap:8px; }
+  .composer textarea { flex:1; resize:none; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px; height:44px; }
+  #talk { width:100%; margin-top:8px; padding:16px; font-size:17px; border-radius:14px; touch-action:none; user-select:none; -webkit-user-select:none; }
+  #talk.rec { background:var(--no); border-color:var(--no); color:#fff; }
+  .bar { display:flex; gap:8px; align-items:center; margin-top:6px; font-size:13px; color:var(--dim); }
+  dialog { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:14px; width:min(92vw,420px); }
+  dialog label { display:block; margin:10px 0 4px; color:var(--dim); font-size:14px; }
+  dialog select, dialog input { width:100%; padding:8px; background:var(--bg); border:1px solid var(--line); border-radius:8px; }
+  .err { color:var(--no); font-size:14px; min-height:1em; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Dint Agents</h1>
+  <button id="stop" title="Stop the running turn">Stop</button>
+  <button id="new" class="primary">New</button>
+</header>
+<nav class="tabs" id="tabs"></nav>
+<main id="log"><p class="note" id="hint">Pair this phone: on the computer run <code>dint-agents pair "My phone"</code> and open the link it prints.</p></main>
+<footer>
+  <div class="composer">
+    <textarea id="text" placeholder="Type a prompt…"></textarea>
+    <button id="send" class="primary">Send</button>
+  </div>
+  <button id="talk">Hold to talk</button>
+  <div class="bar">
+    <label><input type="checkbox" id="speak" checked> Speak replies</label>
+    <span id="status" style="margin-left:auto"></span>
+  </div>
+</footer>
+<dialog id="newdlg">
+  <form method="dialog" id="newform">
+    <h3 style="margin-top:0">New session</h3>
+    <label for="agent">Agent</label>
+    <select id="agent"></select>
+    <label for="cwd">Folder on the computer</label>
+    <input id="cwd" placeholder="/Users/you/code/project" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <p class="err" id="newerr"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button id="startbtn" class="primary" value="start">Start</button>
+    </div>
+  </form>
+</dialog>
+<script>
+"use strict";
+// The token comes from the pairing link's #t= fragment (never sent to the server) and is kept
+// in this browser only.
+(function () {
+  const m = location.hash.match(/[#&]t=([0-9a-f]{64})/);
+  if (m) { localStorage.setItem("dintToken", m[1]); history.replaceState(null, "", location.pathname); }
+})();
+const token = localStorage.getItem("dintToken");
+const $ = (id) => document.getElementById(id);
+const state = { sessions: [], current: null, seq: 0, epoch: null, transcripts: {}, live: {}, spokenRequest: null };
+
+async function api(method, path, body) {
+  const r = await fetch(path, {
+    method, headers: { "Authorization": "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined, cache: "no-store",
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function say(text) {
+  if (!text || !$("speak").checked || !("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = navigator.language || "en-US";
+  speechSynthesis.speak(u);
+}
+
+function setStatus(t) { $("status").textContent = t; }
+
+function current() { return state.sessions.find((s) => s.id === state.current); }
+
+function renderTabs() {
+  const tabs = $("tabs");
+  tabs.replaceChildren(...state.sessions.map((s) => {
+    const b = document.createElement("button");
+    b.className = "tab s-" + s.state + (s.id === state.current ? " on" : "");
+    const dot = document.createElement("span"); dot.className = "dot";
+    b.append(dot, s.title);
+    b.onclick = () => select(s.id);
+    return b;
+  }));
+  const c = current();
+  $("title").textContent = c ? c.title : "Dint Agents";
+}
+
+function el(cls, text) { const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; return d; }
+
+function renderLog() {
+  const log = $("log");
+  const c = current();
+  if (!c) { log.replaceChildren($("hint") || el("note", "")); return; }
+  const items = (state.transcripts[c.id] || []).map((e) => {
+    switch (e.role) {
+      case "user": return el("user", e.text);
+      case "agent": return el("", e.text);
+      case "tool": return el("tool", (e.status === "running" ? "▶ " : e.status === "done" ? "✓ " : "✗ ") + e.title);
+      case "note": return el("note", e.text);
+      case "approval": {
+        const d = el("approval", "");
+        const t = document.createElement("div"); t.textContent = "Allow " + e.request.title + "?"; d.append(t);
+        if (e.request.detail) { const m = document.createElement("div"); m.className = "live"; m.textContent = e.request.detail; d.append(m); }
+        const pending = c.pending.some((p) => p.id === e.request.id);
+        if (pending) {
+          const row = document.createElement("div"); row.className = "row";
+          for (const [label, dec, cls] of [["Allow", "allow", "ok"], ["Always", "allow_always", ""], ["Deny", "deny", "no"]]) {
+            const b = document.createElement("button"); b.textContent = label; b.className = cls;
+            b.onclick = () => api("POST", `/v1/sessions/${c.id}/decide`, { request: e.request.id, decision: dec }).catch((x) => setStatus(x.message));
+            row.append(b);
+          }
+          d.append(row);
+        } else if (e.decision) {
+          const m = document.createElement("div"); m.className = "live"; m.textContent = e.decision === "deny" ? "Denied" : "Allowed"; d.append(m);
+        }
+        return d;
+      }
+    }
+    return el("", "");
+  });
+  if (state.live[c.id]) items.push(el("live", state.live[c.id]));
+  log.replaceChildren(...items);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+async function loadSession(id) {
+  const r = await api("GET", "/v1/sessions/" + id);
+  state.transcripts[id] = r.transcript;
+  const i = state.sessions.findIndex((s) => s.id === id);
+  if (i >= 0) state.sessions[i] = r.info; else state.sessions.unshift(r.info);
+}
+
+async function select(id) {
+  state.current = id;
+  api("POST", `/v1/sessions/${id}/focus`).catch(() => {});
+  await loadSession(id).catch(() => {});
+  renderTabs(); renderLog();
+}
+
+async function reload() {
+  const r = await api("GET", "/v1/sessions");
+  state.sessions = r.sessions; state.seq = r.seq; state.epoch = r.epoch;
+  state.current = state.current || r.current || (r.sessions[0] && r.sessions[0].id);
+  if (state.current) await loadSession(state.current).catch(() => {});
+  renderTabs(); renderLog();
+}
+
+async function poll() {
+  for (;;) {
+    try {
+      const r = await api("GET", `/v1/updates?since=${state.seq}&wait=25`);
+      if (r.gap) { await reload(); continue; }
+      let touched = new Set();
+      for (const u of r.updates) {
+        if (state.epoch && u.epoch !== state.epoch) { state.epoch = u.epoch; await reload(); break; }
+        state.epoch = u.epoch;
+        state.seq = Math.max(state.seq, u.seq);
+        const i = state.sessions.findIndex((s) => s.id === u.session);
+        if (i >= 0) state.sessions[i] = u.info; else state.sessions.unshift(u.info);
+        const ev = u.event;
+        if (ev && ev.type === "message_delta") state.live[u.session] = (state.live[u.session] || "") + ev.text;
+        else if (ev && (ev.type === "message" || ev.type === "turn_ended")) delete state.live[u.session];
+        if (!ev || ev.type !== "message_delta") touched.add(u.session);
+        if (u.speak) say(u.speak);
+        // "yes" / "no" answers exactly the approval that was read out, nothing else
+        if (u.speak && ev && ev.type === "permission") state.spokenRequest = ev.id;
+        if (u.speak && navigator.vibrate) navigator.vibrate(80);
+      }
+      if (state.current && touched.has(state.current)) await loadSession(state.current).catch(() => {});
+      state.seq = Math.max(state.seq, r.seq);
+      setStatus("connected");
+      renderTabs(); renderLog();
+    } catch (e) {
+      setStatus("offline: " + e.message);
+      await new Promise((res) => setTimeout(res, 3000));
+    }
+  }
+}
+
+async function sendText(text, spoken) {
+  text = text.trim();
+  if (!text) return;
+  try {
+    if (spoken) {
+      const r = await api("POST", "/v1/utterance", { text, session: state.current || undefined, request: state.spokenRequest || undefined });
+      if (r.action === "say") say(r.text);
+      if (r.action === "switched") select(r.session);
+      setStatus("“" + text + "” → " + r.action);
+    } else {
+      if (!state.current) throw new Error("start a session first");
+      await api("POST", `/v1/sessions/${state.current}/prompt`, { text });
+    }
+  } catch (e) { setStatus(e.message); say(e.message); }
+}
+
+// Push-to-talk with the browser's speech recognition (Safari/Chrome on the phone; on-device where
+// the OS supports it). Falls back to the keyboard's own dictation in the text field.
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, heard = "";
+function startTalk(e) {
+  e.preventDefault();
+  if (!Recognition) { $("text").focus(); setStatus("use the keyboard's microphone to dictate"); return; }
+  if ("speechSynthesis" in window) speechSynthesis.cancel(); // barge-in: stop talking when you talk
+  heard = "";
+  rec = new Recognition();
+  rec.lang = navigator.language || "en-US";
+  rec.interimResults = true; rec.continuous = true;
+  rec.onresult = (ev) => { heard = Array.from(ev.results).map((r) => r[0].transcript).join(" "); setStatus("… " + heard); };
+  rec.onerror = (ev) => setStatus("speech: " + ev.error);
+  rec.onend = () => { $("talk").classList.remove("rec"); const t = heard; heard = ""; if (t) sendText(t, true); };
+  rec.start();
+  $("talk").classList.add("rec"); $("talk").textContent = "Listening… release to send";
+}
+function endTalk(e) {
+  e.preventDefault();
+  $("talk").textContent = "Hold to talk";
+  if (rec) { rec.stop(); rec = null; }
+}
+$("talk").addEventListener("pointerdown", startTalk);
+$("talk").addEventListener("pointerup", endTalk);
+$("talk").addEventListener("pointercancel", endTalk);
+$("talk").addEventListener("pointerleave", (e) => { if (rec) endTalk(e); });
+
+$("send").onclick = () => { const t = $("text").value; $("text").value = ""; sendText(t, false); };
+$("stop").onclick = () => state.current && api("POST", `/v1/sessions/${state.current}/interrupt`).catch((e) => setStatus(e.message));
+$("new").onclick = async () => {
+  $("newerr").textContent = "";
+  try {
+    const agents = await api("GET", "/v1/agents");
+    $("agent").replaceChildren(...agents.map((a) => {
+      const o = document.createElement("option"); o.value = a.agent; o.disabled = !a.available;
+      o.textContent = a.label + (a.available ? "" : " (not available)"); return o;
+    }));
+    const c = current(); if (c) $("cwd").value = c.cwd;
+    else $("cwd").value = localStorage.getItem("dintCwd") || "";
+  } catch (e) { $("newerr").textContent = e.message; }
+  $("newdlg").showModal();
+};
+$("newform").addEventListener("submit", async (e) => {
+  if (e.submitter && e.submitter.value !== "start") return;
+  e.preventDefault();
+  try {
+    const s = await api("POST", "/v1/sessions", { agent: $("agent").value, cwd: $("cwd").value.trim() });
+    localStorage.setItem("dintCwd", $("cwd").value.trim());
+    $("newdlg").close();
+    state.sessions.unshift(s); await select(s.id);
+  } catch (x) { $("newerr").textContent = x.message; }
+});
+
+if (!token) { setStatus("not paired"); }
+else { reload().catch((e) => setStatus(e.message)).finally(poll); }
+</script>
+</body>
+</html>

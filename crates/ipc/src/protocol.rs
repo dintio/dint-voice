@@ -35,6 +35,12 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 pub const MAX_FORWARD_ARGS: usize = 64;
 /// Longest forwarded argv entry, in bytes.
 pub const MAX_FORWARD_ARG_BYTES: usize = 4096;
+/// Longest text accepted by `speak`, in characters.
+pub const MAX_SPEAK_CHARS: usize = 4000;
+/// Longest `speak` agent label, in characters.
+const MAX_AGENT_CHARS: usize = 64;
+/// Longest `speak` target app id, in characters.
+const MAX_TARGET_APP_CHARS: usize = 255;
 
 /// All method names understood by the server.
 pub const METHODS: &[&str] = &[
@@ -51,6 +57,7 @@ pub const METHODS: &[&str] = &[
     "export",
     "search",
     "forward",
+    "speak",
 ];
 
 /// Kind of recording session.
@@ -93,6 +100,66 @@ pub enum ExportFormat {
     Vtt,
     /// Structured JSON.
     Json,
+}
+
+/// Parameters of `speak`: read a line aloud and optionally listen for a spoken reply.
+///
+/// Sent by coding-agent hooks (`dint speak`) and scripts. Wire shape:
+/// `{"method":"speak","params":{"text":"Tests are green.","agent":"codex","listen":true}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeakRequest {
+    /// The line to speak (plain text, at most [`MAX_SPEAK_CHARS`] characters).
+    pub text: String,
+    /// Label of the harness that asks (`claude-code`, `codex`, `pi`, …), for logs and UI.
+    /// 1 to 64 characters of `[a-z0-9-]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// After speaking, record a hands-free reply and type it into `target_app`.
+    #[serde(default)]
+    pub listen: bool,
+    /// Bundle id (macOS) of the app the agent runs in, e.g. `com.apple.Terminal`. The app
+    /// only listens when that app is frontmost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+}
+
+impl SpeakRequest {
+    /// Checks the bounds of all fields; errors are [`ErrorKind::InvalidParams`] and never
+    /// contain the text.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        let invalid = |msg: &str| Err(ControlError::new(ErrorKind::InvalidParams, msg));
+        if self.text.trim().is_empty() {
+            return invalid("empty text");
+        }
+        if self.text.chars().count() > MAX_SPEAK_CHARS {
+            return invalid("text too long");
+        }
+        if let Some(agent) = &self.agent
+            && !is_agent_label(agent)
+        {
+            return invalid("agent must be 1-64 characters of a-z, 0-9 and -");
+        }
+        if let Some(app) = &self.target_app
+            && !is_app_id(app)
+        {
+            return invalid("invalid target app");
+        }
+        Ok(())
+    }
+}
+
+/// `[a-z0-9-]{1,64}`.
+fn is_agent_label(s: &str) -> bool {
+    (1..=MAX_AGENT_CHARS).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// 1 to 255 characters without whitespace or control characters (a bundle id or app id).
+pub(crate) fn is_app_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= MAX_TARGET_APP_CHARS
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A request from a client to the running app.
@@ -176,6 +243,9 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<PathBuf>,
     },
+    /// Read a line aloud (and optionally listen for a spoken reply).
+    #[serde(rename = "speak")]
+    Speak(SpeakRequest),
 }
 
 fn default_limit() -> u32 {
@@ -199,6 +269,7 @@ impl ControlRequest {
             Self::Export { .. } => "export",
             Self::Search { .. } => "search",
             Self::Forward { .. } => "forward",
+            Self::Speak(_) => "speak",
         }
     }
 
@@ -242,6 +313,7 @@ impl ControlRequest {
                 }
                 Ok(())
             }
+            Self::Speak(req) => req.validate(),
             _ => Ok(()),
         }
     }
@@ -630,6 +702,68 @@ mod tests {
         });
         roundtrip(ControlRequest::Search { query: "café".into(), limit: 5 });
         roundtrip(ControlRequest::Forward { argv: vec!["--x".into()], cwd: None });
+        roundtrip(ControlRequest::Speak(speak("Klaar.")));
+        roundtrip(ControlRequest::Speak(SpeakRequest {
+            text: "Tests are green. Shall I commit?".into(),
+            agent: Some("claude-code".into()),
+            listen: true,
+            target_app: Some("com.apple.Terminal".into()),
+        }));
+    }
+
+    fn speak(text: &str) -> SpeakRequest {
+        SpeakRequest { text: text.into(), agent: None, listen: false, target_app: None }
+    }
+
+    #[test]
+    fn speak_wire_shape() {
+        assert!(METHODS.contains(&"speak"));
+        let req = ControlRequest::Speak(SpeakRequest { listen: true, ..speak("hoi") });
+        assert_eq!(req.method(), "speak");
+        let v: Value = serde_json::from_str(&encode_request(4, &req)).unwrap();
+        assert_eq!(v, json!({"jsonrpc":"2.0","id":4,"method":"speak","params":{"text":"hoi","listen":true}}));
+        // Optional fields default; unknown fields and missing text are rejected.
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"speak","params":{"text":"x"}}"#;
+        assert_eq!(decode_request(line.as_bytes()).unwrap().1, ControlRequest::Speak(speak("x")));
+        let kind = |s: &str| decode_request(s.as_bytes()).unwrap_err().1.kind;
+        assert_eq!(
+            kind(r#"{"jsonrpc":"2.0","id":1,"method":"speak","params":{"text":"x","voice":"a"}}"#),
+            ErrorKind::InvalidParams
+        );
+        assert_eq!(
+            kind(r#"{"jsonrpc":"2.0","id":1,"method":"speak","params":{}}"#),
+            ErrorKind::InvalidParams
+        );
+        assert_eq!(kind(r#"{"jsonrpc":"2.0","id":1,"method":"speak"}"#), ErrorKind::InvalidParams);
+    }
+
+    #[test]
+    fn speak_validation() {
+        let ok = |r: SpeakRequest| {
+            let direct = r.validate().is_ok();
+            assert_eq!(direct, ControlRequest::Speak(r).validate().is_ok());
+            direct
+        };
+        assert!(ok(speak("hello")));
+        assert!(ok(speak(&"é".repeat(MAX_SPEAK_CHARS))));
+        assert!(!ok(speak("")));
+        assert!(!ok(speak(" \n\t ")));
+        assert!(!ok(speak(&"é".repeat(MAX_SPEAK_CHARS + 1))));
+        for good in ["claude-code", "codex", "pi", "a", &"a".repeat(64), "agent-2"] {
+            assert!(ok(SpeakRequest { agent: Some(good.into()), ..speak("x") }), "{good}");
+        }
+        for bad in ["", "Codex", "claude code", "a_b", "é", &"a".repeat(65), "x;rm"] {
+            assert!(!ok(SpeakRequest { agent: Some(bad.into()), ..speak("x") }), "{bad}");
+        }
+        for good in ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", &"a".repeat(255)]
+        {
+            assert!(ok(SpeakRequest { target_app: Some(good.into()), ..speak("x") }), "{good}");
+        }
+        for bad in ["", "com.apple Terminal", "a\nb", "a\u{7}", "\t", &"a".repeat(256)] {
+            assert!(!ok(SpeakRequest { target_app: Some(bad.into()), ..speak("x") }), "{bad:?}");
+        }
+        let e = ControlRequest::Speak(speak("")).validate().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidParams);
     }
 
     #[test]

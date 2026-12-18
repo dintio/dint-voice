@@ -54,6 +54,12 @@ impl TextInserter for Keystrokes {
     }
 }
 
+/// Never presses anything: without target verification on these platforms, Return could land in
+/// another window and submit something else.
+pub(crate) fn press_enter(_target: &TargetApp) -> Result<()> {
+    Err(failed("pressing Return is only supported on macOS (the target window cannot be verified here)"))
+}
+
 pub(crate) fn focused_target() -> Option<TargetApp> {
     None
 }

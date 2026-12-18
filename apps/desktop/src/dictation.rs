@@ -264,6 +264,7 @@ fn prefs(state: &AppState) -> Prefs {
         audio_device: store.get_or_default(&keys::RECORDING_MIC_DEVICE),
         insert: true,
         voice_mode: None,
+        auto_stop: None,
     };
     let binding = store.get_or_default(&keys::DICTATION_SHORTCUT);
     let mode = match store.get_or_default(&keys::DICTATION_SHORTCUT_MODE) {
