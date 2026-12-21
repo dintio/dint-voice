@@ -1,8 +1,8 @@
-// Pick the dictation shortcut (preset, typed or recorded) and its hold/toggle
+// Pick the dictation shortcut (preset or recorded) and its hold/toggle
 // mode. Lives on the Dictations page, next to the history it fills.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { bindingFromKeyEvent } from "../api/shell";
+import { bindingFromKeyEvent, isModifierCode, modifierOnlyBinding } from "../api/shell";
 import { SETUP_CHANGED } from "./SpeechModelBanner";
 import { errorText } from "../utils";
 import type { DictationShortcut } from "./CaptureButtons";
@@ -64,15 +64,26 @@ export function DictationShortcutSetting({ shortcut }: { shortcut: DictationShor
 }
 
 /**
- * Preset dropdown plus a "Custom…" entry. Custom shows a text field: type a
- * binding (e.g. `ctrl+shift+d`, `right_ctrl`) or click Record and press it.
- * The backend validates the binding and reports errors.
+ * Preset dropdown plus a "Custom…" entry. Custom shows a read-only field that
+ * records the shortcut: click it (or Record) and press the keys. A key with
+ * modifiers (e.g. ctrl+shift+d) is saved on key down; modifiers pressed and
+ * released alone (e.g. Right Ctrl) are saved as a modifier-only shortcut.
+ * Typing text into the field is not possible. The backend validates the binding.
  */
 function ShortcutPicker({ value, onSave }: { value: string; onSave: (binding: string) => Promise<void> }) {
   const isPreset = SHORTCUTS.some((s) => s.value === value);
   const [custom, setCustom] = useState(!isPreset);
   const [draft, setDraft] = useState(isPreset ? "" : value);
   const [recording, setRecording] = useState(false);
+  // Physical modifier keys held during this recording (for modifier-only shortcuts).
+  const held = useRef(new Set<string>());
+  const pressed = useRef(new Set<string>());
+
+  const startRecording = () => {
+    held.current.clear();
+    pressed.current.clear();
+    setRecording(true);
+  };
 
   // Follow the saved value (e.g. after a save or a rejected binding).
   useEffect(() => {
@@ -88,12 +99,18 @@ function ShortcutPicker({ value, onSave }: { value: string; onSave: (binding: st
     void onSave(b);
   };
 
+  const record = (b: string) => {
+    setRecording(false);
+    setDraft(b);
+    commit(b);
+  };
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!recording) {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        commit(draft);
-      }
+      // Keep Tab for focus navigation; Enter/Space start recording; nothing else types.
+      if (e.key === "Tab") return;
+      e.preventDefault();
+      if (e.key === "Enter" || e.key === " ") startRecording();
       return;
     }
     e.preventDefault();
@@ -101,11 +118,24 @@ function ShortcutPicker({ value, onSave }: { value: string; onSave: (binding: st
       setRecording(false);
       return;
     }
+    if (isModifierCode(e.code)) {
+      held.current.add(e.code);
+      pressed.current.add(e.code);
+      return;
+    }
     const b = bindingFromKeyEvent(e);
-    if (b) {
-      setRecording(false);
-      setDraft(b);
-      commit(b);
+    if (b) record(b);
+  };
+
+  const onKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!recording || !isModifierCode(e.code)) return;
+    e.preventDefault();
+    held.current.delete(e.code);
+    // All modifiers released without another key: a modifier-only shortcut.
+    if (held.current.size === 0) {
+      const b = modifierOnlyBinding(pressed.current);
+      pressed.current.clear();
+      if (b) record(b);
     }
   };
 
@@ -137,22 +167,22 @@ function ShortcutPicker({ value, onSave }: { value: string; onSave: (binding: st
           <input
             className={recording ? "shell-shortcut-input recording" : "shell-shortcut-input"}
             value={recording ? "Press the shortcut…" : draft}
-            readOnly={recording}
-            placeholder="e.g. ctrl+shift+d"
+            readOnly
+            placeholder="Click to record"
             aria-label="Custom shortcut"
+            title="Click and press the shortcut"
             spellCheck={false}
-            onChange={(e) => setDraft(e.target.value)}
+            onClick={() => !recording && startRecording()}
             onKeyDown={onKeyDown}
-            onBlur={() => {
-              if (recording) setRecording(false);
-              else commit(draft);
-            }}
+            onKeyUp={onKeyUp}
+            onBlur={() => setRecording(false)}
           />
           <button
             className={`btn small ${recording ? "primary" : ""}`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => {
-              setRecording(!recording);
+              if (recording) setRecording(false);
+              else startRecording();
               (e.currentTarget.previousElementSibling as HTMLInputElement | null)?.focus();
             }}
           >

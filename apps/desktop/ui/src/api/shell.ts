@@ -68,6 +68,35 @@ export function followTheme(): () => void {
 
 const MODIFIER_KEYS: Record<string, string> = { Control: "ctrl", Alt: "alt", Shift: "shift", Meta: "cmd" };
 
+/** Physical modifier keys → side-specific binding names (see crates/shortcuts/src/binding.rs). */
+const SIDE_MODIFIERS: Record<string, string> = {
+  ControlLeft: "left_ctrl",
+  ControlRight: "right_ctrl",
+  AltLeft: "left_option",
+  AltRight: "right_option",
+  ShiftLeft: "left_shift",
+  ShiftRight: "right_shift",
+  MetaLeft: "left_command",
+  MetaRight: "right_command",
+};
+
+/** True for a physical modifier key (KeyboardEvent.code). */
+export const isModifierCode = (code: string) => code in SIDE_MODIFIERS;
+
+/**
+ * Binding for a modifier-only shortcut (e.g. press and release Right Option →
+ * "right_option"), from the physical modifier keys that were held together.
+ * Returns null when none of them is a modifier.
+ */
+export function modifierOnlyBinding(codes: Iterable<string>): string | null {
+  const order = Object.keys(SIDE_MODIFIERS);
+  const parts = [...new Set(codes)]
+    .filter(isModifierCode)
+    .sort((a, b) => order.indexOf(a) - order.indexOf(b))
+    .map((c) => SIDE_MODIFIERS[c]);
+  return parts.length ? parts.join("+") : null;
+}
+
 /**
  * Turn a keydown into a binding string like "ctrl+alt+d". Returns null while
  * only modifiers are held (the user is still composing the shortcut).
