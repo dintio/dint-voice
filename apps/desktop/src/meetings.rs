@@ -774,6 +774,7 @@ fn recover_all(app: &AppHandle) -> Result<(), String> {
     find_manifests_recursive(&state.dirs.audio(), 2, &mut manifests);
     find_manifests_recursive(&video_dir(&state), 2, &mut manifests);
     screen::sweep_mux_temps(&video_dir(&state), 2);
+    crate::share::sweep_old(app);
     for path in manifests {
         match dint_capture::recover_session(&path) {
             Ok(report) if report.was_interrupted => {
@@ -1187,6 +1188,7 @@ async fn delete_meeting(app: AppHandle, id: String) -> CmdResult<()> {
             let _ = std::fs::remove_file(dint_media::peaks::sidecar_path(&p));
         }
     }
+    crate::share::forget_all(&app);
     Ok(())
 }
 
@@ -1249,6 +1251,151 @@ async fn recover_meeting(app: AppHandle, id: String) -> CmdResult<()> {
         process_meeting(&app2, mid, &audio);
     });
     Ok(())
+}
+
+/// ffmpeg arguments: any audio → mono AAC in an M4A (pure; tested). Much
+/// smaller than WAV for Mail, Messages and AirDrop.
+pub(crate) fn m4a_args(input: &Path, out: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        dint_exec::path_arg(input),
+        "-vn".into(),
+        "-ac".into(),
+        "1".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "96k".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        dint_exec::path_arg(out),
+    ]
+}
+
+/// One shareable audio file of a meeting in a fresh staging folder: its
+/// tracks (microphone + system audio) mixed, as M4A when ffmpeg is there,
+/// otherwise as WAV. Returns the path and its extension.
+fn meeting_audio_file(app: &AppHandle, id: &str) -> CmdResult<(PathBuf, &'static str)> {
+    let mid = parse_meeting(id)?;
+    let state = app.state::<AppState>();
+    let m = state.store().meeting(mid)?.ok_or_else(|| CmdError::from("meeting not found"))?;
+    match m.status {
+        MeetingStatus::Recording => return Err("Stop the recording first".into()),
+        // Interrupted tracks may still have unrepaired WAV headers (0 frames).
+        MeetingStatus::Interrupted => return Err("Recover this meeting first.".into()),
+        _ => {}
+    }
+    let root = state.dirs.audio();
+    let tracks: Vec<PathBuf> = state
+        .store()
+        .audio_files(mid)?
+        .into_iter()
+        .filter_map(|a| crate::media::scoped_path(&root, &a.relative_path).ok())
+        .filter(|p| p.is_file())
+        .collect();
+    if tracks.is_empty() {
+        return Err("This meeting has no audio (it was deleted).".into());
+    }
+    let dir = crate::share::stage_dir(app)?;
+    let encoder = dint_exec::approve_from_path("ffmpeg", "ffmpeg", None).ok().map(|tool| {
+        move |wav: &Path, m4a: &Path| -> Result<(), String> {
+            let reg = dint_exec::ToolRegistry::new();
+            let tool_id = tool.id.clone();
+            reg.register(tool).map_err(|e| e.to_string())?;
+            dint_meetings::transcribe::run_ffmpeg(
+                &reg,
+                &tool_id,
+                &m4a_args(wav, m4a),
+                std::time::Duration::from_secs(1800),
+            )
+        }
+    });
+    Ok(mixed_audio_in(&dir, &crate::share::file_stem(&m.title), &tracks, encoder)?)
+}
+
+/// Mix `tracks` into `<dir>/<stem>.wav`, then encode it to `.m4a` with
+/// `encode` when given (fs; tested). Falls back to the WAV when encoding
+/// fails; removes `dir` when there is nothing usable.
+pub(crate) fn mixed_audio_in(
+    dir: &Path,
+    stem: &str,
+    tracks: &[PathBuf],
+    encode: Option<impl FnOnce(&Path, &Path) -> Result<(), String>>,
+) -> Result<(PathBuf, &'static str), String> {
+    let mix = dir.join(format!("{stem}.wav"));
+    let refs: Vec<&Path> = tracks.iter().map(PathBuf::as_path).collect();
+    let mixed = dint_media::wav::mix_to_wav(&refs, &mix, dint_media::SampleFormat::Int16)
+        .map_err(|e| format!("Could not mix the audio: {e}"))
+        .and_then(
+            |info| if info.frames == 0 { Err("This meeting's audio is empty.".to_owned()) } else { Ok(()) },
+        );
+    if let Err(e) = mixed {
+        let _ = std::fs::remove_dir_all(dir);
+        return Err(e);
+    }
+    let Some(encode) = encode else { return Ok((mix, "wav")) };
+    let m4a = dir.join(format!("{stem}.m4a"));
+    match encode(&mix, &m4a) {
+        Ok(()) if m4a.is_file() => {
+            let _ = std::fs::remove_file(&mix);
+            Ok((m4a, "m4a"))
+        }
+        r => {
+            tracing::warn!(error = ?r.err(), "m4a encode failed; using WAV");
+            let _ = std::fs::remove_file(&m4a);
+            Ok((mix, "wav"))
+        }
+    }
+}
+
+/// Save the meeting's audio (all tracks mixed) via a native save dialog;
+/// returns the saved path (`None` = cancelled).
+#[tauri::command]
+async fn save_meeting_audio(app: AppHandle, id: String) -> CmdResult<Option<String>> {
+    let a = app.clone();
+    let (file, ext) = tauri::async_runtime::spawn_blocking(move || meeting_audio_file(&a, &id))
+        .await
+        .map_err(CmdError::from)??;
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let r = crate::share::save_copy(&app, "Save meeting audio", file.clone(), name, ext).await;
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    r
+}
+
+/// Share the meeting's audio (all tracks mixed) with the macOS share sheet.
+#[tauri::command]
+async fn share_meeting_audio(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    anchor: crate::share::AnchorArg,
+) -> CmdResult<()> {
+    let a = app.clone();
+    let (file, _) = tauri::async_runtime::spawn_blocking(move || meeting_audio_file(&a, &id))
+        .await
+        .map_err(CmdError::from)??;
+    crate::share::show(window, vec![crate::share::ShareItem::File(file)], anchor).await
+}
+
+/// Share the meeting's transcript (and summary) as plain text.
+#[tauri::command]
+async fn share_meeting_transcript(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    anchor: crate::share::AnchorArg,
+) -> CmdResult<()> {
+    let doc = dint_meetings::export_doc(&app.state::<AppState>().store(), &id)?;
+    if doc.segments.is_empty() && doc.summary.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err("This meeting has no transcript yet.".into());
+    }
+    let text = dint_meetings::export::render(&doc, Format::Txt)?;
+    crate::share::show(window, vec![crate::share::ShareItem::Text(text)], anchor).await
 }
 
 /// Export via a native save dialog; returns the saved path (`None` = cancelled).
@@ -1367,12 +1514,95 @@ module_commands!(
     list_recordings,
     transcribe_recording,
     delete_recording_files,
+    save_recording,
+    share_recording,
+    save_meeting_audio,
+    share_meeting_audio,
+    share_meeting_transcript,
     open_screen_permission,
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_wav(path: &Path, samples: Vec<f32>) {
+        dint_media::wav::write_wav(
+            path,
+            &dint_media::AudioBuf::new(8000, samples),
+            dint_media::SampleFormat::Float32,
+        )
+        .unwrap();
+    }
+
+    type Encoder = fn(&Path, &Path) -> Result<(), String>;
+
+    #[test]
+    fn meeting_audio_is_mixed_then_encoded_or_kept_as_wav() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mic, sys) = (tmp.path().join("m-microphone.wav"), tmp.path().join("m-system.wav"));
+        write_test_wav(&mic, vec![0.25; 800]);
+        write_test_wav(&sys, vec![0.25; 1600]);
+        let tracks = vec![mic, sys];
+
+        // No ffmpeg: the mixed WAV, as long as the longest track.
+        let dir = tmp.path().join("a");
+        std::fs::create_dir(&dir).unwrap();
+        let (f, ext) = mixed_audio_in(&dir, "Standup", &tracks, None::<Encoder>).unwrap();
+        assert_eq!((f.file_name().unwrap().to_str().unwrap(), ext), ("Standup.wav", "wav"));
+        let m = dint_media::wav::read_wav(&f).unwrap();
+        assert_eq!(m.len(), 1600);
+        assert!((m.samples[0] - 0.5).abs() < 1e-3, "both tracks are in the mix");
+
+        // Encoder works: only the M4A is left.
+        let dir = tmp.path().join("b");
+        std::fs::create_dir(&dir).unwrap();
+        let enc: Encoder = |_, out| std::fs::write(out, b"m4a").map_err(|e| e.to_string());
+        let (f, ext) = mixed_audio_in(&dir, "Standup", &tracks, Some(enc)).unwrap();
+        assert_eq!((f.file_name().unwrap().to_str().unwrap(), ext), ("Standup.m4a", "m4a"));
+        assert!(!dir.join("Standup.wav").exists(), "the WAV is removed");
+
+        // Encoder fails (half-written output): fall back to the WAV, no leftover.
+        let dir = tmp.path().join("c");
+        std::fs::create_dir(&dir).unwrap();
+        let bad: Encoder = |_, out| {
+            std::fs::write(out, b"partial").unwrap();
+            Err("ffmpeg failed".into())
+        };
+        let (f, ext) = mixed_audio_in(&dir, "Standup", &tracks, Some(bad)).unwrap();
+        assert_eq!(ext, "wav");
+        assert!(f.is_file() && !dir.join("Standup.m4a").exists());
+    }
+
+    #[test]
+    fn empty_or_broken_meeting_audio_is_an_error_and_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty.wav");
+        write_test_wav(&empty, vec![]);
+        let dir = tmp.path().join("stage");
+        std::fs::create_dir(&dir).unwrap();
+        let e = mixed_audio_in(&dir, "x", &[empty], None::<Encoder>).unwrap_err();
+        assert!(e.contains("empty"), "{e}");
+        assert!(!dir.exists(), "stage removed");
+
+        let broken = tmp.path().join("broken.wav");
+        std::fs::write(&broken, b"not a wav").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let e = mixed_audio_in(&dir, "x", &[broken], None::<Encoder>).unwrap_err();
+        assert!(e.starts_with("Could not mix"), "{e}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn m4a_args_encode_mono_aac_and_guard_dashes() {
+        let a = m4a_args(Path::new("-mix.wav"), Path::new("/s/Meeting.m4a"));
+        let s: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
+        let pos = |x: &str| s.iter().position(|a| a == x).unwrap();
+        assert_eq!(s[pos("-c:a") + 1], "aac");
+        assert_eq!(s[pos("-ac") + 1], "1");
+        assert!(s.contains(&Path::new(".").join("-mix.wav").to_string_lossy().into_owned()));
+        assert_eq!(s.last().unwrap(), "/s/Meeting.m4a");
+    }
     use dint_store::TrackKind;
 
     #[test]

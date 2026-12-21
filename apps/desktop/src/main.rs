@@ -44,6 +44,7 @@ mod ops;
 mod plugins;
 mod recording;
 mod settings_sync;
+mod share;
 mod state;
 mod sync;
 mod tray;
@@ -184,6 +185,7 @@ const HANDLERS: &[(Names, Handler)] = &[
     (sync::COMMANDS, sync::handler),
     (onboarding::COMMANDS, onboarding::handler),
     (local_ai::COMMANDS, local_ai::handler),
+    (share::COMMANDS, share::handler),
 ];
 
 #[cfg(test)]
