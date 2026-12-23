@@ -132,7 +132,7 @@ fn config() -> Config {
 /// `types.ts`: command arguments/results and event payloads.
 fn types_ts() -> String {
     use crate::{
-        ai, commands, control, dictation, local_ai, media, meetings, onboarding, ops, sync, windows,
+        agents, ai, commands, control, dictation, local_ai, media, meetings, onboarding, ops, sync, windows,
     };
     let cfg = config();
     let mut d = Decls::default();
@@ -157,6 +157,7 @@ fn types_ts() -> String {
         meetings::screen::RecordingDto, meetings::screen::PickedRegionDto,
         meetings::screen::camera::CameraStatusDto,
         local_ai::LocalModelsDto, local_ai::LocalDownloadProgress, local_ai::FoundModelsDto,
+        agents::AgentVoiceDto, agents::AgentHookDto,
     );
     let mut s = String::from(HEADER);
     for decl in d.out.values() {

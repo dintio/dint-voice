@@ -88,6 +88,24 @@ dint-agents serve --listen 100.92.1.2:8737 --root ~/Documents/development
 Open the printed link on the phone (Safari/Chrome; add it to the home screen). Hold the button to
 talk; replies are spoken.
 
+## Agent voice in the desktop app
+
+The desktop app itself speaks for the agents and can listen for a reply (Settings → Agents):
+
+* **Hooks run the app binary**: `<Dint Voice> --agent-hook claude|codex|pi`. Claude Code `Stop` /
+  `Notification` hooks, Codex `notify`, and a pi extension (`~/.pi/agent/extensions/dint-voice.ts`,
+  also loaded by Sevi Desktop, which runs pi from `~/.pi/agent`). Hook mode never starts the UI or
+  takes the instance lock; it forwards one short line over the control socket (`speak`) and exits 0
+  within 3 s. Installers back up the original once (`.bak`), write atomically, keep symlinks and
+  permissions, and refuse to replace another tool's Codex `notify`.
+* **Any other harness** (Antigravity, scripts): `dint speak [--stdin] [--listen] [--agent] "text"`.
+  Gated by "control from scripts" and `agents.voice.enabled`; at most 3 lines queued.
+* **Listening for a reply** (`agents.voice.listen`, off by default): only on macOS, only when the
+  agent's app and window are still in front and nothing records. The reply is a normal dictation
+  started with per-session `StartOptions` (auto-stop after silence, cancel without speech, at most
+  60 s). **Sending** (`agents.voice.submit`, off by default) presses Return only after the reply
+  was typed, and only in the same app and window.
+
 ## Next
 
 1. Desktop app: run the `Bridge` in-process, a Settings page (pair with QR, devices, roots), and use

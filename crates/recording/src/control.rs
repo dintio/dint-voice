@@ -258,6 +258,22 @@ impl RecordingControl {
         }
     }
 
+    /// Start a dictation through `start` instead of [`DictationPort::start`]
+    /// (a caller with per-session options, e.g. a hands-free reply), under the
+    /// same start lock and recording check as [`Self::start`].
+    pub fn start_dictation_with(
+        &self,
+        start: impl FnOnce() -> Result<(), RecordingError>,
+    ) -> Result<(), RecordingError> {
+        let _g = lock(&self.inner.start_lock);
+        if let Some(e) = self.dictation_blocked() {
+            return Err(e);
+        }
+        start()?;
+        self.notify();
+        Ok(())
+    }
+
     /// Start a recording through `start` (screen and camera bring their own
     /// parameters). `start` gets the dictation check to pass on to
     /// [`crate::RecordingController::start_with`].

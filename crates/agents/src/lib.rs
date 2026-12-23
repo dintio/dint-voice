@@ -12,6 +12,8 @@
 //! * [`voice`]: what to speak, spoken commands, system TTS.
 //! * [`server`] + [`devices`]: the token-guarded API and web client for the phone.
 //! * [`hooks`]: speak when Claude Code / Codex need you, through their own hooks.
+//! * [`harness`]: the desktop app's agent-voice hooks (`<app> --agent-hook <agent>`) for Claude
+//!   Code, Codex and pi: what to say, and installing/removing the hooks.
 
 pub mod acp;
 pub mod bridge;
@@ -21,6 +23,8 @@ pub mod codec;
 pub mod codex;
 pub mod devices;
 pub mod doctor;
+mod files;
+pub mod harness;
 pub mod hooks;
 pub mod model;
 pub mod server;

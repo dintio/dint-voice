@@ -8,7 +8,7 @@ use std::time::Duration;
 use dint_ipc::api::fake::FakeApi;
 use dint_ipc::{
     ControlRequest, ControlResponse, ErrorKind, InstanceGuard, IpcClient, IpcError, RecordMode, ServerConfig,
-    ServerHandle, SessionState,
+    ServerHandle, SessionState, SpeakRequest,
 };
 use interprocess::local_socket::Stream;
 use interprocess::local_socket::traits::Stream as _;
@@ -64,6 +64,13 @@ fn round_trip_through_a_real_socket() {
     let err = client.call(ControlRequest::Search { query: "secret".into(), limit: 5 }, T).unwrap_err();
     assert_eq!(err.remote_kind(), Some(ErrorKind::Disabled));
     client.call(ControlRequest::Forward { argv: vec![], cwd: Some(dir.path().to_path_buf()) }, T).unwrap();
+    let speak = SpeakRequest {
+        text: "Done.".into(),
+        agent: Some("codex".into()),
+        listen: true,
+        target_app: Some("com.apple.Terminal".into()),
+    };
+    assert_eq!(client.call(ControlRequest::Speak(speak), T).unwrap(), ControlResponse::Ok);
 
     assert_eq!(
         api.calls(),
@@ -76,7 +83,8 @@ fn round_trip_through_a_real_socket() {
             "open:record/stop",
             "search",
             "search",
-            "show"
+            "show",
+            "speak:codex:true"
         ]
     );
     handle.shutdown();

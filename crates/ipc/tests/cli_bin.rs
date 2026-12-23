@@ -52,3 +52,34 @@ fn cli_binary_talks_to_the_running_app() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(api.calls(), ["start:meeting", "status", "start:dictation"]);
 }
+
+#[test]
+fn cli_binary_speaks_from_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_handle, api) = serve(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dint"))
+        .args(["speak", "--stdin", "--agent", "pi", "--listen"])
+        .env("DINT_VOICE_DATA_DIR", dir.path())
+        .env("__CFBundleIdentifier", "com.apple.Terminal")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"All tests pass.\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(api.calls(), ["speak:pi:true"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dint"))
+        .args(["speak", "--stdin"])
+        .env("DINT_VOICE_DATA_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "empty stdin is a usage error");
+    assert_eq!(api.calls().len(), 1);
+}

@@ -6,7 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dint_core::{InsertMethod, Track};
-use dint_dictation::{DictationConfig, Dictator, Error, ShortcutController, ShortcutMode, Status};
+use dint_dictation::{
+    AutoStop, DictationConfig, Dictator, Error, ShortcutController, ShortcutMode, StartOptions, Status,
+};
 use dint_plugin::{
     AudioChunk, AudioDevice, AudioSink, AudioSource, AudioStream, CommandAction, Event, EventKind,
     EventSubscriber, ModelInfo, Permission as P, Plugin, PluginError, PluginManifest, Registrar, Registry,
@@ -25,6 +27,22 @@ struct FakeMic {
     fail: bool,
     /// Slow device: `open` waits for a message (or 5 s).
     gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// Scripted signal instead of the constant 0.5: each `(ms, amplitude)`
+    /// for that much audio, then 0.0 forever.
+    script: Option<Vec<(u64, f32)>>,
+}
+
+/// Amplitude of the 10 ms chunk number `n` of a scripted signal.
+fn scripted_amplitude(script: &[(u64, f32)], n: u64) -> f32 {
+    let at_ms = n * 10;
+    let mut end = 0;
+    for &(ms, amp) in script {
+        end += ms;
+        if at_ms < end {
+            return amp;
+        }
+    }
+    0.0
 }
 
 struct MicStream {
@@ -65,10 +83,14 @@ impl AudioSource for FakeMic {
         self.open.store(true, Ordering::SeqCst);
         let running = Arc::new(AtomicBool::new(true));
         let r = running.clone();
-        let chunk = vec![0.5f32; rate as usize / 100];
+        let len = rate as usize / 100;
+        let script = self.script.clone();
         let thread = thread::spawn(move || {
+            let mut n = 0u64;
             while r.load(Ordering::SeqCst) {
-                sink(&chunk);
+                let amp = script.as_deref().map_or(0.5, |s| scripted_amplitude(s, n));
+                sink(&vec![amp; len]);
+                n += 1;
                 thread::sleep(Duration::from_millis(5));
             }
         });
@@ -784,4 +806,154 @@ fn voice_mode_processors_and_cleanup_toggle() {
     let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
     assert_eq!(dictation.final_text, "Beste jan tot morgen!");
     assert!(probe.lock_free.lock().unwrap().is_empty(), "LLM not called");
+}
+
+// ---------- hands-free auto-stop ----------
+
+fn with_auto_stop(h: &Harness, auto_stop: AutoStop) {
+    h.dictator.set_config(DictationConfig { auto_stop: Some(auto_stop), ..h.dictator.config() });
+}
+
+fn count_inserted(h: &Harness) -> usize {
+    h.statuses().iter().filter(|s| matches!(s, Status::Inserted { .. })).count()
+}
+
+#[test]
+fn auto_stop_after_silence_inserts() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let mic = FakeMic { script: Some(vec![(300, 0.5)]), ..Default::default() };
+    let h = harness(engine("hallo wereld"), mic, vec![ins.clone()], false);
+    with_auto_stop(&h, AutoStop { silence_ms: 200, no_speech_ms: 2000, threshold: 0.01, max_ms: 60_000 });
+    h.dictator.start().unwrap();
+    // Never stopped by hand.
+    let Status::Inserted { dictation } = h.wait_done() else { panic!("{:?}", h.statuses()) };
+    assert_eq!(dictation.raw_text, "hallo wereld");
+    assert_eq!(ins.text(), "Hallo wereld!");
+    assert!(h.statuses().contains(&Status::Transcribing), "stopped like Dictator::stop");
+    assert!(!h.dictator.is_recording());
+    assert!(!h.mic.open.load(Ordering::SeqCst), "audio closed");
+    assert_eq!(h.finished_events(), 1);
+}
+
+#[test]
+fn auto_stop_without_speech_cancels() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let mic = FakeMic { script: Some(vec![]), ..Default::default() };
+    let h = harness(engine("hallo wereld"), mic, vec![ins.clone()], false);
+    with_auto_stop(&h, AutoStop { silence_ms: 200, no_speech_ms: 300, threshold: 0.01, max_ms: 60_000 });
+    h.dictator.start().unwrap();
+    assert_eq!(h.wait_done(), Status::Idle);
+    assert_eq!(ins.calls.load(Ordering::SeqCst), 0, "nothing inserted");
+    assert_eq!(h.engine.transcribed.load(Ordering::SeqCst), 0, "not transcribed");
+    assert_eq!(h.finished_events(), 0);
+    assert!(!h.statuses().contains(&Status::Transcribing), "cancelled, not stopped");
+    assert!(!h.dictator.is_recording() && !h.dictator.is_busy());
+    assert!(!h.mic.open.load(Ordering::SeqCst), "audio closed");
+}
+
+#[test]
+fn manual_stop_still_works_with_auto_stop() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("met de hand"), FakeMic::default(), vec![ins.clone()], false);
+    with_auto_stop(&h, AutoStop { silence_ms: 200, no_speech_ms: 300, threshold: 0.01, max_ms: 60_000 });
+    h.record(150);
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    // Give a stray watcher time to (wrongly) act again.
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(count_inserted(&h), 1, "{:?}", h.statuses());
+    assert_eq!(h.finished_events(), 1);
+    assert_eq!(ins.text(), "Met de hand!");
+    assert_eq!(h.engine.transcribed.load(Ordering::SeqCst), 1);
+    assert!(!h.dictator.is_busy());
+}
+
+#[test]
+fn manual_cancel_with_auto_stop_ends_once() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let mic = FakeMic { script: Some(vec![]), ..Default::default() };
+    let h = harness(engine("x"), mic, vec![ins.clone()], false);
+    with_auto_stop(&h, AutoStop { silence_ms: 200, no_speech_ms: 300, threshold: 0.01, max_ms: 60_000 });
+    h.dictator.start().unwrap();
+    h.dictator.cancel();
+    assert_eq!(h.wait_done(), Status::Idle);
+    // The no-speech deadline passes; the watcher must not touch a new session.
+    h.statuses.0.lock().unwrap().clear();
+    h.dictator.set_config(DictationConfig { auto_stop: None, ..h.dictator.config() });
+    h.dictator.start().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(h.dictator.is_recording(), "new session untouched: {:?}", h.statuses());
+    h.dictator.cancel();
+    assert_eq!(h.wait_done(), Status::Idle);
+    assert_eq!(h.statuses().iter().filter(|s| **s == Status::Idle).count(), 1);
+}
+
+#[test]
+fn auto_stop_caps_a_reply_that_never_goes_quiet() {
+    // Steady noise above the threshold never reads as silence: `max_ms` ends it.
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("lawaai"), FakeMic::default(), vec![ins.clone()], false);
+    with_auto_stop(&h, AutoStop { silence_ms: 200, no_speech_ms: 300, threshold: 0.01, max_ms: 400 });
+    h.dictator.start().unwrap();
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }), "{:?}", h.statuses());
+    assert!(!h.dictator.is_recording());
+    assert_eq!(h.finished_events(), 1);
+}
+
+fn reply_options(done: &Arc<Mutex<Vec<Status>>>) -> StartOptions {
+    let d = done.clone();
+    StartOptions {
+        auto_stop: Some(AutoStop { silence_ms: 200, no_speech_ms: 2000, threshold: 0.01, max_ms: 60_000 }),
+        on_done: Some(Box::new(move |s: &Status| d.lock().unwrap().push(s.clone()))),
+    }
+}
+
+#[test]
+fn start_options_belong_to_their_session_only() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let mic = FakeMic { script: Some(vec![(300, 0.5)]), ..Default::default() };
+    let h = harness(engine("ja push maar"), mic, vec![ins.clone()], false);
+    let done: Arc<Mutex<Vec<Status>>> = Arc::default();
+    h.dictator.start_with(reply_options(&done)).unwrap();
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }), "{:?}", h.statuses());
+    // `on_done` saw this session's final status, exactly once.
+    let seen = done.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(matches!(&seen[0], Status::Inserted { dictation } if dictation.raw_text == "ja push maar"));
+
+    // The next (manual) session has no auto-stop and no callback.
+    h.statuses.0.lock().unwrap().clear();
+    h.dictator.start().unwrap();
+    thread::sleep(Duration::from_millis(600));
+    assert!(h.dictator.is_recording(), "manual session keeps recording: {:?}", h.statuses());
+    h.dictator.stop();
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert_eq!(done.lock().unwrap().len(), 1, "callback not reused");
+}
+
+#[test]
+fn refused_start_drops_its_options() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("x"), FakeMic::default(), vec![ins.clone()], false);
+    h.dictator.start().unwrap();
+    let done: Arc<Mutex<Vec<Status>>> = Arc::default();
+    assert_eq!(h.dictator.start_with(reply_options(&done)).unwrap_err(), Error::Busy);
+    thread::sleep(Duration::from_millis(60));
+    h.dictator.stop();
+    assert!(matches!(h.wait_done(), Status::Inserted { .. }));
+    assert!(done.lock().unwrap().is_empty(), "a refused start never reports");
+}
+
+#[test]
+fn cancelled_reply_reports_idle_to_its_callback() {
+    let ins = FakeInserter::new(InsertMethod::Accessibility, false);
+    let h = harness(engine("x"), FakeMic::default(), vec![ins.clone()], false);
+    let done: Arc<Mutex<Vec<Status>>> = Arc::default();
+    h.dictator.start_with(reply_options(&done)).unwrap();
+    h.dictator.cancel();
+    assert_eq!(h.wait_done(), Status::Idle);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while done.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*done.lock().unwrap(), vec![Status::Idle]);
 }

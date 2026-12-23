@@ -7,14 +7,19 @@
 //! dint transcribe <file> [--language nl] [--headless]
 //! dint export <id> [--format md|txt|srt|vtt|json] [--out FILE]
 //! dint search <query> [--limit 20] [--json]
+//! dint speak [TEXT]... [--stdin] [--listen] [--agent NAME] [--target-app ID]
 //! ```
+//!
+//! `speak` is meant for coding-agent hooks: it asks the app to read a line aloud and, with
+//! `--listen`, to record a spoken reply and type it into the terminal (`--target-app`, by
+//! default the app that started the hook, from `__CFBundleIdentifier` on macOS).
 //!
 //! Exit codes: 0 ok · 1 other error · 2 usage error · 3 Dint Voice is not running ·
 //! 4 permission missing · 5 busy · 6 disabled in settings.
 //! Errors go to stderr and never contain transcript text.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,11 +30,15 @@ use uuid::Uuid;
 use crate::client::{DEFAULT_TIMEOUT, IpcClient, IpcError};
 use crate::protocol::{
     ControlRequest, ControlResponse, DEFAULT_SEARCH_LIMIT, ErrorKind, ExportFormat, ItemKind,
-    MAX_SEARCH_LIMIT, RecordMode,
+    MAX_SEARCH_LIMIT, MAX_SPEAK_CHARS, RecordMode, SpeakRequest, is_app_id,
 };
 
 /// Version of the `--json` output format (`"v"` field).
 pub const JSON_OUTPUT_VERSION: u32 = 1;
+/// Most bytes `dint speak --stdin` reads; the text is then cut to [`MAX_SPEAK_CHARS`].
+pub const MAX_STDIN_BYTES: usize = 64 * 1024;
+/// Environment variable macOS sets to the bundle id of the app that started the process.
+const BUNDLE_ID_ENV: &str = "__CFBundleIdentifier";
 
 /// Process exit codes.
 pub mod exit {
@@ -121,6 +130,25 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Read a line aloud (for coding-agent hooks), optionally listening for a spoken reply.
+    Speak {
+        /// Text to speak (joined with spaces).
+        #[arg(conflicts_with = "stdin")]
+        text: Vec<String>,
+        /// Read the text from stdin instead.
+        #[arg(long)]
+        stdin: bool,
+        /// Afterwards, record a reply and type it into the target app.
+        #[arg(long)]
+        listen: bool,
+        /// Name of the agent harness (`claude-code`, `codex`, `pi`, ...).
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
+        /// Bundle id of the app to type the reply into (default with --listen: the app that
+        /// started this process, from `__CFBundleIdentifier`).
+        #[arg(long, value_name = "ID")]
+        target_app: Option<String>,
+    },
 }
 
 /// `--json` flag.
@@ -132,6 +160,35 @@ pub struct JsonFlag {
 }
 
 impl Command {
+    /// Reads what the command needs from outside the arguments and checks it, so that
+    /// [`Command::to_request`] stays pure: for `speak`, the text from `stdin` (with
+    /// `--stdin`) and the target app from `env` (with `--listen`). Other commands are
+    /// returned unchanged. An error is a usage error (message without the text).
+    pub fn resolve(self, stdin: impl Read, env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let Self::Speak { text, stdin: from_stdin, listen, agent, target_app } = self else {
+            return Ok(self);
+        };
+        let text = if from_stdin {
+            let mut buf = Vec::new();
+            stdin
+                .take(MAX_STDIN_BYTES as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("could not read stdin: {e}"))?;
+            truncate_chars(String::from_utf8_lossy(&buf).trim(), MAX_SPEAK_CHARS).to_owned()
+        } else {
+            text.join(" ").trim().to_owned()
+        };
+        if text.is_empty() {
+            return Err("nothing to speak: pass the text as arguments or use --stdin".into());
+        }
+        let target_app =
+            target_app.or_else(|| listen.then(|| env(BUNDLE_ID_ENV)).flatten().filter(|id| is_app_id(id)));
+        let req = SpeakRequest { text, agent, listen, target_app };
+        req.validate().map_err(|e| e.message)?;
+        let SpeakRequest { text, agent, listen, target_app } = req;
+        Ok(Self::Speak { text: vec![text], stdin: false, listen, agent, target_app })
+    }
+
     /// The request for this command. Relative paths are resolved against `cwd`.
     pub fn to_request(&self, cwd: &Path) -> ControlRequest {
         let abs = |p: &Path| if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
@@ -157,6 +214,12 @@ impl Command {
             Self::Search { query, limit, .. } => {
                 ControlRequest::Search { query: query.clone(), limit: *limit }
             }
+            Self::Speak { text, listen, agent, target_app, .. } => ControlRequest::Speak(SpeakRequest {
+                text: text.join(" "),
+                agent: agent.clone(),
+                listen: *listen,
+                target_app: target_app.clone(),
+            }),
         }
     }
 
@@ -184,6 +247,11 @@ impl ControlClient for IpcClient {
     fn call(&self, req: ControlRequest, timeout: Duration) -> Result<ControlResponse, IpcError> {
         IpcClient::call(self, req, timeout)
     }
+}
+
+/// The first `max` characters of `s` (cut at a char boundary).
+fn truncate_chars(s: &str, max: usize) -> &str {
+    s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
 }
 
 /// Exit code for an error.
@@ -224,10 +292,44 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    match parse(args, out, err) {
-        Ok(cli) => execute(&cli.command, client, out, err),
+    let env = |k: &str| std::env::var(k).ok();
+    run_cli_with_io(args, client, &mut io::stdin().lock(), &env, out, err)
+}
+
+/// [`run_cli_with`] with explicit stdin and environment (read by [`Command::resolve`]).
+pub fn run_cli_with_io<I, T>(
+    args: I,
+    client: &dyn ControlClient,
+    stdin: &mut dyn Read,
+    env: &dyn Fn(&str) -> Option<String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match parse(args, out, err) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    match resolve(cli.command, stdin, env, err) {
+        Ok(command) => execute(&command, client, out, err),
         Err(code) => code,
     }
+}
+
+/// [`Command::resolve`], printing a usage error.
+fn resolve(
+    command: Command,
+    stdin: &mut dyn Read,
+    env: &dyn Fn(&str) -> Option<String>,
+    err: &mut dyn Write,
+) -> Result<Command, i32> {
+    command.resolve(stdin, env).map_err(|e| {
+        let _ = writeln!(err, "error: {e}");
+        exit::USAGE
+    })
 }
 
 /// Parses arguments; on `--help` / `--version` / usage errors prints and returns the exit code.
@@ -256,10 +358,22 @@ pub fn execute(
     err: &mut dyn Write,
 ) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let response = match client.call(command.to_request(&cwd), command.timeout()) {
+    let request = command.to_request(&cwd);
+    let method = request.method();
+    let response = match client.call(request, command.timeout()) {
         Ok(r) => r,
         Err(e) => {
             let code = exit_code(&e);
+            // An older app does not know a newer method.
+            let e = match e {
+                IpcError::Remote(r) if r.kind == ErrorKind::MethodNotFound => {
+                    IpcError::Remote(crate::protocol::ControlError::new(
+                        r.kind,
+                        format!("this Dint Voice version does not support `{method}`; update the app"),
+                    ))
+                }
+                e => e,
+            };
             if command.json() {
                 let kind = e.remote_kind();
                 let _ = writeln!(
@@ -364,8 +478,13 @@ where
         let _ = writeln!(err, "could not determine the data directory; use --data-dir");
         return exit::ERROR;
     };
+    let env = |k: &str| std::env::var(k).ok();
+    let command = match resolve(cli.command, &mut io::stdin().lock(), &env, &mut err) {
+        Ok(command) => command,
+        Err(code) => return code,
+    };
     let client = IpcClient::for_data_dir(&data_dir);
-    execute(&cli.command, &client, &mut out, &mut err)
+    execute(&command, &client, &mut out, &mut err)
 }
 
 #[cfg(test)]
@@ -373,7 +492,10 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::protocol::{ControlError, ExportOutcome, SearchHit, SessionState, StatusInfo, Transcription};
+    use crate::protocol::{
+        ControlError, ExportOutcome, MAX_SPEAK_CHARS, SearchHit, SessionState, SpeakRequest, StatusInfo,
+        Transcription,
+    };
 
     /// Records requests and replays a canned answer.
     struct FakeClient {
@@ -589,6 +711,123 @@ mod tests {
                 assert!(out.is_empty());
             }
         }
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    /// Parses and resolves `dint speak …` with the given stdin and environment.
+    fn speak_req(
+        args: &[&str],
+        stdin: &[u8],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<ControlRequest, String> {
+        let mut argv = vec!["dint", "speak"];
+        argv.extend_from_slice(args);
+        let cmd = Cli::try_parse_from(argv).unwrap().command.resolve(stdin, env)?;
+        Ok(cmd.to_request(Path::new("/work")))
+    }
+
+    fn spoken(text: &str) -> SpeakRequest {
+        SpeakRequest { text: text.into(), agent: None, listen: false, target_app: None }
+    }
+
+    #[test]
+    fn speak_arguments() {
+        assert_eq!(
+            speak_req(&["hello", "world", "--listen", "--agent", "codex"], b"", no_env).unwrap(),
+            ControlRequest::Speak(SpeakRequest {
+                agent: Some("codex".into()),
+                listen: true,
+                ..spoken("hello world")
+            })
+        );
+        assert_eq!(
+            speak_req(&["Klaar.", "--target-app", "com.googlecode.iterm2"], b"", no_env).unwrap(),
+            ControlRequest::Speak(SpeakRequest {
+                target_app: Some("com.googlecode.iterm2".into()),
+                ..spoken("Klaar.")
+            })
+        );
+        // Arguments alone never read stdin.
+        assert_eq!(speak_req(&["hi"], b"ignored", no_env).unwrap(), ControlRequest::Speak(spoken("hi")));
+    }
+
+    #[test]
+    fn speak_reads_stdin() {
+        assert_eq!(
+            speak_req(&["--stdin", "--agent", "claude-code"], b"  Tests are green.\n", no_env).unwrap(),
+            ControlRequest::Speak(SpeakRequest {
+                agent: Some("claude-code".into()),
+                ..spoken("Tests are green.")
+            })
+        );
+        // Long input is cut to MAX_SPEAK_CHARS characters at a char boundary.
+        let long = "é".repeat(MAX_STDIN_BYTES);
+        let ControlRequest::Speak(req) = speak_req(&["--stdin"], long.as_bytes(), no_env).unwrap() else {
+            panic!()
+        };
+        assert_eq!(req.text.chars().count(), MAX_SPEAK_CHARS);
+        assert!(req.text.chars().all(|c| c == 'é'));
+        assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn speak_listen_fills_target_app_from_env() {
+        let env = |k: &str| (k == "__CFBundleIdentifier").then(|| "com.apple.Terminal".to_owned());
+        let target = |args: &[&str], env: &dyn Fn(&str) -> Option<String>| match speak_req(args, b"", env) {
+            Ok(ControlRequest::Speak(r)) => r.target_app,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(target(&["x", "--listen"], &env).as_deref(), Some("com.apple.Terminal"));
+        // Not without --listen, and an explicit --target-app wins.
+        assert_eq!(target(&["x"], &env), None);
+        assert_eq!(
+            target(&["x", "--listen", "--target-app", "dev.zed.Zed"], &env).as_deref(),
+            Some("dev.zed.Zed")
+        );
+        // Invalid or missing values are ignored.
+        assert_eq!(target(&["x", "--listen"], &|_| Some("bad value".into())), None);
+        assert_eq!(target(&["x", "--listen"], &|_| Some(String::new())), None);
+        assert_eq!(target(&["x", "--listen"], &no_env), None);
+    }
+
+    #[test]
+    fn speak_usage_errors_exit_2_without_calling() {
+        for (args, stdin) in [
+            (&["speak"][..], &b""[..]),
+            (&["speak", "  "], b""),
+            (&["speak", "--stdin"], b" \n "),
+            (&["speak", "--stdin", "text"], b"x"),
+            (&["speak", "x", "--agent", "Bad Agent"], b""),
+            (&["speak", "x", "--target-app", "a b"], b""),
+            (&["speak", &"x".repeat(MAX_SPEAK_CHARS + 1)], b""),
+        ] {
+            let client = FakeClient::new(Ok(ControlResponse::Ok));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut argv = vec!["dint"];
+            argv.extend_from_slice(args);
+            let code = run_cli_with_io(argv, &client, &mut &stdin[..], &no_env, &mut out, &mut err);
+            assert_eq!(code, exit::USAGE, "{args:?}");
+            assert!(!err.is_empty(), "{args:?}");
+            assert!(client.seen.borrow().is_empty(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn speak_runs_quietly() {
+        let (code, out, err, seen) = run(&["speak", "hi"], Ok(ControlResponse::Ok));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+        assert_eq!(seen, [ControlRequest::Speak(spoken("hi"))]);
+    }
+
+    #[test]
+    fn speak_on_an_older_app_says_update() {
+        let old = ControlError::new(ErrorKind::MethodNotFound, "unknown method");
+        let (code, _, err, _) = run(&["speak", "hi"], Err(old.into()));
+        assert_eq!(code, exit::ERROR);
+        assert_eq!(err.trim(), "this Dint Voice version does not support `speak`; update the app");
     }
 
     #[test]

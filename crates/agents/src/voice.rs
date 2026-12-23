@@ -5,8 +5,8 @@
 //!   and errors.
 //! * [`parse_command`]: a short spoken utterance → a bridge command ("approve", "stop",
 //!   "switch to Codex"); anything else is a prompt for the agent.
-//! * [`Speaker`]: text-to-speech on the computer (`say` on macOS, `spd-say` on Linux), for the
-//!   hooks and the CLI. The phone speaks the same lines with its own TTS.
+//! * [`Speaker`]: text-to-speech on the computer (`say` on macOS, `spd-say` on Linux,
+//!   `System.Speech` on Windows), for the hooks, the CLI and the desktop app's agent voice. The phone speaks the same lines with its own TTS.
 
 use std::ffi::OsString;
 
@@ -30,15 +30,7 @@ pub fn speakable(agent: AgentKind, event: &AgentEvent, last_message: Option<&str
                 _ => format!("{name} wants to {}. Approve?", lower_first(&what)),
             })
         }
-        AgentEvent::TurnEnded(TurnOutcome::Completed) => {
-            match last_message.map(summary).filter(|s| !s.is_empty()) {
-                Some(s) if ends_with_question(last_message.unwrap_or_default()) => {
-                    Some(format!("{name} asks: {s}"))
-                }
-                Some(s) => Some(format!("{name} is done. {s}")),
-                None => Some(format!("{name} is done.")),
-            }
-        }
+        AgentEvent::TurnEnded(TurnOutcome::Completed) => Some(turn_end_line(name, last_message)),
         AgentEvent::TurnEnded(TurnOutcome::Failed { message }) => {
             Some(format!("{name} stopped with an error: {}", summary(message)))
         }
@@ -46,6 +38,16 @@ pub fn speakable(agent: AgentKind, event: &AgentEvent, last_message: Option<&str
             Some(format!("{name}: {}", summary(message)))
         }
         _ => None,
+    }
+}
+
+/// The line for the end of a turn: `"<name> asks: …"` when the agent's last message ends with a
+/// question, `"<name> is done. <summary>"` otherwise, `"<name> is done."` without a message.
+pub fn turn_end_line(name: &str, last_message: Option<&str>) -> String {
+    match last_message.map(summary).filter(|s| !s.is_empty()) {
+        Some(s) if ends_with_question(last_message.unwrap_or_default()) => format!("{name} asks: {s}"),
+        Some(s) => format!("{name} is done. {s}"),
+        None => format!("{name} is done."),
     }
 }
 
@@ -275,38 +277,138 @@ pub trait Speaker: Send + Sync {
     fn speak(&self, text: &str) -> Result<(), String>;
 }
 
-/// The system voice: `say` (macOS) or `spd-say --wait` (Linux, speech-dispatcher), started through
-/// `dint-exec` (checked binary, clean environment, no shell).
+/// The system voice, started through `dint-exec` (checked binary, clean environment, no shell):
+/// `say` (macOS), `spd-say --wait` (Linux, speech-dispatcher) or Windows' own speech synthesizer
+/// (`System.Speech` through `powershell.exe`).
 pub struct SystemSpeaker {
     tool: dint_exec::ApprovedTool,
+    engine: Engine,
     voice: Option<String>,
+    rate: Option<f64>,
+}
+
+/// Environment variable that carries the text to the Windows speech script (never part of the script).
+const TTS_TEXT_ENV: &str = "DINT_TTS_TEXT";
+/// Environment variable that carries the voice name to the Windows speech script.
+const TTS_VOICE_ENV: &str = "DINT_TTS_VOICE";
+
+/// Which speech command a [`SystemSpeaker`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// macOS `say`.
+    Say,
+    /// speech-dispatcher's `spd-say`.
+    SpdSay,
+    /// `powershell.exe` with `System.Speech` (Windows).
+    Sapi,
 }
 
 impl SystemSpeaker {
     /// Finds the system speech command; `None` when there is none.
     pub fn find(voice: Option<String>) -> Option<Self> {
-        let name = if cfg!(target_os = "macos") { "say" } else { "spd-say" };
-        let tool = dint_exec::approve_from_path("tts", name, None).ok()?;
-        Some(Self { tool, voice })
+        let (name, engine) = if cfg!(target_os = "macos") {
+            ("say", Engine::Say)
+        } else if cfg!(windows) {
+            ("powershell.exe", Engine::Sapi)
+        } else {
+            ("spd-say", Engine::SpdSay)
+        };
+        let tool = dint_exec::approve_from_path("tts", name, None)
+            .ok()?
+            // the text and voice reach the Windows script only through these variables
+            .with_env_settable(&[TTS_TEXT_ENV, TTS_VOICE_ENV]);
+        Some(Self { tool, engine, voice, rate: None })
     }
+
+    /// Speaking rate: 1.0 is normal, 1.5 half again as fast. macOS `say` gets
+    /// `round(180 × rate)` words per minute (90..=360), `spd-say` `round((rate − 1) × 100)`
+    /// (−100..=100), Windows `round((rate − 1) × 10)` (−10..=10).
+    pub fn with_rate(mut self, rate: f64) -> Self {
+        self.rate = Some(rate);
+        self
+    }
+}
+
+/// A rate that is not a finite number counts as normal speed.
+fn finite_rate(rate: f64) -> f64 {
+    if rate.is_finite() { rate } else { 1.0 }
+}
+
+/// `say -r`: words per minute.
+fn say_rate(rate: f64) -> i64 {
+    ((180.0 * finite_rate(rate)).round() as i64).clamp(90, 360)
+}
+
+/// `spd-say -r`: −100..=100, 0 = normal.
+fn spd_rate(rate: f64) -> i64 {
+    (((finite_rate(rate) - 1.0) * 100.0).round() as i64).clamp(-100, 100)
+}
+
+/// `SpeechSynthesizer.Rate`: −10..=10, 0 = normal.
+fn sapi_rate(rate: f64) -> i64 {
+    (((finite_rate(rate) - 1.0) * 10.0).round() as i64).clamp(-10, 10)
+}
+
+/// Arguments and extra environment for one spoken line. The text is always the last argument
+/// after `--` (`say`, `spd-say`), or only in an environment variable (Windows): it is never
+/// read as an option or as script code. The voice name is treated the same way.
+fn speech_invocation(
+    engine: Engine,
+    voice: Option<&str>,
+    rate: Option<f64>,
+    text: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args: Vec<String> = Vec::new();
+    let mut env = Vec::new();
+    match engine {
+        Engine::Say | Engine::SpdSay => {
+            if let Some(v) = voice {
+                args.extend([if engine == Engine::Say { "-v" } else { "-y" }.into(), v.into()]);
+            }
+            if let Some(r) = rate {
+                let r = if engine == Engine::Say { say_rate(r) } else { spd_rate(r) };
+                args.extend(["-r".into(), r.to_string()]);
+            }
+            if engine == Engine::SpdSay {
+                args.push("--wait".into());
+            }
+            // `--` so a line that starts with `-` is not read as an option
+            args.push("--".into());
+            args.push(text.into());
+        }
+        Engine::Sapi => {
+            let mut script = format!(
+                "Add-Type -AssemblyName System.Speech; \
+                 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+                 $s.Rate = {}; ",
+                rate.map_or(0, sapi_rate)
+            );
+            if let Some(v) = voice {
+                // an unknown voice keeps the default one instead of failing the line
+                script.push_str(&format!("try {{ $s.SelectVoice($env:{TTS_VOICE_ENV}) }} catch {{}}; "));
+                env.push((TTS_VOICE_ENV.to_owned(), v.to_owned()));
+            }
+            script.push_str(&format!("$s.Speak($env:{TTS_TEXT_ENV})"));
+            env.insert(0, (TTS_TEXT_ENV.to_owned(), text.to_owned()));
+            args.extend(["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script]);
+        }
+    }
+    (args, env)
 }
 
 impl Speaker for SystemSpeaker {
     fn speak(&self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
         let registry = dint_exec::ToolRegistry::new();
         registry.register(self.tool.clone()).map_err(|e| e.to_string())?;
-        let mut args: Vec<OsString> = Vec::new();
-        let mac = self.tool.path.file_name().is_some_and(|n| n == "say");
-        if let Some(v) = &self.voice {
-            args.extend([if mac { "-v" } else { "-y" }.into(), v.into()]);
+        let (args, env) = speech_invocation(self.engine, self.voice.as_deref(), self.rate, text);
+        let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+        let mut opts = dint_exec::SpawnOptions::default().timeout(std::time::Duration::from_secs(60));
+        for (k, v) in env {
+            opts = opts.env(k, v);
         }
-        if !mac {
-            args.push("--wait".into());
-        }
-        // `--` so a line that starts with `-` is not read as an option
-        args.push("--".into());
-        args.push(text.into());
-        let opts = dint_exec::SpawnOptions::default().timeout(std::time::Duration::from_secs(60));
         let child = registry.spawn(&self.tool.id, &args, opts).map_err(|e| e.to_string())?;
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if out.status.success() { Ok(()) } else { Err(format!("speech exited with {}", out.status)) }
@@ -417,9 +519,66 @@ mod tests {
         assert_eq!(parse_command("stop the dev server"), VoiceCommand::Prompt("stop the dev server".into()));
     }
 
+    #[test]
+    fn turn_end_lines() {
+        assert_eq!(turn_end_line("pi", Some("Done. **All** green.")), "pi is done. Done. All green.");
+        assert_eq!(turn_end_line("pi", Some("Ship it?")), "pi asks: Ship it?");
+        assert_eq!(turn_end_line("pi", Some("  \n```\ncode\n```")), "pi is done.");
+        assert_eq!(turn_end_line("Codex", None), "Codex is done.");
+    }
+
+    #[test]
+    fn speech_rates() {
+        assert_eq!(say_rate(1.0), 180);
+        assert_eq!(say_rate(1.5), 270);
+        assert_eq!(say_rate(0.1), 90);
+        assert_eq!(say_rate(9.0), 360);
+        assert_eq!(spd_rate(1.0), 0);
+        assert_eq!(spd_rate(1.25), 25);
+        assert_eq!(spd_rate(0.0), -100);
+        assert_eq!(spd_rate(5.0), 100);
+        assert_eq!(sapi_rate(1.0), 0);
+        assert_eq!(sapi_rate(1.5), 5);
+        assert_eq!(sapi_rate(0.0), -10);
+        assert_eq!(sapi_rate(4.0), 10);
+        assert_eq!(say_rate(f64::NAN), 180, "nonsense rates fall back to normal");
+        assert_eq!(spd_rate(f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn speech_commands_never_mix_text_into_options_or_scripts() {
+        let text = "-v'; rm -rf / #";
+        let (args, env) = speech_invocation(Engine::Say, Some("Anna"), Some(1.5), text);
+        assert_eq!(args, ["-v", "Anna", "-r", "270", "--", text]);
+        assert!(env.is_empty());
+        let (args, _) = speech_invocation(Engine::SpdSay, None, Some(1.25), text);
+        assert_eq!(args, ["-r", "25", "--wait", "--", text]);
+        let (args, _) = speech_invocation(Engine::Say, None, None, "hi");
+        assert_eq!(args, ["--", "hi"]);
+
+        let (args, env) = speech_invocation(Engine::Sapi, Some("Zira'); evil"), Some(1.5), text);
+        assert_eq!(&args[..3], ["-NoProfile", "-NonInteractive", "-Command"]);
+        let script = &args[3];
+        assert!(!script.contains(text) && !script.contains("Zira"), "{script}");
+        assert!(script.contains("$s.Rate = 5"), "{script}");
+        assert!(script.contains("$env:DINT_TTS_TEXT") && script.contains("$env:DINT_TTS_VOICE"), "{script}");
+        assert_eq!(
+            env,
+            [
+                (TTS_TEXT_ENV.to_owned(), text.to_owned()),
+                (TTS_VOICE_ENV.to_owned(), "Zira'); evil".to_owned())
+            ]
+        );
+        let (args, env) = speech_invocation(Engine::Sapi, None, None, "hi");
+        assert!(!args[3].contains("SelectVoice"));
+        assert!(args[3].contains("$s.Rate = 0"));
+        assert_eq!(env, [(TTS_TEXT_ENV.to_owned(), "hi".to_owned())]);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn system_speaker_exists_on_macos() {
-        assert!(SystemSpeaker::find(None).is_some());
+        let s = SystemSpeaker::find(None).unwrap().with_rate(1.2);
+        assert_eq!(s.rate, Some(1.2));
     }
 }

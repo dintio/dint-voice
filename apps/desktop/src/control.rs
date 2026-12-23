@@ -496,6 +496,12 @@ impl ControlApi for AppControl {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// A coding agent (hook) or script asks to read a line aloud (and listen for a reply).
+    fn speak(&self, req: dint_ipc::SpeakRequest) -> ControlResult<()> {
+        self.require_control()?;
+        crate::agents::speak(&self.app, req)
+    }
+
     fn app_version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_owned()
     }

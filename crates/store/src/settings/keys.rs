@@ -295,6 +295,23 @@ pub static TTS_ENGINE: SettingKey<Option<String>> = SettingKey::user("tts.engine
 pub static TTS_VOICE: SettingKey<Option<String>> = SettingKey::device("tts.voice", none);
 pub static TTS_RATE: SettingKey<f64> = SettingKey::user("tts.rate", || 1.0);
 
+// --- agent voice (09-agents): coding agents speak, you answer by voice ----
+
+/// Speak what coding agents (Claude Code, Codex, pi) say when they finish (`dint speak`, hooks).
+pub static AGENTS_VOICE_ENABLED: SettingKey<bool> = SettingKey::device("agents.voice.enabled", yes);
+/// After speaking, listen for a spoken reply and type it into the agent's window.
+/// Off by default: the microphone opens without a key press.
+pub static AGENTS_VOICE_LISTEN: SettingKey<bool> = SettingKey::device("agents.voice.listen", no);
+/// Press Return after typing the reply, so the agent gets it right away (off by default:
+/// a reply that went to the wrong window would be run there).
+pub static AGENTS_VOICE_SUBMIT: SettingKey<bool> = SettingKey::device("agents.voice.submit", no);
+/// Silence (ms) after which a spoken reply is complete.
+pub static AGENTS_VOICE_REPLY_SILENCE_MS: SettingKey<u32> =
+    SettingKey::device("agents.voice.reply_silence_ms", || 1500);
+/// Give up listening when nothing is said within this time (ms).
+pub static AGENTS_VOICE_REPLY_WAIT_MS: SettingKey<u32> =
+    SettingKey::device("agents.voice.reply_wait_ms", || 8000);
+
 // --- speech-to-text (06-voice) -------------------------------------------
 
 /// `"local"` (built-in engine) or `"cloud"` (`stt.cloud` provider, needs consent).
@@ -503,6 +520,11 @@ pub static ALL: &[&dyn AnySettingKey] = &[
     &TTS_ENGINE,
     &TTS_VOICE,
     &TTS_RATE,
+    &AGENTS_VOICE_ENABLED,
+    &AGENTS_VOICE_LISTEN,
+    &AGENTS_VOICE_SUBMIT,
+    &AGENTS_VOICE_REPLY_SILENCE_MS,
+    &AGENTS_VOICE_REPLY_WAIT_MS,
     &STT_ENGINE,
     &STT_CLOUD,
     &STT_CLOUD_MODEL,

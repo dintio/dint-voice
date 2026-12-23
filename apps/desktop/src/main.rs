@@ -21,6 +21,7 @@
 //! | `media` | playback (`dint-media://`), waveform, export, retention | 02/07 |
 //! | `meetings` | meeting + screen recording, transcription, summaries | 07 |
 //! | `sync` | upload queue / folder sync | 03 |
+//! | `agents` | coding agents speak (`speak`, hooks), spoken replies | 09 |
 //! | `settings_sync` | re-applies settings after any change (UI, sync, control) | 02 |
 
 // No console window on Windows release builds.
@@ -29,6 +30,7 @@
 #[macro_use]
 mod macros;
 
+mod agents;
 mod ai;
 mod commands;
 #[cfg(test)]
@@ -56,6 +58,10 @@ use tauri::Manager as _;
 use crate::state::AppState;
 
 fn main() -> anyhow::Result<()> {
+    // Started by a coding agent's hook (`--agent-hook`): forward one line to the running app and exit.
+    if let Some(code) = agents::hook_main() {
+        std::process::exit(code);
+    }
     let dirs = DataDirs::from_env_or_platform().context("locating data directory")?;
     dirs.create_all().context("creating data directories")?;
     let _log_guard = ops::init_logging(&dirs);
@@ -102,6 +108,7 @@ fn main() -> anyhow::Result<()> {
             local_ai::refresh_in_background(handle);
             sync::setup(handle)?;
             lifecycle::setup(handle)?;
+            agents::setup(handle)?;
             control::setup(handle, control_server)?;
             settings_sync::setup(handle)?;
             Ok(())
@@ -184,6 +191,7 @@ const HANDLERS: &[(Names, Handler)] = &[
     (sync::COMMANDS, sync::handler),
     (onboarding::COMMANDS, onboarding::handler),
     (local_ai::COMMANDS, local_ai::handler),
+    (agents::COMMANDS, agents::handler),
 ];
 
 #[cfg(test)]

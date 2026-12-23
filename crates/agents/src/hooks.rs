@@ -19,6 +19,20 @@ use crate::voice;
 /// Marker that identifies our hook commands in settings files.
 pub const MARKER: &str = "dint-agents hook";
 
+/// Marker of the desktop app's hook command (`<app> --agent-hook <agent>`, see
+/// [`crate::harness`]).
+pub const APP_MARKER: &str = "--agent-hook";
+
+/// Whether a hook command line is ours: the CLI's `dint-agents hook …` or the desktop app's
+/// `… --agent-hook …` (as a whole word, so `--agent-hooks` is not).
+pub fn is_our_command(command: &str) -> bool {
+    command.contains(MARKER) || command.split_whitespace().any(|w| w == APP_MARKER)
+}
+
+fn is_our_hook(hook: &Value) -> bool {
+    hook["command"].as_str().is_some_and(is_our_command)
+}
+
 /// The line to speak for a Claude Code hook input (`None` = stay silent).
 pub fn claude_line(input: &Value) -> Option<String> {
     match input["hook_event_name"].as_str()? {
@@ -82,6 +96,10 @@ pub fn last_assistant_text(path: &Path) -> Option<String> {
 
 /// Adds our `Notification` and `Stop` hooks to Claude Code settings JSON. Returns `false` when
 /// they were already there. `command` is the full command to run (e.g. `/path/dint-agents hook claude`).
+///
+/// A hook of ours with another command (the CLI's `dint-agents hook` when the desktop app
+/// installs, or an older app path) is updated in place instead of adding a second one, so the
+/// agent never speaks twice; further duplicates of ours are dropped.
 pub fn merge_claude_hooks(settings: &mut Value, command: &str) -> Result<bool, String> {
     if !settings.is_object() {
         return Err("settings.json is not a JSON object".into());
@@ -92,10 +110,30 @@ pub fn merge_claude_hooks(settings: &mut Value, command: &str) -> Result<bool, S
     for event in ["Notification", "Stop"] {
         let list = hooks.entry(event).or_insert_with(|| json!([]));
         let list = list.as_array_mut().ok_or_else(|| format!("`hooks.{event}` is not a list"))?;
-        let present = list.iter().any(|m| {
-            m["hooks"].as_array().is_some_and(|hs| {
-                hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(MARKER)))
-            })
+        let mut present = false;
+        list.retain_mut(|matcher| {
+            let Some(hs) = matcher.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+            let before = hs.len();
+            hs.retain_mut(|h| {
+                if !is_our_hook(h) {
+                    return true;
+                }
+                if present {
+                    return false; // a duplicate of ours
+                }
+                present = true;
+                if h["command"] != command {
+                    h["command"] = command.into();
+                    changed = true;
+                }
+                true
+            });
+            if hs.len() == before {
+                return true;
+            }
+            changed = true;
+            // a matcher that only held a dropped duplicate is dropped too
+            !hs.is_empty()
         });
         if !present {
             list.push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 30 }] }));
@@ -111,37 +149,23 @@ pub fn remove_claude_hooks(settings: &mut Value) -> bool {
     let mut changed = false;
     for list in hooks.values_mut().filter_map(Value::as_array_mut) {
         let before = list.len();
-        list.retain(|m| {
-            !m["hooks"].as_array().is_some_and(|hs| {
-                hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(MARKER)))
-            })
-        });
+        list.retain(|m| !m["hooks"].as_array().is_some_and(|hs| hs.iter().any(is_our_hook)));
         changed |= list.len() != before;
     }
     hooks.retain(|_, v| v.as_array().is_none_or(|l| !l.is_empty()));
     changed
 }
 
-/// Installs (or removes) the hooks in a Claude Code settings file, keeping a `.bak` copy.
+/// Installs (or removes) the hooks in a Claude Code settings file. The first change keeps the
+/// user's original as `settings.json.bak` (never replaced later); the file is replaced atomically.
 pub fn install_claude(settings_path: &Path, command: &str, remove: bool) -> Result<bool, String> {
-    let text = match std::fs::read_to_string(settings_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
-        Err(e) => return Err(e.to_string()),
-    };
+    let text = crate::files::read_optional(settings_path)?.unwrap_or_else(|| "{}".into());
     let mut v: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", settings_path.display()))?;
     let changed = if remove { remove_claude_hooks(&mut v) } else { merge_claude_hooks(&mut v, command)? };
     if changed {
-        if settings_path.exists() {
-            std::fs::copy(settings_path, settings_path.with_extension("json.bak"))
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(dir) = settings_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(settings_path, out).map_err(|e| e.to_string())?;
+        crate::files::write_with_backup(settings_path, &out)?;
     }
     Ok(changed)
 }
@@ -218,6 +242,30 @@ mod tests {
         assert_eq!(s["hooks"], json!({"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}));
         assert!(!remove_claude_hooks(&mut s));
         assert!(merge_claude_hooks(&mut json!([]), "x").is_err());
+    }
+
+    #[test]
+    fn agent_hook_commands_are_ours_and_replace_the_old_cli_hook() {
+        assert!(is_our_command("/x/dint-agents hook claude"));
+        assert!(is_our_command(
+            "'/Applications/Dint Voice.app/Contents/MacOS/dint-voice' --agent-hook claude"
+        ));
+        assert!(!is_our_command("say done"));
+        assert!(!is_our_command("my-tool --agent-hooks"));
+
+        let app = "'/A/dint-voice' --agent-hook claude";
+        let mut s = json!({"hooks":{
+            "Stop":[{"hooks":[{"type":"command","command":"other"}]},
+                    {"hooks":[{"type":"command","command":"/x/dint-agents hook claude","timeout":30}]}],
+            "Notification":[{"hooks":[{"type":"command","command":"/x/dint-agents hook claude","timeout":30}]}]}});
+        assert!(merge_claude_hooks(&mut s, app).unwrap(), "old command replaced");
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2, "no duplicate");
+        assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["command"], app);
+        assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 30);
+        assert_eq!(s["hooks"]["Notification"][0]["hooks"][0]["command"], app);
+        assert!(!merge_claude_hooks(&mut s, app).unwrap());
+        assert!(remove_claude_hooks(&mut s));
+        assert_eq!(s["hooks"], json!({"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}));
     }
 
     #[test]

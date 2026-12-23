@@ -246,3 +246,28 @@ fn snapshot_and_change_notification() {
     assert!(seen[2].paused);
     assert!(seen[2].is_busy());
 }
+
+#[test]
+fn custom_dictation_start_obeys_the_recording_check() {
+    let (c, _d, _s) = rig();
+    c.start(Mode::Recording(Kind::Meeting)).unwrap();
+    let mut called = false;
+    let e = c
+        .start_dictation_with(|| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Busy);
+    assert!(!called, "never started while a meeting records");
+
+    c.stop(None).unwrap();
+    c.start_dictation_with(|| {
+        called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(called);
+    let e = c.start_dictation_with(|| Err(RecordingError::busy("busy"))).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Busy, "the start's own error comes back");
+}

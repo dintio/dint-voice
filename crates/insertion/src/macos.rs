@@ -22,7 +22,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
-use crate::{failed, utf16_chunks};
+use crate::{failed, same_window, utf16_chunks};
 
 /// Upper bound for one AX round trip, so a hung target app cannot stall dictation.
 const AX_TIMEOUT_SECS: f32 = 0.25;
@@ -263,6 +263,27 @@ impl TextInserter for Keystrokes {
         }
         Ok(())
     }
+}
+
+/// One Return key press, with the same checks as [`Keystrokes::insert`], plus: when `target`
+/// names a window, the frontmost app's focused window must still have that title.
+pub(crate) fn press_enter(target: &TargetApp) -> Result<()> {
+    if !CGPreflightPostEventAccess() {
+        return Err(failed("no permission to post key events (Accessibility)"));
+    }
+    check_frontmost(target)?;
+    if target.window_title.is_some() {
+        let pid = frontmost().map(|(pid, _, _)| pid).unwrap_or(0);
+        let title = focused_window_title(pid);
+        if !same_window(target.window_title.as_deref(), title.as_deref()) {
+            return Err(failed("focus moved to another window"));
+        }
+    }
+    if secure_field_focused() {
+        return Err(failed("secure text field focused"));
+    }
+    let source = event_source()?;
+    post_key(&source, KEY_RETURN, CGEventFlags::empty(), &[])
 }
 
 // ---------------------------------------------------------------- Paste
