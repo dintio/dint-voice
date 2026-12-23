@@ -2,7 +2,7 @@
 
 Free, open-source dictation and meeting transcription for **macOS, Windows and Linux**, local-first, with a phone app and an optional self-hosted server planned.
 
-**Status:** early development, nothing to install yet. Plan: [docs/PLAN.md](docs/PLAN.md) (Dutch). Code layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Status:** early development. Installers for macOS, Windows and Linux are on the [releases page](https://github.com/dintio/dint-voice/releases). Plan: [docs/PLAN.md](docs/PLAN.md) (Dutch). Code layout: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Features
 

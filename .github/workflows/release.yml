@@ -3,6 +3,9 @@ name: Release
 # Builds installers for macOS (Apple Silicon + Intel), Windows and Linux, signs the updater
 # artifacts with the minisign key and uploads everything plus latest.json to a DRAFT GitHub
 # release. Clients only see the update after the draft is published (see docs/RELEASING.md).
+#
+# Started by hand without a tag it is a test build: same four builds, but the installers become
+# workflow artifacts and no release is touched.
 
 on:
   push:
@@ -10,25 +13,73 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build, e.g. v0.2.0"
-        required: true
+        description: "Existing tag to release, e.g. v0.2.0. Empty = test build, no release."
+        required: false
+        default: ""
         type: string
 
 # Never cancel a release build; a second run for the same tag waits for the first.
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # Empty for a test build.
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
+  # Check the version and create the draft once, before the parallel builds: otherwise each build
+  # job can create its own draft for the same tag.
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG || github.ref }}
+
+      - name: Check tag matches workspace version
+        if: env.RELEASE_TAG != ''
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
+            | grep -m1 -E '^version[[:space:]]*=' | sed -E 's/^[^"]*"([^"]*)".*/\1/')
+          if [ "v${version}" != "${RELEASE_TAG}" ]; then
+            echo "::error::Tag ${RELEASE_TAG} does not match Cargo.toml version ${version}. Run script/bump-version.sh first."
+            exit 1
+          fi
+
+      - name: Create or reuse the draft release
+        id: draft
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            prerelease=()
+            case "$RELEASE_TAG" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "$RELEASE_TAG" --draft --verify-tag "${prerelease[@]}" \
+              --title "Dint Voice $RELEASE_TAG" --notes-file .github/release-notes.md
+          fi
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != true ]; then
+            echo "::error::Release ${RELEASE_TAG} is already published; its files are not replaced. Release a new version."
+            exit 1
+          fi
+          id=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.name }}
+    needs: prepare
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -54,17 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
-
-      - name: Check tag matches workspace version
-        shell: bash
-        run: |
-          version=$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
-            | grep -m1 -E '^version[[:space:]]*=' | sed -E 's/^[^"]*"([^"]*)".*/\1/')
-          if [ "v${version}" != "${RELEASE_TAG}" ]; then
-            echo "::error::Tag ${RELEASE_TAG} does not match Cargo.toml version ${version}. Run script/bump-version.sh first."
-            exit 1
-          fi
+          ref: ${{ env.RELEASE_TAG || github.ref }}
 
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -86,10 +127,32 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      # ggml tunes itself to the build machine by default, and then crashes (illegal instruction) on
+      # users' older CPUs. Off = a fixed AVX2 baseline (Intel Haswell 2013+, AMD Zen). On macOS
+      # transcribe-cpp-sys already does this itself.
+      - name: Portable CPU baseline
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          echo "TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_FMA=ON -DGGML_F16C=ON" >> "$GITHUB_ENV"
+
+      # createUpdaterArtifacts fails the build without a key. The installers are fine without it,
+      # but installed apps cannot update to this release.
+      - name: Updater signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set: no updater artifacts and no latest.json."
+            node -e 'const fs=require("fs"),f="apps/desktop/tauri.conf.json",c=JSON.parse(fs.readFileSync(f));c.bundle.createUpdaterArtifacts=false;fs.writeFileSync(f,JSON.stringify(c,null,2))'
+          fi
+
       # Apple code signing / notarization is optional. Only secrets that are actually set are
       # exported: the Tauri bundler treats an empty APPLE_* variable as "set" and would fail.
-      # Without them the macOS build is unsigned (Gatekeeper warns on first launch); the updater
-      # still works because it verifies its own minisign signature.
+      # Without them the app gets an ad-hoc signature ("-"): Gatekeeper still warns on first launch,
+      # but an app with no signature at all is reported as "damaged" on Apple Silicon. The updater
+      # works either way because it verifies its own minisign signature.
       - name: Apple signing environment (optional)
         if: runner.os == 'macOS'
         shell: bash
@@ -119,7 +182,8 @@ jobs:
               echo "::warning::Notarization disabled (APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID not set)."
             fi
           else
-            echo "::warning::macOS build is NOT code signed (APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY not set). Gatekeeper will warn users."
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "::warning::macOS build is only ad-hoc signed (APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY not set). Gatekeeper will warn users."
           fi
 
       - uses: tauri-apps/tauri-action@v0
@@ -131,11 +195,52 @@ jobs:
           projectPath: .
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
+          # Both empty for a test build: the action then only builds.
           tagName: ${{ env.RELEASE_TAG }}
-          releaseName: Dint Voice ${{ env.RELEASE_TAG }}
-          releaseBody: |
-            See the assets below to download Dint Voice for your platform.
-            Existing installs update automatically once this release is published.
-          releaseDraft: true
-          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           includeUpdaterJson: true
+
+      - name: Upload test installers
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dint-voice-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            target/**/release/bundle/dmg/*.dmg
+            target/**/release/bundle/nsis/*.exe
+            target/**/release/bundle/msi/*.msi
+            target/**/release/bundle/appimage/*.AppImage
+            target/**/release/bundle/deb/*.deb
+            target/**/release/bundle/rpm/*.rpm
+
+  # The builds upload in parallel and all edit latest.json; check that nothing went missing.
+  verify:
+    name: Verify release assets
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # drafts are only visible with write access
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    steps:
+      - name: Check assets
+        run: |
+          assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          echo "$assets"
+          missing=0
+          for pattern in 'aarch64\.dmg$' 'x64\.dmg$' '-setup\.exe$' '\.msi$' '\.AppImage$' '\.deb$' '\.rpm$'; do
+            grep -qE -e "$pattern" <<<"$assets" || { echo "::error::No asset matches $pattern"; missing=1; }
+          done
+          if [ "$HAS_UPDATER_KEY" = true ]; then
+            gh release download "$RELEASE_TAG" --pattern latest.json
+            for platform in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
+              jq -e --arg p "$platform" '.platforms[$p].signature' latest.json >/dev/null \
+                || { echo "::error::latest.json has no $platform"; missing=1; }
+            done
+          fi
+          exit $missing
