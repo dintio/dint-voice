@@ -48,14 +48,22 @@ git push origin HEAD
 git push origin v0.2.0
 ```
 
-1. Pushing the tag starts **Release** (`.github/workflows/release.yml`). You can also start it by hand (Actions → Release → Run workflow) for an existing tag, for example to rebuild after fixing a secret.
-2. Each matrix job builds with `pnpm tauri build`, signs the updater bundles and uploads its files to the same draft release. `includeUpdaterJson` makes the action merge each platform into one `latest.json` asset.
-3. When all four jobs are green, open the draft under **Releases**, check that it has the installers, the `.sig` files and `latest.json`, edit the notes, and click **Publish release**.
+1. Pushing the tag starts **Release** (`.github/workflows/release.yml`). You can also start it by hand (Actions → Release → Run workflow) for an existing tag, for example to rebuild after fixing a secret. An already published release is never overwritten.
+2. Each matrix job builds with `pnpm tauri build`, signs the updater bundles and uploads its files to the draft release that the *Prepare* job created (text: `.github/release-notes.md`). `includeUpdaterJson` makes the action merge each platform into one `latest.json` asset.
+3. *Verify release assets* fails when an installer or a platform in `latest.json` is missing. When every job is green, open the draft under **Releases**, check that it has the installers, the `.sig` files and `latest.json`, edit the notes, and click **Publish release**.
 
 > **A draft is invisible to clients.** The updater endpoint is
 > `https://github.com/dintio/dint-voice/releases/latest/download/latest.json`, and GitHub's
 > `releases/latest` only points at the newest *published, non-prerelease* release. Until you publish,
 > nobody updates. This is the release gate: nothing reaches users without a human click.
+
+### Test build without a release
+
+```sh
+gh workflow run release.yml --ref <branch>
+```
+
+Without a tag the same four builds run, but the installers become workflow artifacts (kept 7 days) and no release is created. Use this to try packaging changes from a branch.
 
 Artifacts per platform:
 
@@ -66,6 +74,8 @@ Artifacts per platform:
 | Linux x64 | `.AppImage`, `.deb`, `.rpm` | `.AppImage` + `.sig` (`.deb`/`.rpm` installs update through the package manager, not in-app) |
 
 Linux is built on Ubuntu 22.04 so the binaries also run on distributions with an older glibc.
+
+The Windows and Linux builds set `GGML_NATIVE=OFF` with an AVX2 baseline. Without it the speech engine is compiled for the CPU of the GitHub runner and can crash with an illegal instruction on other computers.
 
 ## Auto-update and the signing key
 
@@ -102,7 +112,7 @@ If the old key **leaked**, skip step 2: switch to the new key immediately and te
 
 The updater works without OS code signing, but users see warnings on first install.
 
-**macOS.** Without the secrets below the `.app` is unsigned: Gatekeeper says the app "cannot be opened" and users must right-click → Open (or allow it in System Settings → Privacy & Security). The workflow exports these only when set:
+**macOS.** Without the secrets below the `.app` is only ad-hoc signed: Gatekeeper cannot verify it and users must allow it in System Settings → Privacy & Security → *Open Anyway*. An ad-hoc signature also changes with every version, so macOS asks for the Microphone and Accessibility permissions again after an update. The workflow exports these only when set:
 
 | Secret | Value |
 |---|---|
@@ -152,6 +162,6 @@ You need a build of an older version that points at a `latest.json` you control.
 
 ## GitHub settings checklist
 
-- Secrets: `TAURI_SIGNING_PRIVATE_KEY` (required), `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty), Apple secrets (optional).
+- Secrets: `TAURI_SIGNING_PRIVATE_KEY` (required for auto-update; without it the installers are still built, but there is no `latest.json`), `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty), Apple secrets (optional).
 - Settings → Actions → General → Workflow permissions: the release workflow declares `contents: write` itself; nothing to change unless the organisation forces read-only tokens for all workflows.
 - Optional: a tag protection rule / ruleset for `v*` so only maintainers can trigger releases.
